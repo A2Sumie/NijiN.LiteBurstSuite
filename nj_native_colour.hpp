@@ -625,7 +625,8 @@ inline std::vector<Shift> colour_flow(const std::vector<Frame>& frames,const std
     RGB m{P(ch.size()),P(ch.size()),P(ch.size())},gx,gy;
     std::array<RGB,3> ref;
     int si=0;for(double s:{2.2,1.,.55}){
-        for(int c=0;c<3;c++)ref[si][c]=smooth(ap[c],h,w,s,ws);++si;
+        for(int c=0;c<3;c++)ref[si][c]=smooth(ap[c],h,w,s,ws);
+        ++si;
     }
     for(size_t f=1;f<frames.size();++f){
         RGB mp=planes(frames[f].raw,ch,*norm,h,w,s_cf,ws);
@@ -678,7 +679,8 @@ inline void filter_registered_frames(
                 const int i=y*w+x;
                 const double tol=.065*std::max(.12*mean,std::abs(double(anchor_wide[1][i])))+2.5*noise_sd+1e-9;
                 auto err=[&](int ox,int oy){const double u=x+dx+ox,v=y+dy+oy;double e=0.;
-                    for(int c=0;c<3;c++)e=std::max(e,std::abs(bil(other_wide[c],h,w,u,v)-double(anchor_wide[c][i])));return e;};
+                    for(int c=0;c<3;c++)e=std::max(e,std::abs(bil(other_wide[c],h,w,u,v)-double(anchor_wide[c][i])));
+                    return e;};
                 double best=std::min(1e30,err(0,0));
                 if(best>tol)for(int oy=-1;oy<=1 && best>tol;++oy)for(int ox=-1;ox<=1 && best>tol;++ox){
                     if(ox||oy)best=std::min(best,err(ox,oy));
@@ -872,7 +874,8 @@ inline void patch_frames(
     if(mass<.0025)return;
     // A broad coherent low-frequency landmark should anchor the latent-carrier fit. An
     // isoluminant boundary can have strong opponent structure but no intensity landmark.
-    if(shifts.empty())shifts=coarse_flow(frames,h,w,mean,ws);auto cshift=colour_flow(frames,ch,phy,phx,h,w,mean,ws,cfa_sc);
+    if(shifts.empty())shifts=coarse_flow(frames,h,w,mean,ws);
+    auto cshift=colour_flow(frames,ch,phy,phx,h,w,mean,ws,cfa_sc);
     if(midtot<.11*hptot)shifts=cshift;
     const auto density=coverage_cached(ch,phy,phx,h,w,s_den,ws);auto mu=planes(frames[0].raw,ch,*density,h,w,s_den,ws);
     // Distinguish a moving foreground from a translated static colour edge. Two or more

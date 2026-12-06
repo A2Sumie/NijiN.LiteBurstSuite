@@ -412,7 +412,8 @@ inline void ff_lattice(FFCompactBank& b,const float* z,double sigma,bool linear,
                     if constexpr(mass){sc.h_mg[o]=mg;sc.h_mt[o]=mt;sc.h_mu[o]=mu;}
                 }
             };
-            for(int x=0;x<3;x++)edge(x);for(int x=W-2;x<W;x++)edge(x);
+            for(int x=0;x<3;x++)edge(x);
+            for(int x=W-2;x<W;x++)edge(x);
             int i=9,stop=3*(W-2);
 #if defined(__aarch64__) && defined(__ARM_NEON)
             for(;i+4<=stop;i+=4){
@@ -519,7 +520,8 @@ inline void ff_lattice(FFCompactBank& b,const float* z,double sigma,bool linear,
                     if constexpr(mass){sc.h_mg[o]=mg;sc.h_mt[o]=mt;sc.h_mu[o]=mu;}
                 }
             };
-            for(int x=0;x<3;x++)edge(x);for(int x=W-2;x<W;x++)edge(x);
+            for(int x=0;x<3;x++)edge(x);
+            for(int x=W-2;x<W;x++)edge(x);
             int i=9,stop=3*(W-2);
 #if defined(__aarch64__) && defined(__ARM_NEON)
             for(;i+4<=stop;i+=4){
@@ -738,7 +740,9 @@ inline void lattice_hwc3(
             for(int c=0;c<3;c++){
                 auto calc=[&](const float*row){
                     if(x*4>=rad && x*4+rad<w*4){
+#if defined(__clang__)
                         #pragma clang fp contract(off)
+#endif
                         const float *p=row+3*x+c;
                         float v=kg[0]*p[0];
                         v+=kg[4]*(p[-3]+p[3]);
@@ -1268,9 +1272,13 @@ struct F2Batch{
     std::vector<double> native_mass;
     using Gemm=void(*)(int,int,int,int,int,int,float,const float*,int,const float*,int,float,float*,int);
     void prepare(const std::vector<F2Hist>& h){
-        static const Gemm gemm=[](){
+        static const Gemm gemm=[]()->Gemm{
+#if defined(__APPLE__)
             void *p=dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",RTLD_LOCAL|RTLD_LAZY);
             return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;
+#else
+            return nullptr;
+#endif
         }();
         if(!gemm)return;
         struct F2Matrix{alignas(64) float a[M][K],cov[2*A][K];F2Matrix(){const auto &d=dicts();
@@ -1282,7 +1290,8 @@ struct F2Batch{
             const auto& hh=h[r/6];const auto *w=hh.mass[(r%6)/3][r%3],*z=hh.vals[(r%6)/3][r%3];
             double sum=0,avg=0,p[kStepBins],weights[kStepBins];for(int i=0;i<kStepBins;i++)sum+=w[i];
             native_mass[r]=sum;
-            if(sum<=1e-8)continue;double inv=1./sum;float *W=&rhs[size_t(2*r)*K],*P=W+K;
+            if(sum<=1e-8)continue;
+            double inv=1./sum;float *W=&rhs[size_t(2*r)*K],*P=W+K;
             for(int i=0;i<kStepBins;i++){
                 p[i]=z[i]/std::max(w[i],1e-10);ranges[r]=std::max(ranges[r],std::abs(p[i]));
                 weights[i]=w[i]*inv;avg+=weights[i]*p[i];W[i]=float(weights[i]);
@@ -1295,6 +1304,7 @@ struct F2Batch{
 };
 
 inline Fit1D fit_1d_profile(const double prof[kStepBins], const double wt[kStepBins], bool is_line,const F2Batch *batch=nullptr,int qidx=-1) noexcept {
+    (void)batch;(void)qidx;
     Fit1D res;
     double total = 0.0, left12 = 0.0, right12 = 0.0;
     for (int b = 0; b < kStepBins; ++b) total += wt[b];
@@ -1485,9 +1495,14 @@ inline void m5_step_queries(std::vector<M5StepQuery>& requests,bool line,F2Batch
             pair[0][i][j]=float(d.dic[i][j]);pair[0][A+i][j]=float(d.dic2[i][j]);
             pair[1][i][j]=float(d.ridge[i][j]);pair[1][A+i][j]=float(d.ridge2[i][j]);}}
     };static const Tables table(d);
-    using Gemm=F2Batch::Gemm;static const Gemm gemm=[](){
+    using Gemm=F2Batch::Gemm;static const Gemm gemm=[]()->Gemm{
+#if defined(__APPLE__)
         void* p=dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",RTLD_LOCAL|RTLD_LAZY);
-        return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;}();
+        return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;
+#else
+        return nullptr;
+#endif
+    }();
     b.scheduled=true;b.valid=false;
     std::vector<std::array<double,kStepBins>> prof(size_t(n),std::array<double,kStepBins>{});
     if(gemm&&n>=4){b.rhs.assign(size_t(n)*2*K,0.f);b.norms.assign(n,0.);b.ranges.assign(n,0.);b.result.resize(size_t(n)*M);}
@@ -2615,11 +2630,18 @@ struct M5ColBatch {
     std::vector<M5ColHist> hist;std::vector<Bound> bound;
     std::vector<float> rhs,mom;bool ready=false;
     void prepare(M5ColHist* records,int count){
+        (void)records;(void)count;
         ready=false;
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(HQ_FROZEN_M1_ARITHMETIC)
         using Gemm=F2Batch::Gemm;
-        static const Gemm gemm=[](){void* p=dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",RTLD_LOCAL|RTLD_LAZY);
-            return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;}();
+        static const Gemm gemm=[]()->Gemm{
+#if defined(__APPLE__)
+            void* p=dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",RTLD_LOCAL|RTLD_LAZY);
+            return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;
+#else
+            return nullptr;
+#endif
+        }();
         if(!gemm)return;
         struct Bank {
             alignas(64) float dict[2*A][K]{};
@@ -2652,6 +2674,7 @@ struct M5ColBatch {
 inline PathFit fit_colour_path_1d(
     const double z[kColBins][3], const double w[kColBins][3], const double nvar[3],const M5ColBatch* batch=nullptr,int id=-1,int fold=-1
 ) noexcept {
+    (void)batch;(void)id;(void)fold;
     PathFit res;
     double mass[3]{}, left16[3]{}, right16[3]{};
     double ws[3][kColBinsPad]{};
@@ -3840,6 +3863,7 @@ inline RestoreStats restore_band(
             float* z_ptrs[3] = {ws.z0.data(), ws.z1.data(), ws.z2.data()};
 
             bool ff_native_splats=true;
+#if defined(__aarch64__) && defined(HQ_FROZEN_M1_ARITHMETIC)
             struct Map4{int f=-1,y=-1,x=-8;float yy[4]{},xx[4]{};} cached4;
             auto photo_map=[&](int f,int y,int x,float& yy,float& xx){
                 if(y>=0&&y<sub_H1&&x>=0&&(x|3)<W1){
@@ -3851,6 +3875,11 @@ inline RestoreStats restore_band(
                     yy=cached4.yy[x&3];xx=cached4.xx[x&3];
                 }else invert_flow_px(f,float(y),float(x),yy,xx);
             };
+#else
+            auto photo_map=[&](int f,int y,int x,float& yy,float& xx){
+                invert_flow_px(f,float(y),float(x),yy,xx);
+            };
+#endif
 
             // Populate Q=4 same-colour splat bank from raw exposures overlapping [sy, ey) x [sx, ex)
             for (const auto& fe : active_frames) {

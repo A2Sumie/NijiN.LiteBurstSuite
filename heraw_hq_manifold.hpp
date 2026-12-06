@@ -1335,6 +1335,8 @@ struct HalfRegressionFit {
 
 struct PkSaved{const std::vector<PkObservation>* obs=nullptr;double g_scale;double L[8][8];};
 inline double pk_prior_amplitude(const PkSaved& s,const float* rgb,int h,int w,int scale,int ch){
+    double rr[8]{},old[8]{};
+#if defined(__aarch64__) && defined(__ARM_NEON)
     float64x2_t rhs[4]{};
     for(const auto& o:*s.obs){
         float sample[3];bilerp_replicate_pixel<3>(rgb,h,w,o.ry*float(scale),o.rx*float(scale),sample);
@@ -1343,7 +1345,16 @@ inline double pk_prior_amplitude(const PkSaved& s,const float* rgb,int h,int w,i
         const auto qp=float64x2_t{o.g_raw*s.g_scale,o.tmpl}*o.q;
         rhs[3]=vfmaq_n_f64(rhs[3],qp,double(sample[ch]));
     }
-    double rr[8],old[8]{};for(int j=0;j<4;++j)vst1q_f64(rr+2*j,rhs[j]);
+    for(int j=0;j<4;++j)vst1q_f64(rr+2*j,rhs[j]);
+#else
+    for(const auto& o:*s.obs){
+        float sample[3];bilerp_replicate_pixel<3>(rgb,h,w,o.ry*float(scale),o.rx*float(scale),sample);
+        const double sv=double(sample[ch]);
+        for(int j=0;j<6;++j)rr[j]=std::fma(o.p[j]*o.q,sv,rr[j]);
+        rr[6]=std::fma(o.g_raw*s.g_scale*o.q,sv,rr[6]);
+        rr[7]=std::fma(o.tmpl*o.q,sv,rr[7]);
+    }
+#endif
     cholesky_solve<8>(s.L,rr,old);return old[7];
 }
 
@@ -1462,8 +1473,11 @@ inline bool regress_raw_rb_half(
     // Step 1: Orthogonalize sampled green guide against [1, dx/L, dy/L, (dx/L)^2, (dy/L)^2, dx*dy/L^2]
     double Gp[6][6]{}, bp_g[6]{};
     double q_sum = 0.0;
+    double raw_s[6]{}, ts_s[6]{}, old_s[6]{};
+    double t7=0.,r7=0.,o7=0.;
+#if defined(__aarch64__) && defined(__ARM_NEON)
     float64x2_t h01{},h02{},h04{},h12{},h14{},h22{},h24{},h34{},h44{},bg[3]{},raw[3]{},ts[3]{},old[3]{};
-    double h11=0.,h33=0.,h55=0.,t7=0.,r7=0.,o7=0.;
+    double h11=0.,h33=0.,h55=0.;
     for(const auto& o:obs){
         const auto p0=vld1q_f64(o.p),p2=vld1q_f64(o.p+2),p4=vld1q_f64(o.p+4);
         const auto q0=p0*o.q,q2=p2*o.q,q4=p4*o.q;
@@ -1481,7 +1495,22 @@ inline bool regress_raw_rb_half(
     }
     vst1q_f64(Gp[0],h01);Gp[1][1]=h11;vst1q_f64(Gp[0]+2,h02);vst1q_f64(Gp[1]+2,h12);vst1q_f64(Gp[2]+2,h22);Gp[3][3]=h33;
     vst1q_f64(Gp[0]+4,h04);vst1q_f64(Gp[1]+4,h14);vst1q_f64(Gp[2]+4,h24);vst1q_f64(Gp[3]+4,h34);vst1q_f64(Gp[4]+4,h44);Gp[5][5]=h55;
-    for(int k=0;k<3;++k)vst1q_f64(bp_g+2*k,bg[k]);
+    for(int k=0;k<3;++k){vst1q_f64(bp_g+2*k,bg[k]);vst1q_f64(raw_s+2*k,raw[k]);vst1q_f64(ts_s+2*k,ts[k]);if constexpr(with_prior)vst1q_f64(old_s+2*k,old[k]);}
+#else
+    for(const auto& o:obs){
+        q_sum+=o.q;
+        for(int a=0;a<6;++a){
+            const double qa=o.p[a]*o.q;
+            for(int b=a;b<6;++b)Gp[a][b]=std::fma(qa,o.p[b],Gp[a][b]);
+            bp_g[a]=std::fma(qa,o.g_raw,bp_g[a]);
+            raw_s[a]=std::fma(qa,o.val,raw_s[a]);
+            ts_s[a]=std::fma(qa,o.tmpl,ts_s[a]);
+            if constexpr(with_prior)old_s[a]=std::fma(qa,o.c_prior,old_s[a]);
+        }
+        const double qt=o.q*o.tmpl;t7=std::fma(qt,o.tmpl,t7);r7=std::fma(qt,o.val,r7);
+        if constexpr(with_prior)o7=std::fma(qt,o.c_prior,o7);
+    }
+#endif
 
     if (q_sum < 6.0) return false;
     double saved_poly[6][6];
@@ -1509,15 +1538,26 @@ inline bool regress_raw_rb_half(
     // Step 2: Regularized 8x8 Cholesky normal equations on [poly6, g_guide, template_r]
     double G8[8][8]{}, rhs_v[8]{}, rhs_old[8]{};
     for(int a=0;a<6;++a) for(int b=a;b<6;++b)G8[a][b]=saved_poly[a][b];
-    float64x2_t cross[3]{};double rr6=0.,old6=0.,g66=0.,g67=0.;
+    double cross_s[6]{}, rr6=0., old6=0., g66=0., g67=0.;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float64x2_t cross[3]{};
     for(const auto& o:obs){const double g=o.g_raw*g_scale,qt=o.q*g;
         for(int k=0;k<3;++k){const auto qp=vld1q_f64(o.p+2*k)*o.q;cross[k]=vfmaq_n_f64(cross[k],qp,g);}
         rr6=std::fma(qt,o.val,rr6);g66=std::fma(qt,g,g66);g67=std::fma(qt,o.tmpl,g67);
         if constexpr(with_prior)old6=std::fma(qt,o.c_prior,old6);
     }
-    for(int k=0;k<3;++k){const int j=2*k;
-        vst1q_f64(rhs_v+j,raw[k]);if constexpr(with_prior)vst1q_f64(rhs_old+j,old[k]);
-        G8[j][6]=cross[k][0];G8[j+1][6]=cross[k][1];G8[j][7]=ts[k][0];G8[j+1][7]=ts[k][1];}
+    for(int k=0;k<3;++k)vst1q_f64(cross_s+2*k,cross[k]);
+#else
+    for(const auto& o:obs){const double g=o.g_raw*g_scale,qt=o.q*g;
+        for(int a=0;a<6;++a)cross_s[a]=std::fma(o.p[a]*o.q,g,cross_s[a]);
+        rr6=std::fma(qt,o.val,rr6);g66=std::fma(qt,g,g66);g67=std::fma(qt,o.tmpl,g67);
+        if constexpr(with_prior)old6=std::fma(qt,o.c_prior,old6);
+    }
+#endif
+    for(int a=0;a<6;++a){
+        rhs_v[a]=raw_s[a];if constexpr(with_prior)rhs_old[a]=old_s[a];
+        G8[a][6]=cross_s[a];G8[a][7]=ts_s[a];
+    }
     rhs_v[6]=rr6;rhs_v[7]=r7;G8[6][6]=g66;G8[6][7]=g67;G8[7][7]=t7;
     if constexpr(with_prior){rhs_old[6]=old6;rhs_old[7]=o7;}
 
@@ -2544,7 +2584,8 @@ inline RawRbSubgridBank build_raw_rb_subgrid_bank(
                     const int xx=c-wx0;MZ& q=pl[size_t(yy-first)*tw+xx];q.m+=weight;q.z+=weight*v;
                     cov[f][size_t(yy)*tw+xx]+=weight;
                     if(col!=1){auto& vt=dst.tiles[size_t(yy/B-first/B)*bank.nt_x+xx/B][col/2];
-                        if(vt.empty())vt.reserve(size_t(B*B/4)*bank.fold_frame_counts[f]);vt.push_back({float(xx),float(yy),v,weight});}
+                        if(vt.empty())vt.reserve(size_t(B*B/4)*bank.fold_frame_counts[f]);
+                        vt.push_back({float(xx),float(yy),v,weight});}
                 }
                 continue;
               }
@@ -3051,7 +3092,8 @@ inline std::vector<RawPeakEvent> search_twofold(
     // them before coefficient/rank allocation, for both routing branches.
     std::vector<float>().swap(b13);std::vector<float>().swap(b48);std::vector<float>().swap(cross_in);std::vector<float>().swap(cross_sm);
     if(save)for(int j=0;j<2;++j)pair->green[j]=std::move(gg[j]);
-    for(auto& v:gg)std::vector<float>().swap(v);for(auto& v:cc)std::vector<float>().swap(v);
+    for(auto& v:gg)std::vector<float>().swap(v);
+    for(auto& v:cc)std::vector<float>().swap(v);
     const bool rows=bank.packed && !compact && size_t(H1)*W1>=65536;
     std::array<std::vector<RawRbSubgridBank::RawCell>,2> sparse;
     std::array<std::vector<float>,2> rm_q{
@@ -3085,13 +3127,16 @@ inline std::vector<RawPeakEvent> search_twofold(
                         if(tags[slot]==ry)return t;
                         tags[slot]=ry;const float* p=g_1x.data()+size_t(ry)*W1;
                         for(int x=0;x<W1;){
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
                             if(x>=3 && x+7<W1){
                                 float32x4x4_t pack;pack.val[0]=vld1q_f32(p+x);
                                 pack.val[1]=pack.val[2]=pack.val[3]=vdupq_n_f32(0.f);
                                 for(int k=0;k<8;k++){auto u=vld1q_f32(p+x+k-3);
                                     for(int f=1;f<4;f++)pack.val[f]=vfmaq_n_f32(pack.val[f],u,lp.w[f][k]);}
                                 vst4q_f32(t+4*x,pack);x+=4;
-                            }else{
+                            }else
+#endif
+                            {
                                 t[x*4]=p[x];for(int f=1;f<4;f++){float z=0.f;
                                     for(int k=0;k<8;k++)z+=lp.w[f][k]*p[detail::idx_reflect101(x+k-3,W1)];
                                     t[4*x+f]=z;}++x;
@@ -3451,7 +3496,8 @@ inline RawRbPeakStats restore_raw_rb_peaks(
     auto sparse_apply=[&](int ch,const auto& events,const auto& eligible,const auto& prepared,RbChannelPeakStats& cst){
         std::vector<size_t> selected;
         for(size_t i=0;i<prepared.size();i++)if(prepared[i].estimate>1.e-7){
-            if(!(prepared[i].estimate<0x1p40))return false;selected.push_back(i);
+            if(!(prepared[i].estimate<0x1p40))return false;
+            selected.push_back(i);
         }
         if(selected.empty())return true;
         std::vector<float> pker,rker;detail::make_cv_gaussian_kernel(5.5,pker);detail::make_cv_gaussian_kernel(6.,rker);

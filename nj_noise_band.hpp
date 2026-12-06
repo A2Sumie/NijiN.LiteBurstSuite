@@ -1,5 +1,7 @@
 #include <cfloat>
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
 #include <arm_neon.h>
+#endif
 #pragma once
 #include <limits>
 #include "nj_native_colour.hpp"
@@ -261,7 +263,7 @@ inline void smooth_flat_into(const float* src,float* dst,int h,int w,double s,nj
     ws.kf.resize(size_t(r+1));
     for(int d=0;d<=r;++d)ws.kf[size_t(d)]=float(ws.kd[size_t(r+d)]/sum);
     
-    if(nt>=4 && resident_band_gauss(src,dst,h,w,ws.kf.data(),r))return;
+    if(nt>=1 && resident_band_gauss(src,dst,h,w,ws.kf.data(),r))return;
     ws.tmp.resize(size_t(h)*size_t(w));
     const float* __restrict kfp=ws.kf.data();
     const float z0=kfp[0];
@@ -507,8 +509,10 @@ inline Estimate measured_cached(const P& src,int H,int W,double y,double x,int c
 // proceeds through the original taps; each FP64 lane represents one output site.
 inline void hq40_fold8(const float* src,int width,int cy,int cx,const RegressionGeometry& p,
                        double rv,double shot,double sat,Estimate* output,uint8_t* enabled) {
-    float64x2_t sv[4]{},xv[4]{},yv[4]{};uint32x4_t ok0=vdupq_n_u32(~0u),ok1=ok0;
+    double sums[8]{},xs[8]{},ys[8]{};uint32_t ok[8]{1,1,1,1,1,1,1,1};
     const float* center=src+size_t(cy)*width+cx;
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+    float64x2_t sv[4]{},xv[4]{},yv[4]{};uint32x4_t ok0=vdupq_n_u32(~0u),ok1=ok0;
     for(const auto& t:p.coef){
         const float* s=center+t.offset;
         const float32x4_t v0=vld2q_f32(s).val[0],v1=vld2q_f32(s+8).val[0];
@@ -519,8 +523,20 @@ inline void hq40_fold8(const float* src,int width,int cy,int cx,const Regression
         float64x2_t vs[]={vcvt_f64_f32(vget_low_f32(v0)),vcvt_high_f64_f32(v0),vcvt_f64_f32(vget_low_f32(v1)),vcvt_high_f64_f32(v1)};
         for(int j=0;j<4;++j){sv[j]=vfmaq_n_f64(sv[j],vs[j],t.k);xv[j]=vfmaq_n_f64(xv[j],vs[j],t.ku);yv[j]=vfmaq_n_f64(yv[j],vs[j],t.kt);}
     }
-    double sums[8],xs[8],ys[8];uint32_t ok[8];vst1q_u32(ok,ok0);vst1q_u32(ok+4,ok1);
+    vst1q_u32(ok,ok0);vst1q_u32(ok+4,ok1);
     for(int j=0;j<4;j++){vst1q_f64(sums+2*j,sv[j]);vst1q_f64(xs+2*j,xv[j]);vst1q_f64(ys+2*j,yv[j]);}
+#else
+    const float sat_f=float(sat);
+    for(const auto& t:p.coef){
+        const float* s=center+t.offset;
+        for(int j=0;j<8;++j){
+            const float vf=s[2*j];
+            if(!(vf<sat_f && vf>=-FLT_MAX)) ok[j]=0;
+            const double v=double(vf);
+            sums[j]+=t.k*v; xs[j]+=t.ku*v; ys[j]+=t.kt*v;
+        }
+    }
+#endif
     for(int j=0;j<8;j++){
         enabled[j*3]=!!ok[j];if(!ok[j])continue;
         double a=sums[j]/p.sw,xx=xs[j]/p.sw-p.mx*a,yy=ys[j]/p.sw-p.my*a;
@@ -541,8 +557,10 @@ inline void quant_fold4(const P& src,int h,int w,const double* xx,const double* 
     }
     const auto& plan=taps[(cy%6)*6+cx%6][colour];
     const double* kernel=coeff.data()+size_t(id)*169;const float* p=src.data()+size_t(cy)*w+cx;
+    double mass=0.;
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
     using V=float64x2_t;V dx[2]={vld1q_f64(sx),vld1q_f64(sx+2)},dy[2]={vld1q_f64(sy),vld1q_f64(sy+2)};
-    V mx[2]{},my[2]{},ax[2]{},xy[2]{},ay[2]{},sv[2]{},xv[2]{},yv[2]{};double mass=0.;
+    V mx[2]{},my[2]{},ax[2]{},xy[2]{},ay[2]{},sv[2]{},xv[2]{},yv[2]{};
     uint32x4_t valid=vdupq_n_u32(~0u);
     for(const auto& d:plan){
         const double k=kernel[(d.dy+6)*13+d.dx+6];
@@ -561,6 +579,30 @@ inline void quant_fold4(const P& src,int h,int w,const double* xx,const double* 
         const double gx=(c*px-b*py)/det,gy=(a*py-b*px)/det,lv=(c*x*x-2.*b*x*y+a*y*y)/det;
         out[3*i]={v-gx*x-gy*y,std::max(1e-18,rv+shot*std::max(0.,v))*(1.+lv)/mass,true};enabled[3*i]=1;
     }
+#else
+    double mx[4]{},my[4]{},ax[4]{},xy[4]{},ay[4]{},sv[4]{},xv[4]{},yv[4]{};
+    uint32_t valid[4]{1,1,1,1};
+    const float sat_f=float(sat);
+    for(const auto& d:plan){
+        const double k=kernel[(d.dy+6)*13+d.dx+6];
+        const float* s=p+d.dy*w+d.dx;
+        for(int i=0;i<4;i++){
+            const float vf=s[2*i];
+            if(!(vf<sat_f && vf>=-FLT_MAX)) valid[i]=0;
+            const double u=double(d.dx)-sx[i],t=double(d.dy)-sy[i],ku=k*u,kt=k*t,obs=double(vf);
+            mx[i]+=k*u;my[i]+=k*t;ax[i]+=ku*u;xy[i]+=ku*t;ay[i]+=kt*t;
+            sv[i]+=k*obs;xv[i]+=ku*obs;yv[i]+=kt*obs;
+        }
+        mass+=k;
+    }
+    for(int i=0;i<4;i++){if(!valid[i])continue;double x=mx[i]/mass,y=my[i]/mass,v=sv[i]/mass;
+        double a=ax[i]/mass-x*x,b=xy[i]/mass-x*y,c=ay[i]/mass-y*y;
+        double px=xv[i]/mass-x*v,py=yv[i]/mass-y*v,det=a*c-b*b;
+        if(!(det>double(std::numeric_limits<float>::epsilon())*(a+c)*(a+c)))continue;
+        const double gx=(c*px-b*py)/det,gy=(a*py-b*px)/det,lv=(c*x*x-2.*b*x*y+a*y*y)/det;
+        out[3*i]={v-gx*x-gy*y,std::max(1e-18,rv+shot*std::max(0.,v))*(1.+lv)/mass,true};enabled[3*i]=1;
+    }
+#endif
 }
 
 } // namespace detail_flow

@@ -77,34 +77,72 @@ struct Moments {
     }
 };
 
+#if defined(__clang__)
+#define NF_NOINLINE [[clang::noinline]]
+#elif defined(__GNUC__)
+#define NF_NOINLINE __attribute__((noinline))
+#else
+#define NF_NOINLINE
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+using NF_D2 = float64x2_t;
+inline NF_D2 nf_dup2(double x) noexcept { return vdupq_n_f64(x); }
+inline NF_D2 nf_abs2(NF_D2 v) noexcept { return vabsq_f64(v); }
+inline NF_D2 nf_fma2(NF_D2 c, NF_D2 a, NF_D2 b) noexcept { return vfmaq_f64(c, a, b); }
+inline NF_D2 nf_fma2_n(NF_D2 c, NF_D2 a, double b) noexcept { return vfmaq_n_f64(c, a, b); }
+inline NF_D2 nf_mul2_n(NF_D2 a, double b) noexcept { return vmulq_n_f64(a, b); }
+inline double nf_lane(NF_D2 v, int i) noexcept { return i ? vgetq_lane_f64(v, 1) : vgetq_lane_f64(v, 0); }
+#else
+struct NF_D2 {
+    double v[2]{0.0, 0.0};
+    double& operator[](int i) noexcept { return v[i]; }
+    double operator[](int i) const noexcept { return v[i]; }
+    NF_D2 operator+(const NF_D2& o) const noexcept { return {{v[0]+o.v[0], v[1]+o.v[1]}}; }
+    NF_D2 operator-(const NF_D2& o) const noexcept { return {{v[0]-o.v[0], v[1]-o.v[1]}}; }
+    NF_D2 operator*(const NF_D2& o) const noexcept { return {{v[0]*o.v[0], v[1]*o.v[1]}}; }
+    NF_D2 operator/(const NF_D2& o) const noexcept { return {{v[0]/o.v[0], v[1]/o.v[1]}}; }
+    NF_D2 operator*(double s) const noexcept { return {{v[0]*s, v[1]*s}}; }
+    NF_D2 operator/(double s) const noexcept { return {{v[0]/s, v[1]/s}}; }
+    NF_D2& operator+=(const NF_D2& o) noexcept { v[0]+=o.v[0]; v[1]+=o.v[1]; return *this; }
+};
+inline NF_D2 operator-(double s, const NF_D2& o) noexcept { return {{s-o.v[0], s-o.v[1]}}; }
+inline NF_D2 nf_dup2(double x) noexcept { return {{x, x}}; }
+inline NF_D2 nf_abs2(NF_D2 x) noexcept { return {{std::fabs(x.v[0]), std::fabs(x.v[1])}}; }
+inline NF_D2 nf_fma2(NF_D2 c, NF_D2 a, NF_D2 b) noexcept { return {{std::fma(a.v[0], b.v[0], c.v[0]), std::fma(a.v[1], b.v[1], c.v[1])}}; }
+inline NF_D2 nf_fma2_n(NF_D2 c, NF_D2 a, double b) noexcept { return {{std::fma(a.v[0], b, c.v[0]), std::fma(a.v[1], b, c.v[1])}}; }
+inline NF_D2 nf_mul2_n(NF_D2 a, double b) noexcept { return {{a.v[0]*b, a.v[1]*b}}; }
+inline double nf_lane(NF_D2 v, int i) noexcept { return v.v[i]; }
+#endif
+
 struct OrderedJetRun {
-    using V=float64x2_t;
+    using V=NF_D2;
     struct Tap {double u,v,z,obw,var;};
     static constexpr int cap=32;
     Moments* dest[4]{};int count=0;Tap queue[cap];
     Moments discard[2]{};
     static V pair(double a,double b){return V{a,b};}
-    static void store(V v,double& a,double& b){a=v[0];b=v[1];}
-    [[clang::noinline]] void emitrow(int j){
+    static void store(V v,double& a,double& b){a=nf_lane(v,0);b=nf_lane(v,1);}
+    NF_NOINLINE void emitrow(int j){
         struct Design {V f[6],q,w;double z;};
         Moments *l=dest[2*j],*r=dest[2*j+1];if(!l&&!r)return;
         Design d[cap];Moments& a=l?*l:discard[0],&b=r?*r:discard[1];
         V qsum=pair(a.expected,b.expected),qsq=pair(a.expected_sq,b.expected_sq),zsq=pair(a.z2,b.z2);
         V wsum=pair(a.g[0][0],b.g[0][0]),wsig=pair(a.b[0],b.b[0]);
         for(int i=0;i<count;i++){
-            const auto& t=queue[i];auto& s=d[i];const auto u=pair(t.u,t.u-1.),v=vdupq_n_f64(t.v-j);
+            const auto& t=queue[i];auto& s=d[i];const auto u=pair(t.u,t.u-1.),v=nf_dup2(t.v-j);
             s.f[1]=u;s.f[2]=v;s.f[3]=u*u;s.f[4]=u*v;s.f[5]=v*v;s.z=t.z;
-            s.q=((1.-vabsq_f64(u))*(1.-vabsq_f64(v)))*t.obw;s.w=s.q/t.var;
-            qsum+=s.q;qsq=vfmaq_f64(qsq,s.q,s.q);zsq=vfmaq_n_f64(zsq,s.w*t.z,t.z);
-            wsum+=s.w;wsig=vfmaq_n_f64(wsig,s.w,t.z);
+            s.q=((1.-nf_abs2(u))*(1.-nf_abs2(v)))*t.obw;s.w=s.q/t.var;
+            qsum+=s.q;qsq=nf_fma2(qsq,s.q,s.q);zsq=nf_fma2_n(zsq,s.w*t.z,t.z);
+            wsum+=s.w;wsig=nf_fma2_n(wsig,s.w,t.z);
         }
         store(qsum,a.expected,b.expected);store(qsq,a.expected_sq,b.expected_sq);store(zsq,a.z2,b.z2);
         store(wsum,a.g[0][0],b.g[0][0]);store(wsig,a.b[0],b.b[0]);
         auto column=[&]<int K>(){
             V rhs=pair(a.b[K],b.b[K]),first=pair(a.g[K][0],b.g[K][0]),g[K];
             for(int l=1;l<=K;l++)g[l-1]=pair(a.g[K][l],b.g[K][l]);
-            for(int i=0;i<count;i++){const auto& s=d[i];const V wf=s.w*s.f[K];rhs=vfmaq_n_f64(rhs,wf,s.z);first+=wf;
-                for(int l=1;l<=K;l++)g[l-1]=vfmaq_f64(g[l-1],wf,s.f[l]);}
+            for(int i=0;i<count;i++){const auto& s=d[i];const V wf=s.w*s.f[K];rhs=nf_fma2_n(rhs,wf,s.z);first+=wf;
+                for(int l=1;l<=K;l++)g[l-1]=nf_fma2(g[l-1],wf,s.f[l]);}
             store(rhs,a.b[K],b.b[K]);store(first,a.g[K][0],b.g[K][0]);
             for(int l=1;l<=K;l++)store(g[l-1],a.g[K][l],b.g[K][l]);
         };
@@ -119,44 +157,44 @@ struct OrderedJetRun {
 };
 
 struct NodeDuo {
-    using V=float64x2_t;
+    using V=NF_D2;
     V g[21]{},b[6]{},z2{},expect{},qsq{};
     static inline V pair(double l,double r){return V{l,r};}
     inline void add(const Vec& f,V zz,V q,V vv){
-        const V w=vdivq_f64(q,vv),wz=vmulq_f64(w,zz);
-        expect=vaddq_f64(expect,q);qsq=vfmaq_f64(qsq,q,q);z2=vfmaq_f64(z2,wz,zz);
-        b[0]=vfmaq_f64(b[0],w,zz);g[0]=vaddq_f64(g[0],w);
+        const V w=q/vv,wz=w*zz;
+        expect=expect+q;qsq=nf_fma2(qsq,q,q);z2=nf_fma2(z2,wz,zz);
+        b[0]=nf_fma2(b[0],w,zz);g[0]=g[0]+w;
         int k=1;for(int i=1;i<6;i++){
-            V u=vmulq_n_f64(w,f[i]);b[i]=vfmaq_f64(b[i],u,zz);g[k]=vaddq_f64(g[k],u);++k;
-            for(int j=1;j<=i;j++,k++)g[k]=vfmaq_n_f64(g[k],u,f[j]);
+            V u=nf_mul2_n(w,f[i]);b[i]=nf_fma2(b[i],u,zz);g[k]=g[k]+u;++k;
+            for(int j=1;j<=i;j++,k++)g[k]=nf_fma2_n(g[k],u,f[j]);
         }
     }
     void store(Moments &a,Moments &b0)const{
-        auto take=[](V v,double &a,double &b){a=vgetq_lane_f64(v,0);b=vgetq_lane_f64(v,1);};
+        auto take=[](V v,double &a,double &b){a=nf_lane(v,0);b=nf_lane(v,1);};
         take(z2,a.z2,b0.z2);take(expect,a.expected,b0.expected);take(qsq,a.expected_sq,b0.expected_sq);
         int k=0;for(int i=0;i<6;i++){take(b[i],a.b[i],b0.b[i]);for(int j=0;j<=i;j++,k++)take(g[k],a.g[i][j],b0.g[i][j]);}
     }
 };
 struct StaticPacket{
-    using V=float64x2_t;
+    using V=NF_D2;
     struct Tap{V z,weight,var;int index;};
     static constexpr int cap=32;
     Tap list[cap];NodeDuo* dest[4]{};int n=0;
-    [[clang::noinline]] void apply(NodeDuo& p,int corner){
+    NF_NOINLINE void apply(NodeDuo& p,int corner){
         struct Lane {V w,z;const Vec* f;};
         Lane set[cap];V expected=p.expect,ss=p.qsq,z2=p.z2,g0=p.g[0],b0=p.b[0];
         for(int i=0;i<n;i++){
             const auto& t=list[i];const auto& f=jets()[t.index][corner];const V q=t.weight*f.shape,w=q/t.var;
-            set[i]={w,t.z,&f.b};expected+=q;ss=vfmaq_f64(ss,q,q);z2=vfmaq_f64(z2,w*t.z,t.z);
-            g0+=w;b0=vfmaq_f64(b0,w,t.z);
+            set[i]={w,t.z,&f.b};expected+=q;ss=nf_fma2(ss,q,q);z2=nf_fma2(z2,w*t.z,t.z);
+            g0+=w;b0=nf_fma2(b0,w,t.z);
         }
         p.expect=expected;p.qsq=ss;p.z2=z2;p.g[0]=g0;p.b[0]=b0;
         auto col=[&]<int I>(){
             constexpr int pos=I*(I+1)/2;V rhs=p.b[I],first=p.g[pos],g[I];
             for(int j=1;j<=I;j++)g[j-1]=p.g[pos+j];
             for(int k=0;k<n;k++){const auto& t=set[k];const auto& f=*t.f;V wf=t.w*f[I];
-                rhs=vfmaq_f64(rhs,wf,t.z);first+=wf;
-                for(int j=1;j<=I;j++)g[j-1]=vfmaq_n_f64(g[j-1],wf,f[j]);}
+                rhs=nf_fma2(rhs,wf,t.z);first+=wf;
+                for(int j=1;j<=I;j++)g[j-1]=nf_fma2_n(g[j-1],wf,f[j]);}
             p.b[I]=rhs;p.g[pos]=first;for(int j=1;j<=I;j++)p.g[pos+j]=g[j-1];
         };
         col.template operator()<1>();col.template operator()<2>();col.template operator()<3>();col.template operator()<4>();col.template operator()<5>();
@@ -246,7 +284,8 @@ struct StaticSubcells{
             for(int j=0;j<3;j++){const int v=states[j];
                 if(!v){lane.select[j]=-2;continue;}if(v==mask){lane.select[j]=-1;continue;}
                 int a=0;while(a<lane.num&&lane.bits[a]!=v)++a;
-                if(a==lane.num)lane.bits[lane.num++]=v;lane.select[j]=a;
+                if(a==lane.num)lane.bits[lane.num++]=v;
+                lane.select[j]=a;
             }
             for(int k=0;k<4;k++)for(int j=0;j<lane.num;j++)if(lane.bits[j]&(1<<k))lane.add[k]|=1<<j;
             for(int f=0;f<2;f++){lane.p[f].resize(n);for(int aux=0;aux<lane.num;aux++)lane.aux[f][aux].resize(n);}
@@ -799,7 +838,8 @@ Stats refine(float* im,int H,int W,int sc,int core0,int core1,const uint8_t cfa[
                 const int lx=std::max(0,x0/2-4),rx=std::min(W/2,(x1+1)/2+4),ly=std::max(0,y0/2-4),ry=std::min(H/2,(y1+1)/2+4);
                 for(size_t n:ids)if(n&&paired){
                     uint32_t bits=0;for(int y=ly;y<ry&&!bits;y++){uint32_t v=0;const size_t z=size_t(y)*(W/2);
-                        for(int x=lx;x<rx;x++)v|=std::bit_cast<uint32_t>(fy[n][z+x])|std::bit_cast<uint32_t>(fx[n][z+x]);bits=v<<1;}
+                        for(int x=lx;x<rx;x++)v|=std::bit_cast<uint32_t>(fy[n][z+x])|std::bit_cast<uint32_t>(fx[n][z+x]);
+                        bits=v<<1;}
                     paired=bits==0;
                 }
             }
@@ -821,6 +861,7 @@ Stats refine(float* im,int H,int W,int sc,int core0,int core1,const uint8_t cfa[
             bool bayer=true;for(int y=0;y<6;y++)for(int x=0;x<6;x++)bayer&=cfa[y][x]==cfa[y&1][x&1];
             for(int ay=y0;ay<y1;++ay) {
                 for(int ax=x0;ax<x1;++ax) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
                     if(bayer&&ax>=2&&ay>=2&&ay+2<H&&ax+7<x1&&ax+9<W){
                         const float* p=raw[0].data()+size_t(ay)*W+ax;
                         auto* dest=anchor_means.data()+size_t(ay-y0)*aw+ax-x0;
@@ -837,6 +878,7 @@ Stats refine(float* im,int H,int W,int sc,int core0,int core1,const uint8_t cfa[
                         }
                         ax+=7;continue;
                     }
+#endif
                     if(ax>=2 && ay>=2 && ax+2<W && ay+2<H){
                         const auto& group=anchor_taps[(ay%6)*6+ax%6];
                         const float* center=raw[0].data()+size_t(ay)*W+ax;
@@ -910,10 +952,11 @@ Stats refine(float* im,int H,int W,int sc,int core0,int core1,const uint8_t cfa[
                                 const size_t n=u?n1:n0;if(!n)continue;
                                 const auto* wp=mw[n].data();const int hh=H/2,hw=W/2;
                                 int xx=xx0;const float yh=(float(yy)+.5f)*.5f-.5f;
+                                for(;xx<end && xx<2;xx+=2)wrow[(xx-xx0)/2][u]=heraw_motion_surface::detail::sample_clamped(wp,hh,hw,(float(xx)+.5f)*.5f-.5f,yh);
+#if defined(__aarch64__) && defined(__ARM_NEON)
                                 const float yc=std::clamp(yh,0.f,float(hh-1));
                                 const int ry=int(yc);const float wy=yc-float(ry);
                                 const float* r0=wp+size_t(ry)*hw,*r1=wp+size_t(std::min(ry+1,hh-1))*hw;
-                                for(;xx<end && xx<2;xx+=2)wrow[(xx-xx0)/2][u]=heraw_motion_surface::detail::sample_clamped(wp,hh,hw,(float(xx)+.5f)*.5f-.5f,yh);
                                 for(;xx+6<end && (xx-1)/2+4<hw;xx+=8){
                                     const int bx=(xx-1)/2;
                                     const float wx=(i?.25f:.75f);
@@ -921,6 +964,7 @@ Stats refine(float* im,int H,int W,int sc,int core0,int core1,const uint8_t cfa[
                                     auto g=vfmaq_n_f32(wy*vfmaq_n_f32(v,d-v,wx),vfmaq_n_f32(a,b-a,wx),1.f-wy);
                                     for(int l=0;l<4;l++)wrow[(xx-xx0)/2+l][u]=g[l];
                                 }
+#endif
                                 for(;xx<end;xx+=2)wrow[(xx-xx0)/2][u]=heraw_motion_surface::detail::sample_clamped(wp,hh,hw,(float(xx)+.5f)*.5f-.5f,yh);
                             }
                             for(int xx=x0+((i-x0)&1);xx<x1&&xx<2*(W/2);xx+=2){
@@ -930,7 +974,8 @@ Stats refine(float* im,int H,int W,int sc,int core0,int core1,const uint8_t cfa[
                                 for(int u=0;u<2;++u){const size_t n=nn[u];if(!n)continue;
                                     const float val=raw[n][site];if(!std::isfinite(val)||val>=sat[u])continue;
                                     const float obw=wrow[(xx-xx0)/2][u];
-                                    if(!(obw>.20f))continue;const size_t off=size_t(yy-y0)*aw+xx-x0;
+                                    if(!(obw>.20f))continue;
+                                    const size_t off=size_t(yy-y0)*aw+xx-x0;
                                     const double var=common?cal[off].var:noise.frame_variance(n,gv);
                                     if(val>=sat[u]-(common?cal[off].guard:2.*std::sqrt(var)))continue;
                                     wt[u]=obw;rv[u]=var;z[u]=val;
