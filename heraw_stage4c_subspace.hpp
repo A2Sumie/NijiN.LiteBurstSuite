@@ -4,6 +4,7 @@
 //   3. M5-2: Per-channel [-1, 1)^2 CFA sublattice & Brillouin coset damped SVD unmixing
 // Pure 7-bit ASCII C++20 header. Zero heap allocations inside tile workers; 2-color parallel COLA.
 #pragma once
+#include "sub100_task_qos.hpp"
 
 #include <algorithm>
 #include <array>
@@ -317,6 +318,19 @@ inline double conservative_censored_lower_bound(double clip_level, double adc_st
 
 // M2: Enforce conservative forward-projection inequalities A x >= L on right-censored raw sites.
 // Strictly preserves all pixels supported by unsaturated observations (inv_m == 0 when unsat_mass > 0).
+struct CensorMeasures {
+    bool ready=false,collar=false;
+    int wr0=0,wr1=0,wc0=0,wc1=0;
+    std::vector<std::array<float,2>> med_flow;std::vector<float> iqr_flow;
+    std::vector<float> unsat_mass,unsat_core_wsum,bound_wsum,bound_vsum,dir_vsum,dir_wsum,crs_vsum,crs_wsum;
+    struct ClippedObs {
+        int y_c_out = 0;
+        int x_c_out = 0;
+        uint8_t ch = 0;
+        float lower = 0.0f;
+    };
+    std::vector<ClippedObs> clipped_list;
+};
 inline size_t enforce_censored_site_projections(
     float* rgb,
     int H1,
@@ -335,7 +349,7 @@ inline size_t enforce_censored_site_projections(
     bool bracket_exposures = true,
     bool allow_wb_headroom_prior = false,
     uint8_t* bound_only_mask_out = nullptr,
-    uint8_t* completion_mask = nullptr) {
+    uint8_t* completion_mask = nullptr,int hq_workers=1, CensorMeasures* shared=nullptr) {
     const int N = static_cast<int>(frames_lin.size());
     if (!rgb || N <= 0 || H1 < 4 || W1 < 4 || (out_scale != 1 && out_scale != 2)) return 0;
     if (static_cast<int>(fspecs.size()) < N) return 0;
@@ -345,6 +359,10 @@ inline size_t enforce_censored_site_projections(
     const int y1_1x = detail::clamp_i(core_y1_1x > 0 ? core_y1_1x : H1, y0_1x, H1);
     if (y0_1x >= y1_1x) return 0;
 
+    CensorMeasures local;
+    CensorMeasures& bank = shared ? *shared : local;
+    if (!bank.ready) {
+        bank.ready=true;
     // Fast pre-scan near core [y0_1x, y1_1x), then expand into available halo so highlights
     // straddling stripe or tile boundaries see identical dome & collar support across all modes.
     const int quick_r0 = std::max(0, y0_1x - 10);
@@ -404,11 +422,15 @@ inline size_t enforce_censored_site_projections(
     if (clip_r_max < clip_r_min) return 0;
 
     // Restrict accumulation window around clipped sites (+24 px margin into available halo for collar moments)
-    const int wr0 = std::max(0, clip_r_min - 24);
-    const int wr1 = std::min(H1, clip_r_max + 25);
-    const int wc0 = std::max(0, clip_c_min - 24);
-    const int wc1 = std::min(W1, clip_c_max + 25);
+    bank.wr0 = std::max(0, clip_r_min - 24);
+    bank.wr1 = std::min(H1, clip_r_max + 25);
+    bank.wc0 = std::max(0, clip_c_min - 24);
+    bank.wc1 = std::min(W1, clip_c_max + 25);
 
+    }
+    const int wr0=bank.wr0,wr1=bank.wr1,wc0=bank.wc0,wc1=bank.wc1;
+    if(wr0>=wr1 || wc0>=wc1)return 0;
+    const bool build=bank.med_flow.empty();
     const int full_H1 = opt.full_H1 > 0 ? opt.full_H1 : H1;
     const int full_W1 = opt.full_W1 > 0 ? opt.full_W1 : W1;
     const float opt_cy = 0.5f * float(full_H1);
@@ -416,8 +438,9 @@ inline size_t enforce_censored_site_projections(
     const float inv_opt_r = 1.0f / std::max(1.0f, std::max(opt_cy, opt_cx));
 
     // Robust global median flow per frame over UNSATURATED cells to clamp runaway flow inside flat/clipped patches
-    std::vector<std::array<float, 2>> med_flow(static_cast<size_t>(N), {0.0f, 0.0f});
-    std::vector<float> iqr_flow(static_cast<size_t>(N), 999.0f);
+    auto& med_flow=bank.med_flow;auto& iqr_flow=bank.iqr_flow;
+    if(build){
+    med_flow.resize(size_t(N),{0.f,0.f});iqr_flow.resize(size_t(N),999.f);
     for (int n = 1; n < N; ++n) {
         if (n >= int(flows_fx.size()) || flows_fx[n].empty() || flows_fy[n].empty()) continue;
         const float* fp_n = (frames_lin[n].size() >= size_t(H1) * size_t(W1)) ? frames_lin[n].data() : nullptr;
@@ -456,6 +479,7 @@ inline size_t enforce_censored_site_projections(
         }
     }
 
+    }
     const int sub_oy0 = std::max(0, (wr0 - 4) * out_scale);
     const int sub_oy1 = std::min(H_out, (wr1 + 4) * out_scale);
     const int sub_ox0 = std::max(0, (wc0 - 4) * out_scale);
@@ -464,19 +488,13 @@ inline size_t enforce_censored_site_projections(
     const int sub_ow = std::max(1, sub_ox1 - sub_ox0);
     const size_t n_sub3 = size_t(sub_oh) * size_t(sub_ow) * 3u;
 
-    std::vector<float> unsat_mass(n_sub3, 0.0f);
-    std::vector<float> unsat_core_wsum(n_sub3, 0.0f);
-    std::vector<float> bound_wsum(n_sub3, 0.0f);
-    std::vector<float> bound_vsum(n_sub3, 0.0f);
+    auto& unsat_mass=bank.unsat_mass;if(build)unsat_mass.assign(n_sub3,0.f);
+    auto& unsat_core_wsum=bank.unsat_core_wsum;if(build)unsat_core_wsum.assign(n_sub3,0.f);
+    auto& bound_wsum=bank.bound_wsum;if(build)bound_wsum.assign(n_sub3,0.f);
+    auto& bound_vsum=bank.bound_vsum;if(build)bound_vsum.assign(n_sub3,0.f);
 
-    struct ClippedObs {
-        int y_c_out = 0;
-        int x_c_out = 0;
-        uint8_t ch = 0;
-        float lower = 0.0f;
-    };
-    std::vector<ClippedObs> clipped_list;
-    clipped_list.reserve(4096);
+    using ClippedObs [[maybe_unused]]=CensorMeasures::ClippedObs;
+    auto& clipped_list=bank.clipped_list;if(build)clipped_list.reserve(4096);
 
     auto ch_shift = [&](int n, uint8_t ch, int rr, int cc, bool near_sat, float& dy_tot, float& dx_tot) noexcept {
         const float yh = detail::clamp_f(0.5f * float(rr), 0.0f, float(std::max(0, Hh - 1)));
@@ -507,6 +525,36 @@ inline size_t enforce_censored_site_projections(
         dx_tot = dx;
     };
 
+    const int threads=std::max(1,std::min(hq_workers,(sub_oh+63)/64));
+    std::vector<int> halo(N,0);
+    if(threads>1){
+        // Source-coordinate optical displacement is bounded on the entire
+        // sensor including the original tile origin and global radial centre.
+        const double yo=std::max(std::abs(double(opt.origin_y_1x)-opt_cy),std::abs(double(opt.origin_y_1x)+H1-opt_cy));
+        const double xo=std::max(std::abs(double(opt.origin_x_1x)-opt_cx),std::abs(double(opt.origin_x_1x)+W1-opt_cx));
+        const double rad=(yo*yo+xo*xo)*double(inv_opt_r)*inv_opt_r;
+        const double lc=yo*std::max(std::abs(double(opt.lca_r_k1))+std::abs(double(opt.lca_r_k2))*rad,
+                                    std::abs(double(opt.lca_b_k1))+std::abs(double(opt.lca_b_k2))*rad);
+        for(int n=0;n<N;n++){
+            double maxfy=n?std::abs(double(med_flow[n][1]))+1.5:0.;
+            if(n&&n<int(flows_fy.size()))for(float v:flows_fy[n])maxfy=std::max(maxfy,2.*std::abs(double(v)));
+            double o=0.;if(opt.frame_ois_shifts&&opt.frame_ois_shifts->size()>=size_t(n+1)*4)
+                for(int col:{0,2})o=std::max(o,std::abs(double((*opt.frame_ois_shifts)[4*n+col])));
+            const double extent=(maxfy+lc+o)*1.00001+8.;
+            halo[n]=extent<double(H1)?int(std::ceil(extent)):H1;
+        }
+    }
+    auto bands=[&](int n,auto&& fn){
+        auto work=[&](int t){
+            int lo=sub_oy0+int(int64_t(sub_oh)*t/threads),hi=sub_oy0+int(int64_t(sub_oh)*(t+1)/threads);
+            int y0=threads==1||t==0?0:std::max(0,lo/out_scale-halo[n]);
+            int y1=threads==1||t+1==threads?H1:std::min(H1,(hi+out_scale-1)/out_scale+halo[n]);
+            fn(t,lo,hi,y0,y1);
+        };
+        std::vector<hqp::Joining> workers;for(int t=1;t<threads;t++)workers.emplace_back([&,t]{work(t);});work(0);
+    };
+    struct Hit{size_t key;ClippedObs obs;};
+    if(build)
     for (int n = 0; n < N; ++n) {
         if (frames_lin[n].size() < size_t(H1) * size_t(W1)) continue;
         const auto& sp = fspecs[n];
@@ -514,7 +562,9 @@ inline size_t enforce_censored_site_projections(
         const float* fp = frames_lin[n].data();
         const float* mwp = (n < int(mw_half.size()) && mw_half[n].size() >= size_t(Hh) * size_t(Wh)) ? mw_half[n].data() : nullptr;
 
-        for (int rr = wr0; rr < wr1; ++rr) {
+        std::vector<std::vector<Hit>> parts(threads);
+        bands(n,[&](int t,int blo,int bhi,int qa,int qb){
+        for(int rr=std::max(wr0,qa);rr<std::min(wr1,qb);++rr) {
             const float* frow = fp + size_t(rr) * size_t(W1);
             const uint8_t* rcfa = cfa6x6[rr % 6];
             const float yh = 0.5f * float(rr);
@@ -541,8 +591,8 @@ inline size_t enforce_censored_site_projections(
                     const float inv_ru = 1.0f / rad_u;
                     const float rad_c = ((ch == 1) ? 1.10f : 1.55f) * float(out_scale);
                     const float inv_rc = 1.0f / rad_c;
-                    const int oy0 = std::max(sub_oy0, int(std::ceil(yc_out - rad_u + 1e-4f)));
-                    const int oy1 = std::min(sub_oy1 - 1, int(std::floor(yc_out + rad_u - 1e-4f)));
+                    const int oy0 = std::max(blo, int(std::ceil(yc_out - rad_u + 1e-4f)));
+                    const int oy1 = std::min(bhi - 1, int(std::floor(yc_out + rad_u - 1e-4f)));
                     const int ox0 = std::max(sub_ox0, int(std::ceil(xc_out - rad_u + 1e-4f)));
                     const int ox1 = std::min(sub_ox1 - 1, int(std::floor(xc_out + rad_u - 1e-4f)));
                     const float w_obs = mw / std::max(1e-8f, sp.sigma_read * sp.sigma_read);
@@ -568,8 +618,8 @@ inline size_t enforce_censored_site_projections(
                     if (lower <= 0.0f) continue;
                     const float rad_b = ((ch == 1) ? 1.5f : 2.0f) * float(out_scale);
                     const float inv_rb = 1.0f / rad_b;
-                    const int oy0 = std::max(sub_oy0, int(std::ceil(yc_out - rad_b + 1e-4f)));
-                    const int oy1 = std::min(sub_oy1 - 1, int(std::floor(yc_out + rad_b - 1e-4f)));
+                    const int oy0 = std::max(blo, int(std::ceil(yc_out - rad_b + 1e-4f)));
+                    const int oy1 = std::min(bhi - 1, int(std::floor(yc_out + rad_b - 1e-4f)));
                     const int ox0 = std::max(sub_ox0, int(std::ceil(xc_out - rad_b + 1e-4f)));
                     const int ox1 = std::min(sub_ox1 - 1, int(std::floor(xc_out + rad_b - 1e-4f)));
                     for (int oy = oy0; oy <= oy1; ++oy) {
@@ -592,10 +642,14 @@ inline size_t enforce_censored_site_projections(
                     }
                     const int y_ci = detail::clamp_i(int(std::lround(yc_out)), sub_oy0, sub_oy1 - 1);
                     const int x_ci = detail::clamp_i(int(std::lround(xc_out)), sub_ox0, sub_ox1 - 1);
-                    clipped_list.push_back({y_ci, x_ci, ch, lower});
+                    if(y_ci>=blo&&y_ci<bhi){parts[t].push_back({size_t(rr)*W1+cc,{y_ci,x_ci,ch,lower}});}
                 }
             }
         }
+        });
+        std::vector<Hit> ordered;for(auto& v:parts)ordered.insert(ordered.end(),v.begin(),v.end());
+        std::sort(ordered.begin(),ordered.end(),[](const Hit& a,const Hit& b){return a.key<b.key;});
+        for(const Hit& h:ordered)clipped_list.push_back(h.obs);
     }
     if (clipped_list.empty()) return 0;
 
@@ -775,8 +829,15 @@ inline size_t enforce_censored_site_projections(
 
             // Accumulate unclipped linear RAW support over the entire highlight + collar window [sub_oy0, sub_oy1) x [sub_ox0, sub_ox1)
             // so regression moments are strictly linear and 100% invariant to Stage-5 glint_desat chroma attenuation.
-            std::vector<float> dir_vsum(n_sub3, 0.0f), dir_wsum(n_sub3, 0.0f);
-            std::vector<float> crs_vsum(n_sub3, 0.0f), crs_wsum(n_sub3, 0.0f);
+            auto& dir_vsum=bank.dir_vsum;
+            auto& dir_wsum=bank.dir_wsum;
+            auto& crs_vsum=bank.crs_vsum;
+            auto& crs_wsum=bank.crs_wsum;
+            if(!bank.collar){
+            dir_vsum.assign(n_sub3,0.f);
+            dir_wsum.assign(n_sub3,0.f);
+            crs_vsum.assign(n_sub3,0.f);
+            crs_wsum.assign(n_sub3,0.f);
             const float rad_fine = 0.80f * float(out_scale);
             const float inv_rad_fine = 1.0f / rad_fine;
             const float rad_crs = 2.15f * float(out_scale);
@@ -829,7 +890,7 @@ inline size_t enforce_censored_site_projections(
                 const int cc_hi = std::min(W1, int(std::ceil(float(sub_ox1 - 1) / float(out_scale) + max_dx + pad_1x)) + 1);
                 if (rr_lo >= rr_hi || cc_lo >= cc_hi) continue;
 
-                for (int rr = rr_lo; rr < rr_hi; ++rr) {
+                bands(n,[&](int,int blo,int bhi,int qa,int qb){for(int rr=std::max(qa,rr_lo);rr<std::min(qb,rr_hi);++rr) {
                     const float* frow = fp + size_t(rr) * size_t(W1);
                     const uint8_t* rcfa = cfa6x6[rr % 6];
                     const float yh = 0.5f * float(rr);
@@ -847,8 +908,8 @@ inline size_t enforce_censored_site_projections(
                         if (y_anc < -1.0f || y_anc > float(H1) || x_anc < -1.0f || x_anc > float(W1)) continue;
                         const float yc_out = y_anc * float(out_scale);
                         const float xc_out = x_anc * float(out_scale);
-                        const int oy0 = std::max(sub_oy0, int(std::ceil(yc_out - rad_crs + 1e-4f)));
-                        const int oy1 = std::min(sub_oy1 - 1, int(std::floor(yc_out + rad_crs - 1e-4f)));
+                        const int oy0 = std::max(blo, int(std::ceil(yc_out - rad_crs + 1e-4f)));
+                        const int oy1 = std::min(bhi - 1, int(std::floor(yc_out + rad_crs - 1e-4f)));
                         const int ox0 = std::max(sub_ox0, int(std::ceil(xc_out - rad_crs + 1e-4f)));
                         const int ox1 = std::min(sub_ox1 - 1, int(std::floor(xc_out + rad_crs - 1e-4f)));
                         if (oy0 > oy1 || ox0 > ox1) continue;
@@ -876,8 +937,11 @@ inline size_t enforce_censored_site_projections(
                         }
                     }
                 }
+                });
             }
 
+            bank.collar=true;
+            }
             std::vector<float> zone(roi_n1, 0.0f);
             detail::sep_gauss_2d_clamped(partial.data(), zone.data(), roi_h, roi_w, 0.75f * float(out_scale));
             partial.clear();

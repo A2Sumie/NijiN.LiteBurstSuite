@@ -95,6 +95,8 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "heraw_scale_4to3.hpp"
 #include "heraw_tele_roi.hpp"
 #include "heraw_autoframe.hpp"
+#include "native_field.hpp"
+#include <future>
 #if !defined(__APPLE__)
 #include "heraw_gpu_vulkan.hpp"
 #endif
@@ -3840,12 +3842,16 @@ static void recover_rigid_motion_patches(
             int by = gr * stride;
             for (int gc = 0; gc < gW; ++gc) {
                 int bx = gc * stride;
-                double mw_sum_d = 0.0, gf_sum_d = 0.0, iv_sum_d = 0.0, h1_sum_d = 0.0, gp_sum_d = 0.0;
+                double mw_sum_d=0.0;
+                for(int r=by;r<by+win;r+=2)
+                    for(int c=bx;c<bx+win;c+=2)mw_sum_d+=double(mw_io[size_t(r)*Wh+c]);
+                const float inv_n=1.f/64.f;
+                if(float(mw_sum_d)*inv_n>.40f)continue;
+                double gf_sum_d=0.0,iv_sum_d=0.0,h1_sum_d=0.0,gp_sum_d=0.0;
                 int gp_cnt = 0, gp_al = 0;
                 for (int r = by; r < by + win; r += 2) {
                     for (int c = bx; c < bx + win; c += 2) {
                         size_t i = (size_t)r * Wh + c;
-                        mw_sum_d += (double)mw_io[i];
                         gf_sum_d += (double)grad_f[i];
                         iv_sum_d += (double)std::max(0.0f, ref_w[i]);
                         if (ref_h1_half && r >= 1 && r + 1 < Hh && c >= 1 && c + 1 < Wh) {
@@ -3859,10 +3865,8 @@ static void recover_rigid_motion_patches(
                         }
                     }
                 }
-                const float mw_sum = (float)mw_sum_d, gf_sum = (float)gf_sum_d, iv_sum = (float)iv_sum_d;
+                const float gf_sum = (float)gf_sum_d, iv_sum = (float)iv_sum_d;
                 const float h1_sum = (float)h1_sum_d, gp_sum = (float)gp_sum_d;
-                const float inv_n = 1.0f / 64.0f;
-                if (mw_sum * inv_n > 0.40f) continue; // Already static-aligned
                 const float iv_loc = iv_sum * inv_n;
                 const float loc_ref = std::max(1e-6f, (iv_loc + gf_sum * inv_n) / 0.20f);
                 if (ref_h1_half && gp_cnt > 0 && ((h1_sum > 2.5f * gp_sum && h1_sum > 0.020f * loc_ref * float(gp_cnt)) || gp_al * 100 >= gp_cnt * 18)) continue;
@@ -5962,6 +5966,7 @@ struct PipelineConfig {
     int chroma_pyr_levels = 5;                // 5 (GC2S L=5 default) | 3 (legacy L=3 A/B)
     std::string streaming_mode = "auto";      // auto | on | off
     double mem_budget_gb = 4.0;
+    bool mem_budget_explicit = false;
     std::string codec_constraint = "off";     // off | box | probit
     std::string sat_model = "hard";           // hard | probit
     std::string highlight_mode = "legacy";    // legacy | oklab-stage | hard-clip
@@ -6276,7 +6281,7 @@ static void print_cli_help(const char* prog) {
         "  --lens-profile <sel>       Optical .nlens v1 profile: auto (default) | off | <path.nlens>\n"
         "  --metrics-json <file>      Explicit path for Burst Suitability & Split-Half FRC JSON scorecard\n"
         "  --exr-precision <half|float>  OpenEXR sample precision (default: half)\n"
-        "  --exr-parts <csv>          EXR parts: beauty,fg,bg,scatter,depth,bound_only\n"
+        "  --exr-parts <csv>          EXR parts: beauty,camera,fg,bg,scatter,depth,bound_only\n"
         "  --rgb-1x-tier <tier>       1x True-RGB solver tier: fast | sinc (default) | joint\n"
         "  --direct1x-mode <mode>     1x Bayer same-color risk router: auto (default) | loo | 2fold | off\n"
         "  --chroma-pyr-levels, --chroma-pyramid-levels <5|3>  Stage 5B chroma pyramid depth: 5 (GC2S 2-slot default) | 3 (legacy)\n"
@@ -6414,7 +6419,7 @@ static int execute_sr_group(
         cfg.edge_polish = false;
         cfg.glint_desat = false;
     }
-    const int n_threads = cfg.n_threads;
+    int n_threads = cfg.n_threads;
     auto elapsed_s = [&](auto t0) {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
@@ -9410,11 +9415,41 @@ static int execute_sr_group(
         // from falsely de-ghosting static super-Nyquist gratings while keeping moving-edge sensitivity intact.
         auto compute_nyq_span_half = [&](int fn, std::vector<float>& out_env, UninitBuf<float>& raw_tmp, float s_cap = 1e9f) {
             out_env.resize((size_t)Hh * Wh);
+#if defined(__aarch64__) && defined(__clang__)
+            bool fr_regular=!is_xtrans;
+            for(int y=0;y<6&&fr_regular;++y)for(int x=0;x<6;++x)
+                if(cfa6x6[y][x]!=cfa6x6[y&1][x&1])fr_regular=false;
+            const int fr_par[]={cfa6x6[0][0]==1?0:1,cfa6x6[1][0]==1?0:1};
+            fr_regular &= (cfa6x6[0][0]==1)!=(cfa6x6[0][1]==1);
+            fr_regular &= (cfa6x6[1][0]==1)!=(cfa6x6[1][1]==1);
+#endif
+
             const float* __restrict f_lin = frames_lin[fn].data();
             parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
                 for (int r = r0; r < r1; ++r) {
                     const int y0 = std::max(0, 2 * r - 1), y1 = std::min(H1 - 1, 2 * r + 2);
                     for (int c = 0; c < Wh; ++c) {
+#if defined(__aarch64__) && defined(__clang__)
+                        if(fr_regular && c>=1 && 2*c+9<W1 && r>=1 && 2*r+2<H1){
+                            using F=float32x4_t;
+                            F mn=vdupq_n_f32(1e30f),mx=vdupq_n_f32(-1e30f);
+                            for(int yy=2*r-1;yy<=2*r+2;++yy){
+                                const int dc=fr_par[yy&1]?-1:0;
+                                const float* src=f_lin+size_t(yy)*W1+2*c+dc;
+                                const F a=vminq_f32(vld2q_f32(src).val[0],vdupq_n_f32(s_cap));
+                                const F b=vminq_f32(vld2q_f32(src+2).val[0],vdupq_n_f32(s_cap));
+                                mn=vminq_f32(mn,vminq_f32(a,b));mx=vmaxq_f32(mx,vmaxq_f32(a,b));
+                            }
+                            const size_t hi=size_t(r)*Wh+c;
+                            const F iv=vminq_f32(vmaxq_f32(vdupq_n_f32(0.f),vld1q_f32(g_halfs[fn].data()+hi)),vdupq_n_f32(s_cap));
+                            const float ng=(pg_sig0_sq<1e-6&&haar_pg_sig0_sq>10.0*pg_sig0_sq)?
+                                std::min(.0020f,float(pg_gain)):float(pg_gain);
+                            const F sig=vsqrtq_f32(float(pg_sig0_sq)+ng*iv);
+                            vst1q_f32(raw_tmp.data()+hi,vmaxq_f32(vdupq_n_f32(0.f),(mx-mn)-3.4f*sig));
+                            c+=3;continue;
+                        }
+#endif
+
                         const int x0 = std::max(0, 2 * c - 1), x1 = std::min(W1 - 1, 2 * c + 2);
                         float g_mn = 1e30f, g_mx = -1e30f;
                         int g_cnt = 0;
@@ -11514,19 +11549,30 @@ static int execute_sr_group(
 
                 float s_xx = s_xx_c, s_xy = s_xy_c, s_yy = s_yy_c;
                 if (N >= 2 && !temporal_primary) {
+                    const int bayer_g_par = (cfa6x6[0][0] == 1) ? 0 : 1;
                     float g_mn = 1e30f, g_mx = -1e30f;
                     int g_cnt = 0;
                     const int y0_a = std::max(0, 2 * rh - 1), y1_a = std::min(H1 - 1, 2 * rh + 2);
                     const int x0_a = std::max(0, 2 * ch - 1), x1_a = std::min(W1 - 1, 2 * ch + 2);
                     for (int yy = y0_a; yy <= y1_a; ++yy) {
-                        const uint8_t* rcfa = cfa6x6[yy % 6];
                         const float* frow0 = frames_lin[0].data() + (size_t)yy * W1;
-                        for (int xx = x0_a; xx <= x1_a; ++xx) {
-                            if (rcfa[xx % 6] == 1) {
+                        if (!is_xtrans) {
+                            int xx = x0_a + ((((yy ^ x0_a) & 1) != bayer_g_par) ? 1 : 0);
+                            for (; xx <= x1_a; xx += 2) {
                                 const float gv = frow0[xx];
                                 g_mn = std::min(g_mn, gv);
                                 g_mx = std::max(g_mx, gv);
                                 ++g_cnt;
+                            }
+                        } else {
+                            const uint8_t* rcfa = cfa6x6[yy % 6];
+                            for (int xx = x0_a; xx <= x1_a; ++xx) {
+                                if (rcfa[xx % 6] == 1) {
+                                    const float gv = frow0[xx];
+                                    g_mn = std::min(g_mn, gv);
+                                    g_mx = std::max(g_mx, gv);
+                                    ++g_cnt;
+                                }
                             }
                         }
                     }
@@ -11548,6 +11594,97 @@ static int execute_sr_group(
                             for (int py = 0; py < 4; ++py) {
                                 const float Y0 = float(2 * rh) + 0.5f * float(py);
                                 const float yh = clamp_f(0.5f * Y0 - 0.25f, 0.0f, float(Hh - 1));
+#if defined(__aarch64__)
+                                if(!is_xtrans && N<=32 && rh>=2 && rh+3<Hh && ch>=2 && ch+3<Wh){
+                                    using F=float32x4_t;const F one=vdupq_n_f32(1.f),zero=vdupq_n_f32(0.f);
+                                    auto exp_neg4=[](F x) noexcept -> F {
+                                        const F xc=vminq_f32(vmaxq_f32(x,vdupq_n_f32(0.f)),vdupq_n_f32(80.f));
+                                        const F xf=vnegq_f32(xc);
+                                        const int32x4_t ki=vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-0.5f),xf,1.4426950408889634f));
+                                        const F kf=vcvtq_f32_s32(ki);
+                                        const F r=vfmsq_n_f32(vfmsq_n_f32(xf,kf,0.693145751953125f),kf,1.4286067653301870e-6f);
+                                        F p=vdupq_n_f32(0.00138888889f);
+                                        p=vfmaq_f32(vdupq_n_f32(0.00833333333f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(0.0416666667f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(0.166666667f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(0.5f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(1.0f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(1.0f),p,r);
+                                        return vmulq_f32(p,vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(ki,vdupq_n_s32(127))),23)));
+                                    };
+                                    const F xbase={float(2*ch),float(2*ch)+.5f,float(2*ch+1),float(2*ch)+1.5f};
+                                    const F ybase=vdupq_n_f32(Y0);
+                                    const int ry0=int(yh),ry1=std::min(ry0+1,Hh-1);
+                                    const float wy=yh-float(ry0),wy0=1.f-wy;
+                                    const size_t ro0=size_t(ry0)*Wh+size_t(ch-1),ro1=size_t(ry1)*Wh+size_t(ch-1);
+                                    const int32x4_t v_gpar=vdupq_n_s32(bayer_g_par),v_one_i=vdupq_n_s32(1);
+                                    const uint32x4_t v_h1=vdupq_n_u32(unsigned(H1)),v_w1=vdupq_n_u32(unsigned(W1));
+                                    F sm{},mx{},my{},xx{},xy{},yy{},sv{},xv{},yv{},mn=vdupq_n_f32(1.e30f),hi=vdupq_n_f32(-1.e30f);
+                                    for(int f=0;f<N;++f){
+                                        F mw=one,sy=ybase,sx=xbase;
+                                        if(f){
+                                            auto proj=[&](const std::vector<float>& v)->F{
+                                                const float* p0=v.data()+ro0,*p1=v.data()+ro1;
+                                                const float a=wy0*p0[0]+wy*p1[0],b=wy0*p0[1]+wy*p1[1],c=wy0*p0[2]+wy*p1[2];
+                                                return F{0.25f*a+0.75f*b, b, 0.75f*b+0.25f*c, 0.5f*b+0.5f*c};
+                                            };
+                                            mw=proj(mw_half[f]);sy=vfmaq_n_f32(ybase,proj(flows_fy[f]),2.f);sx=vfmaq_n_f32(xbase,proj(flows_fx[f]),2.f);
+                                        }
+                                        auto good=vcgeq_f32(mw,vdupq_n_f32(.05f))&vcgeq_f32(sy,vdupq_n_f32(-.5f))&vcleq_f32(sy,vdupq_n_f32(float(H1)-.5f))&
+                                            vcgeq_f32(sx,vdupq_n_f32(-.5f))&vcleq_f32(sx,vdupq_n_f32(float(W1)-.5f));
+                                        if(!vmaxvq_u32(good))continue;
+                                        const auto ry=vcvtmq_s32_f32(sy),rx=vcvtmq_s32_f32(sx);
+                                        const float sat=.94f*(core_noise.frame_saturation_levels?core_noise.frame_saturation_levels[f]:.985f);
+                                        const F vsat=vdupq_n_f32(sat);
+                                        const auto* raw=frames_lin[f].data();
+                                        for(int j=-1;j<=2;j++){
+                                            const int32x4_t ia=vaddq_s32(ry,vdupq_n_s32(j));
+                                            const uint32x4_t in_y=vandq_u32(good,vcltq_u32(vreinterpretq_u32_s32(ia),v_h1));
+                                            if(!vmaxvq_u32(in_y))continue;
+                                            const F vj=vsubq_f32(vcvtq_f32_s32(ia),sy);
+                                            const F vj2=vmulq_f32(vj,vj);
+                                            for(int k=-1;k<=2;k++){
+                                                const int32x4_t ib=vaddq_s32(rx,vdupq_n_s32(k));
+                                                const uint32x4_t par_ok=vceqq_s32(vandq_s32(veorq_s32(ia,ib),v_one_i),v_gpar);
+                                                auto use=vandq_u32(vandq_u32(in_y,par_ok),vcltq_u32(vreinterpretq_u32_s32(ib),v_w1));
+                                                if(!vmaxvq_u32(use))continue;
+                                                const F vi=vsubq_f32(vcvtq_f32_s32(ib),sx);
+                                                const F d2=vfmaq_f32(vj2,vi,vi);
+                                                use=vandq_u32(use,vcleq_f32(d2,vdupq_n_f32(1.35f)));
+                                                if(!vmaxvq_u32(use))continue;
+                                                alignas(16) uint32_t um[4];alignas(16) int32_t ia_s[4],ib_s[4];
+                                                vst1q_u32(um,use);vst1q_s32(ia_s,ia);vst1q_s32(ib_s,ib);
+                                                alignas(16) float vf[4]{};
+                                                for(int l=0;l<4;++l)if(um[l])vf[l]=raw[size_t(ia_s[l])*W1+size_t(ib_s[l])];
+                                                const F val=vld1q_f32(vf);
+                                                use=vandq_u32(use,vcltq_f32(val,vsat));
+                                                if(!vmaxvq_u32(use))continue;
+                                                const F wt=vbslq_f32(use,vmulq_f32(mw,exp_neg4(vmulq_n_f32(d2,4.5f))),zero);
+                                                const F wx0=vmulq_f32(wt,vi),wy0_v=vmulq_f32(wt,vj);
+                                                sm=vaddq_f32(sm,wt);
+                                                mx=vfmaq_f32(mx,wt,vi);my=vfmaq_f32(my,wt,vj);
+                                                xx=vfmaq_f32(xx,wx0,vi);xy=vfmaq_f32(xy,wx0,vj);yy=vfmaq_f32(yy,wy0_v,vj);
+                                                sv=vfmaq_f32(sv,wt,val);xv=vfmaq_f32(xv,wx0,val);yv=vfmaq_f32(yv,wy0_v,val);
+                                                mn=vbslq_f32(use,vminq_f32(mn,val),mn);hi=vbslq_f32(use,vmaxq_f32(hi,val),hi);
+                                            }
+                                        }
+                                    }
+                                    for(int px=0;px<4;px++){const float S0=sm[px],Sx=mx[px],Sy=my[px],Sxx=xx[px],Sxy=xy[px],Syy=yy[px],T0=sv[px],Tx=xv[px],Ty=yv[px];
+                                        min_s0_2=std::min(min_s0_2,S0);
+                                        if(S0>1.e-6f){const float inv_s0=1.f/S0;
+                                            const float mx0=Sx*inv_s0,my0=Sy*inv_s0,reg=.02f*S0;
+                                            const float f00=std::max(0.f,Sxx-Sx*mx0)+reg,f01=Sxy-Sx*my0,f11=std::max(0.f,Syy-Sy*my0)+reg;
+                                            const float det=std::max(1.e-12f,f00*f11-f01*f01);
+                                            const float bx=(f11*(Tx-mx0*T0)-f01*(Ty-my0*T0))/det,by=(f00*(Ty-my0*T0)-f01*(Tx-mx0*T0))/det;
+                                            const float lev0=std::max(0.f,S0*(f11*mx0*mx0-2.f*f01*mx0*my0+f00*my0*my0)/det);
+                                            const float lev=lev0>.5f?std::sqrt(.5f/lev0):1.f;
+                                            g2[py][px]=clamp_f(T0*inv_s0-lev*(bx*mx0+by*my0),mn[px],hi[px]);
+                                        }else g2[py][px]=g0_ha_1x[size_t(clamp_i(int(Y0+.25f),0,H1-1))*W1+clamp_i(int(xbase[px]+.25f),0,W1-1)];
+                                    }
+                                    continue;
+                                }
+#endif
+
                                 for (int px = 0; px < 4; ++px) {
                                     const float X0 = float(2 * ch) + 0.5f * float(px);
                                     const float xh = clamp_f(0.5f * X0 - 0.25f, 0.0f, float(Wh - 1));
@@ -11652,6 +11789,108 @@ static int execute_sr_group(
                                         const float axx_p = inv_perp * nx_p * nx_p + inv_para * ny_p * ny_p;
                                         const float axy_p = (inv_perp - inv_para) * nx_p * ny_p;
                                         const float ayy_p = inv_perp * ny_p * ny_p + inv_para * nx_p * nx_p;
+#if defined(__aarch64__)
+                                        if (!is_xtrans && N <= 32 && rh >= 2 && rh + 3 < Hh && ch >= 2 && ch + 3 < Wh) {
+                                            using F = float32x4_t;
+                                            auto exp_neg4 = [](F x) noexcept -> F {
+                                                const F xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(80.f));
+                                                const F xf = vnegq_f32(xc);
+                                                const int32x4_t ki = vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-0.5f), xf, 1.4426950408889634f));
+                                                const F kf = vcvtq_f32_s32(ki);
+                                                const F r = vfmsq_n_f32(vfmsq_n_f32(xf, kf, 0.693145751953125f), kf, 1.4286067653301870e-6f);
+                                                F p = vdupq_n_f32(0.00138888889f);
+                                                p = vfmaq_f32(vdupq_n_f32(0.00833333333f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(0.0416666667f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(0.166666667f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                                                return vmulq_f32(p, vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(ki, vdupq_n_s32(127))), 23)));
+                                            };
+                                            const F one = vdupq_n_f32(1.f), zero = vdupq_n_f32(0.f);
+                                            const F ybase = {float(2 * rh), float(2 * rh), float(2 * rh + 1), float(2 * rh + 1)};
+                                            const F xbase = {float(2 * ch), float(2 * ch + 1), float(2 * ch), float(2 * ch + 1)};
+                                            const F v_axx = vdupq_n_f32(axx_p), v_2axy = vdupq_n_f32(2.f * axy_p), v_ayy = vdupq_n_f32(ayy_p);
+                                            const int32x4_t v_gpar = vdupq_n_s32(bayer_g_par), v_one_i = vdupq_n_s32(1);
+                                            const uint32x4_t v_h1 = vdupq_n_u32(unsigned(H1)), v_w1 = vdupq_n_u32(unsigned(W1));
+                                            const size_t r_m1 = size_t(rh - 1) * Wh + size_t(ch - 1);
+                                            const size_t r_00 = size_t(rh) * Wh + size_t(ch - 1);
+                                            const size_t r_p1 = size_t(rh + 1) * Wh + size_t(ch - 1);
+                                            F sm{}, mx{}, my{}, xx{}, xy{}, yy{}, sv{}, xv{}, yv{}, mn = vdupq_n_f32(1.e30f), hi_v = vdupq_n_f32(-1.e30f);
+                                            for (int f = 0; f < N; ++f) {
+                                                F mw = one, sy = ybase, sx = xbase;
+                                                if (f) {
+                                                    auto proj4 = [&](const std::vector<float>& v) -> F {
+                                                        const float *pm = v.data() + r_m1, *p0 = v.data() + r_00, *pp = v.data() + r_p1;
+                                                        // yh = {rh-0.25, rh-0.25, rh+0.25, rh+0.25}, xh = {ch-0.25, ch+0.25, ch-0.25, ch+0.25}
+                                                        const float ym0 = 0.25f * pm[0] + 0.75f * p0[0], ym1 = 0.25f * pm[1] + 0.75f * p0[1], ym2 = 0.25f * pm[2] + 0.75f * p0[2];
+                                                        const float yp0 = 0.75f * p0[0] + 0.25f * pp[0], yp1 = 0.75f * p0[1] + 0.25f * pp[1], yp2 = 0.75f * p0[2] + 0.25f * pp[2];
+                                                        return F{0.25f * ym0 + 0.75f * ym1, 0.75f * ym1 + 0.25f * ym2,
+                                                                 0.25f * yp0 + 0.75f * yp1, 0.75f * yp1 + 0.25f * yp2};
+                                                    };
+                                                    mw = proj4(mw_half[f]);
+                                                    sy = vfmaq_n_f32(ybase, proj4(flows_fy[f]), 2.f);
+                                                    sx = vfmaq_n_f32(xbase, proj4(flows_fx[f]), 2.f);
+                                                }
+                                                auto good = vcgeq_f32(mw, vdupq_n_f32(.05f)) & vcgeq_f32(sy, vdupq_n_f32(-.5f)) & vcleq_f32(sy, vdupq_n_f32(float(H1) - .5f)) &
+                                                            vcgeq_f32(sx, vdupq_n_f32(-.5f)) & vcleq_f32(sx, vdupq_n_f32(float(W1) - .5f));
+                                                if (!vmaxvq_u32(good)) continue;
+                                                const auto ry = vcvtmq_s32_f32(sy), rx = vcvtmq_s32_f32(sx);
+                                                const float sat = .94f * (core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[f] : .985f);
+                                                const F vsat = vdupq_n_f32(sat);
+                                                const float* raw = frames_lin[f].data();
+                                                for (int j = -2; j <= 3; ++j) {
+                                                    const int32x4_t ia = vaddq_s32(ry, vdupq_n_s32(j));
+                                                    const uint32x4_t in_y = vandq_u32(good, vcltq_u32(vreinterpretq_u32_s32(ia), v_h1));
+                                                    if (!vmaxvq_u32(in_y)) continue;
+                                                    const F vj = vsubq_f32(vcvtq_f32_s32(ia), sy);
+                                                    const F ayy_y2 = vmulq_f32(v_ayy, vmulq_f32(vj, vj));
+                                                    const F axy2_y = vmulq_f32(v_2axy, vj);
+                                                    for (int k = -2; k <= 3; ++k) {
+                                                        const int32x4_t ib = vaddq_s32(rx, vdupq_n_s32(k));
+                                                        const uint32x4_t par_ok = vceqq_s32(vandq_s32(veorq_s32(ia, ib), v_one_i), v_gpar);
+                                                        auto use = vandq_u32(vandq_u32(in_y, par_ok), vcltq_u32(vreinterpretq_u32_s32(ib), v_w1));
+                                                        if (!vmaxvq_u32(use)) continue;
+                                                        const F vi = vsubq_f32(vcvtq_f32_s32(ib), sx);
+                                                        const F da = vfmaq_f32(vfmaq_f32(ayy_y2, axy2_y, vi), v_axx, vmulq_f32(vi, vi));
+                                                        use = vandq_u32(use, vcltq_f32(da, vdupq_n_f32(9.f)));
+                                                        if (!vmaxvq_u32(use)) continue;
+                                                        alignas(16) uint32_t um[4]; alignas(16) int32_t ia_s[4], ib_s[4];
+                                                        vst1q_u32(um, use); vst1q_s32(ia_s, ia); vst1q_s32(ib_s, ib);
+                                                        alignas(16) float vf[4]{};
+                                                        for (int l = 0; l < 4; ++l) if (um[l]) vf[l] = raw[size_t(ia_s[l]) * W1 + size_t(ib_s[l])];
+                                                        const F val = vld1q_f32(vf);
+                                                        use = vandq_u32(use, vcltq_f32(val, vsat));
+                                                        if (!vmaxvq_u32(use)) continue;
+                                                        const F wt = vbslq_f32(use, vmulq_f32(mw, exp_neg4(vmulq_n_f32(da, 0.5f))), zero);
+                                                        const F wx0 = vmulq_f32(wt, vi), wy0_v = vmulq_f32(wt, vj);
+                                                        sm = vaddq_f32(sm, wt);
+                                                        mx = vfmaq_f32(mx, wt, vi); my = vfmaq_f32(my, wt, vj);
+                                                        xx = vfmaq_f32(xx, wx0, vi); xy = vfmaq_f32(xy, wx0, vj); yy = vfmaq_f32(yy, wy0_v, vj);
+                                                        sv = vfmaq_f32(sv, wt, val); xv = vfmaq_f32(xv, wx0, val); yv = vfmaq_f32(yv, wy0_v, val);
+                                                        mn = vbslq_f32(use, vminq_f32(mn, val), mn); hi_v = vbslq_f32(use, vmaxq_f32(hi_v, val), hi_v);
+                                                    }
+                                                }
+                                            }
+                                            for (int q = 0; q < 4; ++q) {
+                                                const float S0 = sm[q];
+                                                if (S0 > 1e-6f) {
+                                                    const float inv_s0 = 1.f / S0;
+                                                    const float Sx = mx[q], Sy = my[q], T0 = sv[q], Tx = xv[q], Ty = yv[q];
+                                                    const float mx0 = Sx * inv_s0, my0 = Sy * inv_s0, reg = 0.02f * S0;
+                                                    const float F00 = std::max(0.f, xx[q] - Sx * mx0) + reg;
+                                                    const float F01 = xy[q] - Sx * my0;
+                                                    const float F11 = std::max(0.f, yy[q] - Sy * my0) + reg;
+                                                    const float det = std::max(1e-12f, F00 * F11 - F01 * F01);
+                                                    const float bx = (F11 * (Tx - mx0 * T0) - F01 * (Ty - my0 * T0)) / det;
+                                                    const float by = (F00 * (Ty - my0 * T0) - F01 * (Tx - mx0 * T0)) / det;
+                                                    const float q_lev = std::max(0.f, S0 * (F11 * mx0 * mx0 - 2.f * F01 * mx0 * my0 + F00 * my0 * my0) / det);
+                                                    const float lev = (q_lev > 0.5f) ? std::sqrt(0.5f / q_lev) : 1.f;
+                                                    q_upd[q] = clamp_f(T0 * inv_s0 - lev * (bx * mx0 + by * my0), mn[q], hi_v[q]);
+                                                }
+                                            }
+                                        } else
+#endif
                                         for (int dy1 = 0; dy1 < 2; ++dy1) {
                                             const float Y0 = float(2 * rh + dy1);
                                             const float yh = clamp_f(0.5f * Y0 - 0.25f, 0.0f, float(Hh - 1));
@@ -11674,20 +11913,37 @@ static int execute_sr_group(
                                                     const int c_hi = std::min(W1 - 1, int(std::floor(sx)) + 3);
                                                     const float* f_ptr = frames_lin[n].data();
                                                     for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                                        const uint8_t* rcfa = cfa6x6[rr % 6];
                                                         const float* f_row = f_ptr + (size_t)rr * W1;
-                                                        for (int cc = c_lo; cc <= c_hi; ++cc) {
-                                                            if (rcfa[cc % 6] != 1) continue;
-                                                            const float v = f_row[cc];
-                                                            if (v >= 0.94f * sat_n) continue;
-                                                            const float yv = float(rr) - sy, xv = float(cc) - sx;
-                                                            const float da = axx_p * xv * xv + 2.0f * axy_p * xv * yv + ayy_p * yv * yv;
-                                                            if (da >= 9.0f) continue;
-                                                            const float w = mw * std::exp(-0.5f * da);
-                                                            S0 += w; Sx += w * xv; Sy += w * yv;
-                                                            Sxx += w * xv * xv; Sxy += w * xv * yv; Syy += w * yv * yv;
-                                                            T0 += w * v; Tx += w * xv * v; Ty += w * yv * v;
-                                                            vmin = std::min(vmin, v); vmax = std::max(vmax, v);
+                                                        const float yv = float(rr) - sy;
+                                                        if (!is_xtrans) {
+                                                            int cc = c_lo + ((((rr ^ c_lo) & 1) != bayer_g_par) ? 1 : 0);
+                                                            for (; cc <= c_hi; cc += 2) {
+                                                                const float v = f_row[cc];
+                                                                if (v >= 0.94f * sat_n) continue;
+                                                                const float xv = float(cc) - sx;
+                                                                const float da = axx_p * xv * xv + 2.0f * axy_p * xv * yv + ayy_p * yv * yv;
+                                                                if (da >= 9.0f) continue;
+                                                                const float w = mw * std::exp(-0.5f * da);
+                                                                S0 += w; Sx += w * xv; Sy += w * yv;
+                                                                Sxx += w * xv * xv; Sxy += w * xv * yv; Syy += w * yv * yv;
+                                                                T0 += w * v; Tx += w * xv * v; Ty += w * yv * v;
+                                                                vmin = std::min(vmin, v); vmax = std::max(vmax, v);
+                                                            }
+                                                        } else {
+                                                            const uint8_t* rcfa = cfa6x6[rr % 6];
+                                                            for (int cc = c_lo; cc <= c_hi; ++cc) {
+                                                                if (rcfa[cc % 6] != 1) continue;
+                                                                const float v = f_row[cc];
+                                                                if (v >= 0.94f * sat_n) continue;
+                                                                const float xv = float(cc) - sx;
+                                                                const float da = axx_p * xv * xv + 2.0f * axy_p * xv * yv + ayy_p * yv * yv;
+                                                                if (da >= 9.0f) continue;
+                                                                const float w = mw * std::exp(-0.5f * da);
+                                                                S0 += w; Sx += w * xv; Sy += w * yv;
+                                                                Sxx += w * xv * xv; Sxy += w * xv * yv; Syy += w * yv * yv;
+                                                                T0 += w * v; Tx += w * xv * v; Ty += w * yv * v;
+                                                                vmin = std::min(vmin, v); vmax = std::max(vmax, v);
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -12522,9 +12778,22 @@ static int execute_sr_group(
     int active_H = need_2x ? H2 : H1;
     int active_W = need_2x ? W2 : W1;
     const int stream_pref = (cfg.streaming_mode == "on") ? 1 : ((cfg.streaming_mode == "off") ? -1 : 0);
-    const auto splan = heraw_stream::plan_streaming_execution(N, H1, W1, need_2x ? 2 : 1, stream_pref, cfg.mem_budget_gb);
-    const bool auto_fits_single_pass = (stream_pref == 0 && cfg.mem_budget_gb >= 4.0 && N <= 12 &&
-                                        (double)splan.est_full_stack_bytes <= std::max(4.0, cfg.mem_budget_gb) * 1073741824.0);
+    const uint64_t hq_extra_bpx = want_hq_manifold ? 380ULL : 0ULL;
+    double eff_plan_budget_gb = cfg.mem_budget_gb;
+    if (stream_pref == 0 && want_hq_manifold && !cfg.mem_budget_explicit) {
+        const uint64_t host_ram_b = heraw_stream::detect_host_physical_ram_bytes();
+        if (host_ram_b > 0ULL) {
+            eff_plan_budget_gb = std::clamp(
+                (double)host_ram_b * 0.72 / (1024.0 * 1024.0 * 1024.0), 1.0, 256.0);
+        }
+    }
+    const auto splan = heraw_stream::plan_streaming_execution(
+        N, H1, W1, need_2x ? 2 : 1, stream_pref, eff_plan_budget_gb, hq_extra_bpx);
+    const double fit_budget_gb = (want_hq_manifold && !cfg.mem_budget_explicit)
+        ? eff_plan_budget_gb
+        : (want_hq_manifold ? cfg.mem_budget_gb : std::max(4.0, cfg.mem_budget_gb));
+    const bool auto_fits_single_pass = (stream_pref == 0 && fit_budget_gb >= 4.0 && N <= 12 &&
+                                        (double)splan.est_full_stack_bytes <= fit_budget_gb * 1073741824.0);
     const bool use_stripe_2pass = reconstruct_any && !auto_fits_single_pass && splan.use_streaming && splan.use_stripe;
 
     UninitBuf<float> rgb_2x;
@@ -13476,6 +13745,7 @@ static int execute_sr_group(
         }
     };
 
+    double mean_icov[3]={0,0,0};size_t kernel_samples=0;
     if (reconstruct_any) {
         cost_mark("modulation-canvas");
         heraw_gpu::Stage45GpuJob gjob;
@@ -13538,6 +13808,47 @@ static int execute_sr_group(
         gjob.eta_quarter_out = fusion_eta.empty() ? nullptr : fusion_eta.data();
 
         const auto t_stage45 = std::chrono::steady_clock::now();
+        const int all_workers=n_threads;
+        std::atomic<int> raw_finished{0};
+        int cap_slots=0,early_fab_slots=0;
+        std::future<heraw_hq_manifold::CapturePrep> capture_task;
+        std::future<nj_noise::detail_flow::FoldBank> early_fab_task;
+        // The band-completion masks and master are not read by search_twofold.
+        // Source planes live through the futures even on early return (RAII join).
+        if(!use_stripe_2pass && !need_2x && want_hq_manifold && n_threads>=4 &&
+           size_t(H1)*W1>=1048576 && cfg.mem_budget_gb>=4.0){
+            const bool early_gpu_s45=(cfg.backend!=heraw_gpu::BackendPref::CPU && !gpu_auto_disabled);
+            const int scan_threads=early_gpu_s45
+                ? std::clamp(all_workers/2, 3, 4)
+                : std::clamp(n_threads/4, 2, 3);
+            const int search_threads=early_gpu_s45
+                ? std::clamp(all_workers/3, 2, 3)
+                : scan_threads;
+            cap_slots=scan_threads;
+            n_threads=std::max(1,all_workers-cap_slots); gjob.n_threads=n_threads;
+            capture_task=std::async(std::launch::async,[&,scan_threads,search_threads,qclass=hqp::WorkerClass{}]{ qclass.set();
+                const float sat=core_noise.frame_saturation_levels?core_noise.frame_saturation_levels[0]:.985f;
+                return heraw_hq_manifold::make_capture_prep(H1,W1,1,H1,W1,0,cfa6x6,frames_lin,flows_fy,flows_fx,mw_half,
+                    nullptr,&resident_is_dup_exposure,nullptr,core_noise.frame_saturation_levels,sat,
+                    flux_rel_weights.empty()?nullptr:&flux_rel_weights,lca_coeffs,&frame_ois_shifts,
+                    float(geom_contract.local_opt_cy_1x(H1,0)),float(geom_contract.local_opt_cx_1x(W1)),
+                    float(geom_contract.inv_opt_radius_1x(H1,W1)),0.0f,0,H1,0,W1,scan_threads,search_threads);
+            });
+            // When Metal/GPU runs Stage 4/5, overlap fold prep on 2t (keeps >=4-8t for router; field prep stays post-GLS).
+            if(early_gpu_s45 && flat_band_enabled && !frames_lin.empty()){
+                const int fab_n=std::min(2,std::max(1,all_workers-cap_slots-4));
+                early_fab_slots=fab_n;
+                early_fab_task=std::async(std::launch::async,[&,fab_n,qclass=hqp::WorkerClass{}]{ qclass.set();
+                    auto qtime=std::chrono::steady_clock::now();nj_noise::detail_flow::FoldBank f;
+                    nj_noise::refine_flow(nullptr,H1,W1,cfa6x6,frames_lin,flows_fy,flows_fx,mw_half,
+                        resident_is_dup_exposure,core_noise.frame_saturation_levels,pg_sig0_sq,pg_gain,cam_wb,lca_coeffs,frame_ois_shifts,
+                        0,geom_contract.local_opt_cy_1x(H1,0),geom_contract.local_opt_cx_1x(W1),
+                        geom_contract.inv_opt_radius_1x(H1,W1),0,H1,fab_n,cfg.chroma_denoise,nullptr,&f);
+                    log_err("[HQ40] fold prep %.6f\n",elapsed_s(qtime));raw_finished.fetch_add(fab_n,std::memory_order_release);
+                    return f;
+                });
+            }
+        }
         double stage4_seconds = 0.0;
         gjob.on_stage4_done = [&](double eta_val, double dt4, const std::string& dev_lbl) {
             stage4_seconds = dt4;
@@ -13728,6 +14039,7 @@ static int execute_sr_group(
             heraw_core::StageStats& m5a_agg_io, double& m5a_sec_io,
             size_t& q4_px_io, size_t& q5_px_io, size_t& coloc_px_io,
             bool log_whole_band) -> bool {
+            heraw_s4c::CensorMeasures band_measures;
             const int band_out_s = need_2x ? 2 : 1;
             const int band_aH = sub_H1 * band_out_s;
             if (need_stage4c && !band_frames.empty()) {
@@ -13745,7 +14057,7 @@ static int execute_sr_group(
                         cfa6x6, band_frames, band_fy, band_fx, band_mw, censor_specs, s4c_opt,
                         {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
                         allow_photo_hl_prior, band_bmask,
-                        band_completion.empty() ? nullptr : band_completion.data());
+                        band_completion.empty() ? nullptr : band_completion.data(), n_threads, &band_measures);
                 }
                 // Bayer-only 2x sublattice/Nyquist subspace + passband lock (X-Trans bypasses by contract)
                 if (cfa_spec.is_bayer() && need_2x && N >= 4) {
@@ -13775,6 +14087,63 @@ static int execute_sr_group(
                     }
                 }
             }
+            int fit_slots=0,fab_slots=0;
+            std::optional<native_field::FittedField> ready_field;
+            std::optional<nj_noise::detail_flow::FoldBank> ready_fab;
+
+            std::future<nj_noise::detail_flow::FoldBank> fab_task;
+            std::future<native_field::FittedField> field_task;
+            if(early_fab_task.valid()){
+                fab_task=std::move(early_fab_task);fab_slots=early_fab_slots;early_fab_slots=0;
+            }
+            auto recompute_threads=[&]{
+                n_threads=std::max(1,all_workers-cap_slots-fab_slots-fit_slots);
+                gjob.n_threads=n_threads;
+            };
+            auto claim_early=[&]{
+                if(field_task.valid() && field_task.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+                    ready_field.emplace(field_task.get());
+                    raw_finished.fetch_sub(fit_slots,std::memory_order_acq_rel);fit_slots=0;
+                }
+                if(fab_task.valid() && fab_task.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+                    ready_fab.emplace(fab_task.get());
+                    raw_finished.fetch_sub(fab_slots,std::memory_order_acq_rel);fab_slots=0;
+                }
+                recompute_threads();
+            };
+            claim_early();
+            if(!fab_task.valid() && !ready_fab && !use_stripe_2pass && want_hq_manifold && flat_band_enabled && log_whole_band && !band_frames.empty() &&
+               n_threads>=4 && size_t(sub_H1)*W1>=1048576){
+                constexpr int fab_n=2;fab_slots=fab_n;recompute_threads();
+                fab_task=std::async(std::launch::async,[&,fab_n=fab_n,qclass=hqp::WorkerClass{}]{ qclass.set();
+                    auto qtime=std::chrono::steady_clock::now();nj_noise::detail_flow::FoldBank f;
+                    nj_noise::refine_flow(nullptr,sub_H1,W1,cfa6x6,band_frames,band_fy,band_fx,band_mw,
+                        resident_is_dup_exposure,core_noise.frame_saturation_levels,pg_sig0_sq,pg_gain,cam_wb,lca_coeffs,frame_ois_shifts,
+                        sy0,geom_contract.local_opt_cy_1x(H1,sy0),geom_contract.local_opt_cx_1x(W1),
+                        geom_contract.inv_opt_radius_1x(H1,W1),core_y0_1x,core_y1_1x,fab_n,cfg.chroma_denoise,nullptr,&f);
+                    log_err("[HQ40] fold prep %.6f\n",elapsed_s(qtime));raw_finished.fetch_add(fab_n,std::memory_order_release);
+                    return f;
+                });
+            }
+            std::optional<heraw_hq_manifold::CapturePrep> retrieved;
+            auto return_capture_share=[&]{
+                if(capture_task.valid() && capture_task.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+                    retrieved.emplace(capture_task.get());
+                    cap_slots=retrieved->reserved;
+                }
+                if(retrieved && (!retrieved->search.valid()||retrieved->search.wait_for(std::chrono::seconds(0))==std::future_status::ready)){
+                    if(retrieved->search.valid())retrieved->events=retrieved->search.get();
+                    retrieved->reserved=0;cap_slots=0;
+                }
+                recompute_threads();
+            };
+            return_capture_share();
+            auto claim_fab=[&]{ claim_early(); };
+            auto last_detail=std::chrono::steady_clock::now();
+            auto mark_detail=[&](const char* name){
+                log_err("[Work] %s %.6f s\n",name,elapsed_s(last_detail));
+                last_detail=std::chrono::steady_clock::now();
+            };
             // Bayer-only 1x same-color risk router (X-Trans bypasses by contract)
             if (cfa_spec.is_bayer() && reconstruct_any && !cfg.relay_raw && !need_2x && N >= 4 && !is_astro &&
                 !band_frames.empty() && cfg.rgb_1x_tier != "fast" && cfg.direct1x_mode != "off") {
@@ -13789,13 +14158,18 @@ static int execute_sr_group(
                 const size_t d1_upd = heraw_direct1x::apply_bayer_1x_flow_router(
                     band_rgb, sub_H1, W1, cfa6x6,
                     band_frames, band_fy, band_fx, band_mw,
-                    sig_g_d1, sat0_d1, rmode, log_whole_band ? &mean_w_d1 : nullptr, n_threads, gain_g_d1);
+                    sig_g_d1, sat0_d1, rmode, log_whole_band ? &mean_w_d1 : nullptr, n_threads, gain_g_d1, !cfg.eval_self);
                 if (log_whole_band) {
-                    log_err("[Direct-1x] Same-color risk router (%s): updated=%zu R/B sites, w_global=%.4f (%.3fs).\n",
+                    if(!std::isfinite(mean_w_d1))
+                        log_err("[Direct-1x] Same-color risk router (%s): updated=%zu R/B sites, exact local support (%.3fs).\n",
+                            (rmode == heraw_direct1x::RiskMode::O1_2FOLD)?"O(1)-2fold":"O(N)-LOO",d1_upd,elapsed_s(t_d1));
+                    else log_err("[Direct-1x] Same-color risk router (%s): updated=%zu R/B sites, w_global=%.4f (%.3fs).\n",
                         (rmode == heraw_direct1x::RiskMode::O1_2FOLD) ? "O(1)-2fold" : "O(N)-LOO",
                         d1_upd, mean_w_d1, elapsed_s(t_d1));
                 }
             }
+            mark_detail("router");
+            claim_fab();return_capture_share();
             if (reconstruct_any && want_m5a_pass) {
                 heraw_core::StageStats st_s;
                 double m5a_dt = 0.0;
@@ -13854,8 +14228,29 @@ static int execute_sr_group(
                         cfa6x6, band_frames, band_fy, band_fx, band_mw, censor_specs, s4c_opt,
                         {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
                         allow_photo_hl_prior, band_bmask,
-                        band_completion.empty() ? nullptr : band_completion.data());
+                        band_completion.empty() ? nullptr : band_completion.data(), n_threads, &band_measures);
                 }
+            }
+            band_measures={};
+            mark_detail("gls");
+            claim_fab();return_capture_share();
+
+            if(!field_task.valid() && !ready_field && !use_stripe_2pass && want_hq_manifold && !is_xtrans && !need_2x && log_whole_band &&
+               reconstruct_any && !cfg.relay_raw && !is_astro && !bracket_exposures && auto_photo_anchored &&
+               !use_synthetic_aperture && N>=3 && !band_frames.empty() && n_threads>=4 &&
+               size_t(sub_H1)*W1>=1048576){
+                const int fit_threads=std::min(3,std::max(2,(n_threads+fab_slots)/3));fit_slots=fit_threads;recompute_threads();
+                field_task=std::async(std::launch::async,[&,fit_threads,qclass=hqp::WorkerClass{}]{ qclass.set();
+                    auto qtime=std::chrono::steady_clock::now();native_field::FittedField field;
+                    uint8_t local_cfa[6][6];
+                    for(int y=0;y<6;++y)for(int x=0;x<6;++x)local_cfa[y][x]=cfa6x6[(sy0+y)%6][x];
+                    native_field::refine(nullptr,sub_H1,W1,band_out_s,core_y0_1x,core_y1_1x,local_cfa,
+                        band_frames,band_fy,band_fx,band_mw,resident_is_dup_exposure,core_noise,nullptr,lca_coeffs,
+                        frame_ois_shifts,geom_contract.local_opt_cy_1x(H1,sy0),geom_contract.local_opt_cx_1x(W1),
+                        geom_contract.inv_opt_radius_1x(H1,W1),fit_threads,&field);
+                    log_err("[HQ40] field prep %.6f\n",elapsed_s(qtime));raw_finished.fetch_add(fit_threads,std::memory_order_release);
+                    return field;
+                });
             }
             if (native_refine_enabled && !need_2x && !band_frames.empty()) {
                 heraw_s4c::refine_preserving_completion(band_rgb, band_completion, [&] {
@@ -13877,6 +14272,10 @@ static int execute_sr_group(
                         &band_fy, &band_fx, &band_mw, &resident_is_dup_exposure);
                 }
             }
+            mark_detail("refine-flow");
+            auto claim=[&]{ claim_early(); };
+            claim();
+
             // Bayer-only HQ colour manifold & raw R/B peaks (X-Trans bypasses by contract)
             if (cfa_spec.is_bayer() && want_hq_manifold && !band_frames.empty() && sub_H1 >= 24 && W1 >= 24) {
                 const auto t_hqm = std::chrono::steady_clock::now();
@@ -13903,7 +14302,16 @@ static int execute_sr_group(
                     }
                 }
                 heraw_hq_manifold::HqManifoldCombinedStats hq_st{};
+                std::optional<heraw_hq_manifold::CapturePrep> early=std::move(retrieved);
+                if(capture_task.valid()){
+                    early.emplace(capture_task.get());gjob.n_threads=all_workers;
+                }
                 auto run_hqm = [&]() {
+                    struct SlotScope {
+                        const std::atomic<int>* prev=heraw_hq_manifold::detail::returned_slots;
+                        ~SlotScope(){heraw_hq_manifold::detail::returned_slots=prev;}
+                    } scope;
+                    heraw_hq_manifold::detail::returned_slots=&raw_finished;
                     hq_st = heraw_hq_manifold::run_hq_manifold_and_rb_peaks(
                         hq_rgb_ptr, hq_Ho, active_W, band_out_s,
                         sub_H1, W1, sy0, cfa6x6,
@@ -13915,7 +14323,7 @@ static int execute_sr_group(
                         static_cast<float>(geom_contract.local_opt_cy_1x(H1, sy0)),
                         static_cast<float>(geom_contract.local_opt_cx_1x(W1)),
                         static_cast<float>(geom_contract.inv_opt_radius_1x(H1, W1)),
-                        0.0f, hq_y0, hq_h, 0, W1, n_threads);
+                        0.0f, hq_y0, hq_h, 0, W1, n_threads,early?&*early:nullptr);
                 };
                 if (!need_2x && !band_completion.empty()) {
                     std::vector<uint8_t> sub_comp(
@@ -13925,6 +14333,7 @@ static int execute_sr_group(
                 } else {
                     run_hqm();
                 }
+                if(early){cap_slots=0;recompute_threads();}
                 for (const auto& [idx3, v_old] : bmask_saved) {
                     hq_rgb_ptr[idx3] = std::max(hq_rgb_ptr[idx3], v_old);
                 }
@@ -13950,8 +14359,14 @@ static int execute_sr_group(
                         dt_hqm);
                 }
             }
+            mark_detail("manifold");
+            claim();
             if (flat_band_enabled && !band_frames.empty()) {
                 const float refine_global_kr_kb[2] = {gjob.global_kr_neutral, gjob.global_kb_neutral};
+                std::optional<nj_noise::detail_flow::FoldBank> fp;
+                if(ready_fab)fp=std::move(ready_fab);
+                else if(fab_task.valid()){fp.emplace(fab_task.get());raw_finished.fetch_sub(fab_slots,std::memory_order_acq_rel);fab_slots=0;recompute_threads();}
+                claim();
                 nj_noise::refine_flow(
                     band_rgb, sub_H1, W1, cfa6x6,
                     band_frames, band_fy, band_fx, band_mw,
@@ -13962,8 +14377,10 @@ static int execute_sr_group(
                     geom_contract.local_opt_cx_1x(W1),
                     geom_contract.inv_opt_radius_1x(H1, W1),
                     core_y0_1x, core_y1_1x, n_threads, cfg.chroma_denoise,
-                    gjob.has_global_neutral ? refine_global_kr_kb : nullptr);
+                    gjob.has_global_neutral ? refine_global_kr_kb : nullptr,
+                    nullptr, fp ? &*fp : nullptr);
             }
+            mark_detail("flat-band");
             if (!need_2x && reconstruct_any && !cfg.relay_raw && !is_astro && !bracket_exposures && N >= 2 && !band_frames.empty()) {
                 const float sat0_c1x = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
                 coloc_px_io += nj_1x::apply_colocated_1x_imaging(
@@ -13972,12 +14389,33 @@ static int execute_sr_group(
                     core_noise.frame_saturation_levels, cfg.crop_origin_y_1x + sy0, cfg.crop_origin_x_1x,
                     core_y0_1x, 0, core_y1_1x, W1, n_threads);
             }
+            mark_detail("colocated");
+            if (reconstruct_any && !cfg.relay_raw && !is_xtrans && !is_astro && !bracket_exposures &&
+                auto_photo_anchored && !use_synthetic_aperture && N >= 3 && !band_frames.empty()) {
+                uint8_t local_cfa[6][6];
+                for (int y = 0; y < 6; ++y) for (int x = 0; x < 6; ++x)
+                    local_cfa[y][x] = cfa6x6[(sy0 + y) % 6][x];
+                std::optional<native_field::FittedField> field;
+                if(ready_field)field=std::move(ready_field);
+                else if(field_task.valid()){field.emplace(field_task.get());raw_finished.fetch_sub(fit_slots,std::memory_order_acq_rel);fit_slots=0;recompute_threads();}
+                const auto stats_hq = native_field::refine(band_rgb, sub_H1, W1, band_out_s,
+                    core_y0_1x, core_y1_1x, local_cfa, band_frames, band_fy, band_fx, band_mw,
+                    resident_is_dup_exposure, core_noise, band_bmask, lca_coeffs, frame_ois_shifts,
+                    geom_contract.local_opt_cy_1x(H1, sy0), geom_contract.local_opt_cx_1x(W1),
+                    geom_contract.inv_opt_radius_1x(H1, W1), n_threads,nullptr,field?&*field:nullptr);
+                log_err("[HQ-CFA] cross-shutter native field %dx: changed=%zu rms=%.7g\n",
+                    band_out_s, stats_hq.changed,
+                    std::sqrt(stats_hq.sq / std::max(1.0, double((core_y1_1x - core_y0_1x) * W1) * band_out_s * band_out_s * 3.0)));
+            }
+
+            mark_detail("native-field");
             run_q4_q5_slice(band_rgb, band_aH, sy0, core_y0_1x * band_out_s, core_y1_1x * band_out_s,
                 band_frames, sub_H1, band_fy, band_fx, band_mw, q4_px_io, q5_px_io);
             if (want_1x_joint && !band_frames.empty()) {
                 compute_joint_1x_slice(band_rgb, band_aH, sy0, core_y0_1x, core_y1_1x,
                     band_frames, sub_H1, band_fy, band_fx, band_mw);
             }
+            mark_detail("q4-q5-joint");
             if (!log_whole_band && want_flux_m5b && !band_frames.empty()) {
                 apply_nlens_wide_skirt_presub(band_rgb, band_aH, active_W, band_out_s, sy0);
                 const auto fst = heraw_photo_flux::restore_band(
@@ -14547,6 +14985,17 @@ static int execute_sr_group(
             }
             emit_stage(5, 88, dt5, msg5);
 
+    for(size_t i=0;i<(size_t)Hh*Wh;i+=97) {
+        for(int c=0;c<3;++c) mean_icov[c]+=inv_cov[i*3+c];
+        ++kernel_samples;
+    }
+            // No streaming tiles remain. These device descriptors were
+            // consumed before this join; post-Stage45 uses raw, flow and Fisher.
+            gjob.g_guide=nullptr;gjob.snr_boost_half=nullptr;gjob.rl_mod_f16=nullptr;
+            gjob.g0_ha_1x=nullptr;gjob.inv_cov=nullptr;
+            decltype(g_guide){}.swap(g_guide);decltype(snr_boost_half){}.swap(snr_boost_half);
+            decltype(rl_mod_f16){}.swap(rl_mod_f16);decltype(g0_ha_1x){}.swap(g0_ha_1x);
+            decltype(inv_cov){}.swap(inv_cov);
             heraw_core::StageStats whole_m5a;
             double whole_m5a_dt = 0.0;
             size_t whole_q4 = 0, whole_q5 = 0, whole_coloc = 0;
@@ -14598,11 +15047,11 @@ static int execute_sr_group(
     if (!need_sources_post_s45) {
         release_burst_sources();
     }
-    double mean_icov[3]={0,0,0};
-    size_t kernel_samples=0;
+    if(!kernel_samples){
     for(size_t i=0;i<(size_t)Hh*Wh;i+=97) {
         for(int c=0;c<3;++c) mean_icov[c]+=inv_cov[i*3+c];
         ++kernel_samples;
+    }
     }
     auto kernel_power=heraw_core::kernel_power_from_inverse_covariance(
         (float)(mean_icov[0]/std::max<size_t>(1,kernel_samples)),
@@ -17901,7 +18350,7 @@ static int execute_sr_group(
                         };
                     };
                     const bool want_beauty = csv_has_tok(cfg.exr_parts, "beauty") ||
-                        (!csv_has_tok(cfg.exr_parts, "fg") && !csv_has_tok(cfg.exr_parts, "bg") &&
+                        (!csv_has_tok(cfg.exr_parts, "camera") && !csv_has_tok(cfg.exr_parts, "fg") && !csv_has_tok(cfg.exr_parts, "bg") &&
                          !csv_has_tok(cfg.exr_parts, "scatter") && !csv_has_tok(cfg.exr_parts, "depth") &&
                          !csv_has_tok(cfg.exr_parts, "bound_only"));
                     const std::array<float, 8> exr_chroma = is_adobe
@@ -17923,6 +18372,43 @@ static int execute_sr_group(
                         };
                         parts.push_back(std::move(pt));
                     }
+                    if (csv_has_tok(cfg.exr_parts, "camera")) {
+                        auto cam_channel = [&](int ch) {
+                            return [&, ch](int oy, int ox) -> float {
+                                int ry = oy, rx = ox;
+                                inv_flip(oy, ox, ry, rx);
+                                const float v = src_buf[(size_t(ry) * cW + rx) * 3 + ch];
+#ifdef HQ_CAMERA_ANCHOR_UNITS
+                                // Stage 6 divided by hdr_white to pack DNG headroom.
+                                // Undo exactly this factor, not exposure compensation or WB.
+                                return v * hdr_white;
+#else
+                                return v;
+#endif
+                            };
+                        };
+                        heraw_exr::ExrPart pt;
+                        pt.name = "camera"; pt.width = out_W; pt.height = out_H;
+                        pt.tile_w = 64; pt.tile_h = 64;
+                        pt.compression = heraw_exr::CompressionType::ZIP;
+                        pt.has_chromaticities = false;
+#ifdef HQ_CAMERA_ANCHOR_UNITS
+                        const std::string unit = "camera RGB, black-subtracted, normalized to anchor exposure";
+                        pt.extra_attrs.push_back({"nijiCameraUnits", "string",
+                                                  std::vector<uint8_t>(unit.begin(), unit.end())});
+#endif
+                        pt.channels = {{"B", ptype, true, nullptr, 0, 1, cam_channel(2)},
+                                       {"G", ptype, true, nullptr, 0, 1, cam_channel(1)},
+                                       {"R", ptype, true, nullptr, 0, 1, cam_channel(0)}};
+                        if(cam_flip==0 && cW==out_W && cH==out_H && hdr_white==1.f){
+                            for(int k=0;k<3;++k){
+                                auto& c=pt.channels[k];
+                                c.data=src_buf;c.comp_stride=3;c.comp_offset=2-k;c.sample_fn={};
+                            }
+                        }
+                        parts.push_back(std::move(pt));
+                    }
+
                     std::vector<float> exr_bg, exr_fg, exr_scatter, exr_depth;
                     const bool has_bg_src = !revealed_bg_half.rgb.empty() && Hh > 0 && Wh > 0;
                     const bool do_exr_bg = csv_has_tok(cfg.exr_parts, "bg") && has_bg_src;
@@ -18129,7 +18615,7 @@ static int execute_sr_group(
                     }
                     ensure_parent_dir_utf8(dst_path);
                     std::string exr_err;
-                    rgb_ok = heraw_exr::write_multipart_exr(dst_path, parts, &exr_err);
+                    rgb_ok = heraw_exr::write_multipart_exr(dst_path, parts, &exr_err, n_threads);
                     if (!rgb_ok && !exr_err.empty()) {
                         log_err("[EXR] write_multipart_exr failed: %s\n", exr_err.c_str());
                     }
@@ -19491,6 +19977,7 @@ static int run_cli_impl(int argc, char** argv) {
         } else if (a == "--mem-budget-gb" && i + 1 < cli_args.size()) {
             const double mb_gb = std::atof(next_s().c_str());
             cfg.mem_budget_gb = std::clamp(std::isfinite(mb_gb) ? mb_gb : 4.0, 0.0625, 256.0);
+            cfg.mem_budget_explicit = true;
         } else if (a == "--codec-constraint" && i + 1 < cli_args.size()) {
             cfg.codec_constraint = next_s();
         } else if (a == "--sat-model" && i + 1 < cli_args.size()) {
@@ -19866,8 +20353,8 @@ static int run_cli_impl(int argc, char** argv) {
     if (!cfg.exr_parts.empty()) {
         for (size_t s = 0; s < cfg.exr_parts.size();) {
             size_t e = cfg.exr_parts.find(',', s);
-            if (!one_of(cfg.exr_parts.substr(s, e - s), {"beauty", "fg", "bg", "scatter", "depth", "bound_only"})) {
-                log_err("Error: invalid part in --exr-parts (expected beauty,fg,bg,scatter,depth,bound_only).\n"); return 2;
+            if (!one_of(cfg.exr_parts.substr(s, e - s), {"beauty", "camera", "fg", "bg", "scatter", "depth", "bound_only"})) {
+                log_err("Error: invalid part in --exr-parts (expected beauty,camera,fg,bg,scatter,depth,bound_only).\n"); return 2;
             }
             if (e == std::string::npos) break;
             s = e + 1;

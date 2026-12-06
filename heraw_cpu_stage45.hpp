@@ -2219,7 +2219,7 @@ struct V3Stage4Ctx {
     int H = 0, W = 0, Hh = 0, Wh = 0;
     int H_out = 0, W_out = 0, out_scale = 1;
     int nt = 1, s4_xtile = 64, xtile_out = 64;
-    bool h_ge2 = false, is_aeb = false, any_rob = false;
+    bool h_ge2 = false, is_aeb = false, any_rob = false, ff_zero = true;
     float sig0_ref = 0.0f, gain_ref = 0.0f, sat0 = 1.0e6f;
     float scale_g = 1.0f, scale_c = 0.55f, max_ha_blend = 1.0f;
     int eta_shift = 2, eta_stride = 4, eta_h = 1, eta_w = 1;
@@ -2247,7 +2247,7 @@ struct V3Stage4Ctx {
     float* blue = nullptr;
     float* anc_r = nullptr;
     float* anc_b = nullptr;
-    std::vector<float> span_r_half, span_b_half, beta_r_half, beta_b_half;
+    std::vector<float> span_r_half, span_b_half, beta_r_half, beta_b_half, shared_g_bar;
     std::vector<uint32_t> pilA_1x, pilB_1x;
 };
 
@@ -2595,6 +2595,25 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
         if (!j.is_virtual_nd && n < int(motion.size()) && !motion[n].empty()) ctx.unit_mw_arr[n] = 0;
         if (n < int(fy.size()) && n < int(fx.size()) && !fy[n].empty() && !fx[n].empty()) ctx.has_flow_arr[n] = 1;
     }
+    ctx.ff_zero = true;
+    for (int n = 0; n < j.N; ++n) {
+        if (ctx.has_flow_arr[n]) {
+            bool zero = true;
+            const auto count = std::min(fy[n].size(), fx[n].size());
+            for (size_t i = 0; i < count; ++i) {
+                if (std::bit_cast<uint32_t>(fy[n][i]) || std::bit_cast<uint32_t>(fx[n][i])) {
+                    zero = false;
+                    break;
+                }
+            }
+            if (zero && fy[n].size() == fx[n].size()) ctx.has_flow_arr[n] = 0;
+            else ctx.ff_zero = false;
+        }
+        if (!ctx.unit_mw_arr[n] &&
+            std::all_of(motion[n].begin(), motion[n].end(), [](float v) { return v == 1.0f; })) {
+            ctx.unit_mw_arr[n] = 1;
+        }
+    }
     ctx.sat0 = ctx.sat_arr[0];
     const float sig0_ref = ctx.sig0_ref;
     const float gain_ref = ctx.gain_ref;
@@ -2622,7 +2641,7 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
             ctx.hx_axis[X] = {x0, 1.0f - fv, fv};
         }
     }
-    heraw_gpu::v3_host::compute_gamma_quad_half(j, ctx.gamma_quad_half);
+    if (out_scale == 2) heraw_gpu::v3_host::compute_gamma_quad_half(j, ctx.gamma_quad_half);
     cost_mark(0);
 
     CpuStage45Scratch sc;
@@ -3219,8 +3238,12 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
                 }
             }
         });
-        std::copy_n(sc.mr.data(), n_chroma, red);
-        std::copy_n(sc.mb.data(), n_chroma, blue);
+        std::swap(sc.red, sc.mr);
+        std::swap(sc.blue, sc.mb);
+        red = sc.red.data();
+        blue = sc.blue.data();
+        ctx.red = red;
+        ctx.blue = blue;
         if (j.glint_desat) {
             float* bg = sc.mr.data();
             sep_gaussian_2d(gc_ptr, bg, H, W, 2.0f, nt);
@@ -3402,6 +3425,7 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
     const float inv_wbb = 1.0f / std::max(1e-4f, j.wb_b);
     const float h_step_out = (out_scale == 2) ? 0.25f : 0.5f;
     auto g_bar_cell_out = [&](int hr, int hc) noexcept -> float {
+        if (!ctx.shared_g_bar.empty()) return ctx.shared_g_bar[size_t(hr) * Wh + hc];
         const int rm = std::max(0, hr - 1), rp = std::min(std::max(0, Hh - 1), hr + 1);
         const int cm = std::max(0, hc - 1), cp = std::min(std::max(0, Wh - 1), hc + 1);
         const int rs[3] = {rm, hr, rp}, cs[3] = {cm, hc, cp};

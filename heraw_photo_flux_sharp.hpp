@@ -1,4 +1,12 @@
 #pragma once
+#include "sub100_task_qos.hpp"
+#include <bit>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -205,6 +213,51 @@ inline void gaussian_filter_hwc3_reflect(
     tmp_buf.resize(n3);
     const float* __restrict kw = ker_buf.data();
 
+#if defined(__aarch64__)
+    if((rad==4 || rad==10 || rad==13) && W>=2*rad+4){
+        #pragma clang fp contract(off)
+        const int n=W*3;
+        for(int y=0;y<H;y++){
+            const float *row=src+size_t(y)*n;float *d=tmp_buf.data()+size_t(y)*n;
+            for(int x=0;x<rad;x++)for(int z:{x,W-1-x})for(int c=0;c<3;c++){
+                float v=0;for(int k=-rad;k<=rad;k++)v=std::fma(kw[k+rad],row[3*idx_reflect_scipy(z+k,W)+c],v);d[3*z+c]=v;
+            }
+            int i=3*rad,stop=n-i;
+            for(;i+16<=stop;i+=16){
+                float32x4_t a[4];for(int j=0;j<4;j++)a[j]=vmulq_n_f32(vld1q_f32(row+i+4*j),kw[rad]);
+                for(int k=1;k<=rad;k++){
+                    const auto *m=row+i-3*k,*p=row+i+3*k;const float wk=kw[rad+k];
+                    for(int j=0;j<4;j++){
+                        auto v=vaddq_f32(vld1q_f32(m+4*j),vld1q_f32(p+4*j));
+                        a[j]=rad==4 || k>8 ? vfmaq_n_f32(a[j],v,wk):vaddq_f32(a[j],vmulq_n_f32(v,wk));
+                    }
+                }
+                for(int j=0;j<4;j++)vst1q_f32(d+i+4*j,a[j]);
+            }
+            for(;i<stop;i++){
+                float v=kw[rad]*row[i];for(int k=1;k<=rad;k++){float z=row[i-3*k]+row[i+3*k];
+                    v=rad==4||k>8?std::fma(kw[rad+k],z,v):v+(kw[rad+k]*z);}d[i]=v;
+            }
+        }
+        for(int y=0;y<H;y++){
+            const float *ctr=tmp_buf.data()+size_t(y)*n;float *d=dst+size_t(y)*n;
+            const float *lo[256],*hi[256];
+            for(int k=1;k<=rad;k++){
+                lo[k]=tmp_buf.data()+size_t(idx_reflect_scipy(y-k,H))*n;hi[k]=tmp_buf.data()+size_t(idx_reflect_scipy(y+k,H))*n;
+            }
+            int i=0;
+            for(;i+16<=n;i+=16){
+                float32x4_t a[4];for(int j=0;j<4;j++)a[j]=vmulq_n_f32(vld1q_f32(ctr+i+j*4),kw[rad]);
+                for(int k=1;k<=rad;k++)for(int j=0;j<4;j++)a[j]=vfmaq_n_f32(a[j],
+                       vaddq_f32(vld1q_f32(lo[k]+i+j*4),vld1q_f32(hi[k]+i+j*4)),kw[rad+k]);
+                for(int j=0;j<4;j++)vst1q_f32(d+i+4*j,a[j]);
+            }
+            for(;i<n;i++){float v=kw[rad]*ctr[i];for(int k=1;k<=rad;k++)v=std::fma(kw[rad+k],lo[k][i]+hi[k][i],v);d[i]=v;}
+        }
+        return;
+    }
+#endif
+
     // Horizontal pass
     for (int y = 0; y < H; ++y) {
         const float* __restrict srow = src + size_t(y) * size_t(W) * 3u;
@@ -325,14 +378,337 @@ inline void gaussian_filter_hw1_reflect(
     }
 }
 
+struct FFG { float id,x,y,vx,vy,xy,det; };
+struct FFCompactBank { int h=0,w=0;std::vector<float>m,z;std::vector<FFG> geo;double gs=0.; };
 struct LatticeScratch {
+    FFCompactBank ff_bank[3];const float* ff_id[3]{};bool ff_compact=false;
+    std::vector<FFG> dense_geo[3];const float* dense_key[3]{}; double dense_sig[3]{-1.,-1.,-1.};
     std::vector<float> kg, kt, ku;
     std::vector<float> h_mg, h_mt, h_mu, h_zg, h_zt;
     std::vector<float> v_acc;
 };
 
+// Native-only Q4 support. Preserve the original relative Q4 tap order,
+// including paired sums for interiors and reflect101's shifted right/bottom phase.
+inline void ff_lattice(FFCompactBank& b,const float* z,double sigma,bool linear,float* out,LatticeScratch &sc){
+    const int W=b.w,H=b.h,rad=int(std::ceil(14*sigma)),wq=4*W,hq=4*H;
+    const size_t stride=size_t(W)*3,n=size_t(H)*stride;
+    if(linear && b.geo.size()==n && b.gs==sigma){
+        const auto *kg=sc.kg.data(),*kt=sc.kt.data();sc.h_zg.resize(n);sc.h_zt.resize(n);
+    if(linear && rad==11 && W>=9){
+        constexpr bool mass=false;
+        for(int y=0;y<H;y++){
+            const size_t base=size_t(y)*stride;
+            const float *zz=z+base,*mm=b.m.data()+base;
+            // Border reflect101 on the Q4 grid has a different far-right
+            // phase; keep its original ordered negative-to-positive taps.
+            auto edge=[&](int x){
+                for(int c=0;c<3;c++){
+                    float mg=0,mu=0,mt=0,zg=0,zt=0;
+                    for(int k=-11;k<=11;k++){int j=idx_reflect101_cv(4*x+k,4*W);if(j&3)continue;
+                        size_t i=(j/4)*3+c;zg=std::fma(kg[11+k],zz[i],zg);zt=std::fma(kt[11+k],zz[i],zt);
+                        if constexpr(mass){mg=std::fma(kg[11+k],mm[i],mg);mt=std::fma(kt[11+k],mm[i],mt);
+                            mu=std::fma(sc.ku[11+k],mm[i],mu);}
+                    }
+                    size_t o=base+3*x+c;sc.h_zg[o]=zg;sc.h_zt[o]=zt;
+                    if constexpr(mass){sc.h_mg[o]=mg;sc.h_mt[o]=mt;sc.h_mu[o]=mu;}
+                }
+            };
+            for(int x=0;x<3;x++)edge(x);
+            for(int x=W-2;x<W;x++)edge(x);
+            int i=9,stop=3*(W-2);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            for(;i+4<=stop;i+=4){
+                float32x4_t zg=vmulq_n_f32(vld1q_f32(zz+i),kg[11]),zt{},mg{},mt{},mu{};
+                if constexpr(mass)mg=vmulq_n_f32(vld1q_f32(mm+i),kg[11]);
+                for(int k=1;k<=2;k++){
+                    auto l=vld1q_f32(zz+i-3*k),r=vld1q_f32(zz+i+3*k);
+                    zg=vfmaq_n_f32(zg,vaddq_f32(r,l),kg[11+4*k]);zt=vfmaq_n_f32(zt,vsubq_f32(r,l),kt[11+4*k]);
+                    if constexpr(mass){
+                        auto ml=vld1q_f32(mm+i-3*k),mr=vld1q_f32(mm+i+3*k),ms=vaddq_f32(mr,ml);
+                        mg=vfmaq_n_f32(mg,ms,kg[11+4*k]);mu=vfmaq_n_f32(mu,ms,sc.ku[11+4*k]);
+                        mt=vfmaq_n_f32(mt,vsubq_f32(mr,ml),kt[11+4*k]);
+                    }
+                }
+                vst1q_f32(sc.h_zg.data()+base+i,zg);vst1q_f32(sc.h_zt.data()+base+i,zt);
+                if constexpr(mass){vst1q_f32(sc.h_mg.data()+base+i,mg);vst1q_f32(sc.h_mu.data()+base+i,mu);
+                                   vst1q_f32(sc.h_mt.data()+base+i,mt);}
+            }
+#endif
+            for(;i<stop;i++){
+                float zg=kg[11]*zz[i],zt=0,mg=0,mt=0,mu=0;
+                if constexpr(mass)mg=kg[11]*mm[i];
+                for(int k=1;k<=2;k++){
+                    zg=std::fma(kg[11+4*k],zz[i+3*k]+zz[i-3*k],zg);zt=std::fma(kt[11+4*k],zz[i+3*k]-zz[i-3*k],zt);
+                    if constexpr(mass){float ms=mm[i+3*k]+mm[i-3*k];mg=std::fma(kg[11+4*k],ms,mg);
+                        mu=std::fma(sc.ku[11+4*k],ms,mu);mt=std::fma(kt[11+4*k],mm[i+3*k]-mm[i-3*k],mt);}
+                }
+                sc.h_zg[base+i]=zg;sc.h_zt[base+i]=zt;
+                if constexpr(mass){sc.h_mg[base+i]=mg;sc.h_mt[base+i]=mt;sc.h_mu[base+i]=mu;}
+            }
+        }
+    }
+
+        else for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+            const int xq=4*x;const float *row=z+size_t(y)*stride;
+            for(int c=0;c<3;c++){
+                float zg=0,zt=0;
+                if(xq>=rad&&xq+rad<wq){
+                    zg=kg[rad]*row[x*3+c];
+                    for(int k=4;k<=rad;k+=4){
+                        float a=row[(x-k/4)*3+c],d=row[(x+k/4)*3+c];
+                        zg+=kg[rad+k]*(d+a);zt+=kt[rad+k]*(d-a);
+                    }
+                }else for(int k=-rad;k<=rad;k++){
+                    const int i=idx_reflect101_cv(xq+k,wq);
+                    if(!(i&3)){float v=row[(i/4)*3+c];zg+=kg[rad+k]*v;zt+=kt[rad+k]*v;}
+                }
+                size_t o=size_t(y)*stride+3*x+c;sc.h_zg[o]=zg;sc.h_zt[o]=zt;
+            }
+        }
+        sc.v_acc.resize(3*stride);
+        for(int y=0;y<H;y++){
+            const size_t base=size_t(y)*stride;
+            float *v=sc.v_acc.data(),*tx=v+stride,*ty=tx+stride;
+            for(size_t i=0;i<stride;i++){v[i]=kg[rad]*sc.h_zg[base+i];tx[i]=kg[rad]*sc.h_zt[base+i];ty[i]=0.f;}
+            for(int k=1;k<=rad;k++){
+                int a=idx_reflect101_cv(y*4-k,hq),d=idx_reflect101_cv(y*4+k,hq);
+                if((a&3)&&(d&3))continue;
+                if(!(a&3)&&!(d&3)){
+                    const size_t i0=size_t(a/4)*stride,i1=size_t(d/4)*stride;
+                    for(size_t i=0;i<stride;i++){
+                        float za=sc.h_zg[i0+i],zd=sc.h_zg[i1+i];
+                        v[i]+=kg[rad+k]*(zd+za);tx[i]+=kg[rad+k]*(sc.h_zt[i1+i]+sc.h_zt[i0+i]);ty[i]+=kt[rad+k]*(zd-za);
+                    }
+                }else{
+                    const bool pos=(a&3);const size_t j=size_t((pos?d:a)/4)*stride;
+                    for(size_t i=0;i<stride;i++){
+                        const float za=pos?0.f:sc.h_zg[j+i],zd=pos?sc.h_zg[j+i]:0.f;
+                        v[i]+=kg[rad+k]*(zd+za);tx[i]+=kg[rad+k]*(sc.h_zt[j+i]+0.f);ty[i]+=kt[rad+k]*(zd-za);
+                    }
+                }
+            }
+            for(size_t i=0;i<stride;i++){
+                size_t o=base+i;const auto &g=b.geo[o];const float mean=v[i]*g.id;
+                if(g.det>0.f){
+                    const float cx=tx[i]*g.id-mean*g.x,cy=ty[i]*g.id-mean*g.y;
+                    out[o]=mean-(g.x*(g.vy*cx-g.xy*cy)+g.y*(g.vx*cy-g.xy*cx))/g.det;
+                }else out[o]=mean;
+            }
+        }
+        return;
+    }
+    if(linear){b.geo.resize(n);b.gs=sigma;}
+
+    const auto *m=b.m.data(); const auto *kg=sc.kg.data(),*kt=sc.kt.data(),*ku=sc.ku.data();
+    sc.h_mg.resize(n);sc.h_zg.resize(n);
+    if(linear){sc.h_mt.resize(n);sc.h_mu.resize(n);sc.h_zt.resize(n);}
+    if(linear && rad==11 && W>=9){
+        constexpr bool mass=true;
+        for(int y=0;y<H;y++){
+            const size_t base=size_t(y)*stride;
+            const float *zz=z+base,*mm=b.m.data()+base;
+            // Border reflect101 on the Q4 grid has a different far-right
+            // phase; keep its original ordered negative-to-positive taps.
+            auto edge=[&](int x){
+                for(int c=0;c<3;c++){
+                    float mg=0,mu=0,mt=0,zg=0,zt=0;
+                    for(int k=-11;k<=11;k++){int j=idx_reflect101_cv(4*x+k,4*W);if(j&3)continue;
+                        size_t i=(j/4)*3+c;zg=std::fma(kg[11+k],zz[i],zg);zt=std::fma(kt[11+k],zz[i],zt);
+                        if constexpr(mass){mg=std::fma(kg[11+k],mm[i],mg);mt=std::fma(kt[11+k],mm[i],mt);
+                            mu=std::fma(sc.ku[11+k],mm[i],mu);}
+                    }
+                    size_t o=base+3*x+c;sc.h_zg[o]=zg;sc.h_zt[o]=zt;
+                    if constexpr(mass){sc.h_mg[o]=mg;sc.h_mt[o]=mt;sc.h_mu[o]=mu;}
+                }
+            };
+            for(int x=0;x<3;x++)edge(x);
+            for(int x=W-2;x<W;x++)edge(x);
+            int i=9,stop=3*(W-2);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            for(;i+4<=stop;i+=4){
+                float32x4_t zg=vmulq_n_f32(vld1q_f32(zz+i),kg[11]),zt{},mg{},mt{},mu{};
+                if constexpr(mass)mg=vmulq_n_f32(vld1q_f32(mm+i),kg[11]);
+                for(int k=1;k<=2;k++){
+                    auto l=vld1q_f32(zz+i-3*k),r=vld1q_f32(zz+i+3*k);
+                    zg=vfmaq_n_f32(zg,vaddq_f32(r,l),kg[11+4*k]);zt=vfmaq_n_f32(zt,vsubq_f32(r,l),kt[11+4*k]);
+                    if constexpr(mass){
+                        auto ml=vld1q_f32(mm+i-3*k),mr=vld1q_f32(mm+i+3*k),ms=vaddq_f32(mr,ml);
+                        mg=vfmaq_n_f32(mg,ms,kg[11+4*k]);mu=vfmaq_n_f32(mu,ms,sc.ku[11+4*k]);
+                        mt=vfmaq_n_f32(mt,vsubq_f32(mr,ml),kt[11+4*k]);
+                    }
+                }
+                vst1q_f32(sc.h_zg.data()+base+i,zg);vst1q_f32(sc.h_zt.data()+base+i,zt);
+                if constexpr(mass){vst1q_f32(sc.h_mg.data()+base+i,mg);vst1q_f32(sc.h_mu.data()+base+i,mu);
+                                   vst1q_f32(sc.h_mt.data()+base+i,mt);}
+            }
+#endif
+            for(;i<stop;i++){
+                float zg=kg[11]*zz[i],zt=0,mg=0,mt=0,mu=0;
+                if constexpr(mass)mg=kg[11]*mm[i];
+                for(int k=1;k<=2;k++){
+                    zg=std::fma(kg[11+4*k],zz[i+3*k]+zz[i-3*k],zg);zt=std::fma(kt[11+4*k],zz[i+3*k]-zz[i-3*k],zt);
+                    if constexpr(mass){float ms=mm[i+3*k]+mm[i-3*k];mg=std::fma(kg[11+4*k],ms,mg);
+                        mu=std::fma(sc.ku[11+4*k],ms,mu);mt=std::fma(kt[11+4*k],mm[i+3*k]-mm[i-3*k],mt);}
+                }
+                sc.h_zg[base+i]=zg;sc.h_zt[base+i]=zt;
+                if constexpr(mass){sc.h_mg[base+i]=mg;sc.h_mt[base+i]=mt;sc.h_mu[base+i]=mu;}
+            }
+        }
+    }
+
+    else for(int y=0;y<H;y++){
+        const auto *mr=m+size_t(y)*stride,*zr=z+size_t(y)*stride;
+        for(int x=0;x<W;x++){
+            const int xq=x*4;size_t o=size_t(y)*stride+3*x;
+            for(int c=0;c<3;c++){
+                float mg=0,zg=0,mt=0,mu=0,zt=0;
+                if(xq>=rad&&xq+rad<wq){
+                    mg=kg[rad]*mr[x*3+c];zg=kg[rad]*zr[x*3+c];
+                    for(int k=4;k<=rad;k+=4){
+                        size_t a=size_t(x-k/4)*3+c,d=size_t(x+k/4)*3+c;
+                        const float ms=mr[d]+mr[a],zs=zr[d]+zr[a];
+                        mg+=kg[rad+k]*ms;zg+=kg[rad+k]*zs;
+                        if(linear){mt+=kt[rad+k]*(mr[d]-mr[a]);mu+=ku[rad+k]*ms;zt+=kt[rad+k]*(zr[d]-zr[a]);}
+                    }
+                }else{
+                    for(int k=-rad;k<=rad;k++){
+                        const int ix=idx_reflect101_cv(xq+k,wq);if(ix&3)continue;size_t i=size_t(ix/4)*3+c;
+                        mg+=kg[rad+k]*mr[i];zg+=kg[rad+k]*zr[i];
+                        if(linear){mt+=kt[rad+k]*mr[i];mu+=ku[rad+k]*mr[i];zt+=kt[rad+k]*zr[i];}
+                    }
+                }
+                sc.h_mg[o+c]=mg;sc.h_zg[o+c]=zg;
+                if(linear){sc.h_mt[o+c]=mt;sc.h_mu[o+c]=mu;sc.h_zt[o+c]=zt;}
+            }
+        }
+    }
+    const float reg=float(.035*sigma*sigma);
+    for(int y=0;y<H;y++){
+        struct T{int lo,hi;float g,t,u;};T taps[64];int nt=0;
+        for(int k=1;k<=rad;k++){
+            int a=idx_reflect101_cv(4*y-k,hq),d=idx_reflect101_cv(4*y+k,hq);
+            if((a&3)&&(d&3))continue;
+            taps[nt++]={(a&3)?-1:a/4,(d&3)?-1:d/4,kg[rad+k],kt[rad+k],ku[rad+k]};
+        }
+        size_t f2i=0;
+#if defined(__aarch64__)
+        if(linear && y*4>=rad && y*4+rad<hq && nt==2){
+            for(;f2i+4<=stride;f2i+=4){
+                size_t o=size_t(y)*stride+f2i;auto ld=[&](auto &a,size_t j){return vld1q_f32(a.data()+j);};
+                float32x4_t ms=vmulq_n_f32(ld(sc.h_mg,o),kg[rad]),vs=vmulq_n_f32(ld(sc.h_zg,o),kg[rad]),
+                  mx=vmulq_n_f32(ld(sc.h_mt,o),kg[rad]),my{},tx=vmulq_n_f32(ld(sc.h_zt,o),kg[rad]),
+                  ty{},mug=vmulq_n_f32(ld(sc.h_mu,o),kg[rad]),mgu{},mtt{};
+                for(int k=1;k<=2;k++){
+                    auto rm=o-k*stride,rp=o+k*stride;
+                    auto mgm=ld(sc.h_mg,rm),mgp=ld(sc.h_mg,rp),zgm=ld(sc.h_zg,rm),zgp=ld(sc.h_zg,rp);
+                    auto pt=ld(sc.h_mt,rp),mt=ld(sc.h_mt,rm),mg=vaddq_f32(mgp,mgm);
+                    float g=kg[rad+4*k],t=kt[rad+4*k],u=ku[rad+4*k];
+                    ms=vfmaq_n_f32(ms,mg,g);vs=vfmaq_n_f32(vs,vaddq_f32(zgp,zgm),g);
+                    mx=vfmaq_n_f32(mx,vaddq_f32(pt,mt),g);my=vfmaq_n_f32(my,vsubq_f32(mgp,mgm),t);
+                    tx=vfmaq_n_f32(tx,vaddq_f32(ld(sc.h_zt,rp),ld(sc.h_zt,rm)),g);ty=vfmaq_n_f32(ty,vsubq_f32(zgp,zgm),t);
+                    mug=vfmaq_n_f32(mug,vaddq_f32(ld(sc.h_mu,rp),ld(sc.h_mu,rm)),g);
+                    mgu=vfmaq_n_f32(mgu,mg,u);mtt=vfmaq_n_f32(mtt,vsubq_f32(pt,mt),t);
+                }
+                float ss[4],vv[4],ax[4],ay[4],vx0[4],vy0[4],vg[4],gu[4],tt[4];
+                vst1q_f32(ss,ms);vst1q_f32(vv,vs);vst1q_f32(ax,mx);vst1q_f32(ay,my);
+                vst1q_f32(vx0,tx);vst1q_f32(vy0,ty);vst1q_f32(vg,mug);vst1q_f32(gu,mgu);vst1q_f32(tt,mtt);
+                for(int j=0;j<4;j++){
+                    const float id=1.f/std::max(1e-8f,ss[j]),mean=vv[j]*id;
+                    if(ss[j]>.025f){
+                        const float x=ax[j]*id,yy=ay[j]*id,cx=vx0[j]*id-mean*x,cy=vy0[j]*id-mean*yy;
+                        const float vx=vg[j]*id-x*x+reg,vy=gu[j]*id-yy*yy+reg,xy=tt[j]*id-x*yy;
+                        const float det=std::max(1e-10f,vx*vy-xy*xy);
+                        b.geo[o+j]={id,x,yy,vx,vy,xy,det};out[o+j]=mean-(x*(vy*cx-xy*cy)+yy*(vx*cy-xy*cx))/det;
+                    }else{b.geo[o+j]={id,0,0,0,0,0,0};out[o+j]=mean;}
+                }
+            }
+        }
+#endif
+
+        for(size_t i=f2i;i<stride;i++){
+            const size_t o=size_t(y)*stride+i;const float g=kg[rad];
+            float s=g*sc.h_mg[o],v=g*sc.h_zg[o],mx=0,my=0,ztx=0,zty=0,mug=0,mgu=0,mtt=0;
+            if(linear){mx=g*sc.h_mt[o];ztx=g*sc.h_zt[o];mug=g*sc.h_mu[o];}
+            for(int j=0;j<nt;j++){
+                const auto &k=taps[j];auto get=[&](const auto &a,int r){return r<0?0.f:a[size_t(r)*stride+i];};
+                const float p=get(sc.h_mg,k.hi),m=get(sc.h_mg,k.lo),pz=get(sc.h_zg,k.hi),mz=get(sc.h_zg,k.lo);
+                s+=k.g*(p+m);v+=k.g*(pz+mz);
+                if(linear){
+                    const float pt=get(sc.h_mt,k.hi),mt=get(sc.h_mt,k.lo);
+                    mx+=k.g*(pt+mt);my+=k.t*(p-m);ztx+=k.g*(get(sc.h_zt,k.hi)+get(sc.h_zt,k.lo));
+                    zty+=k.t*(pz-mz);mug+=k.g*(get(sc.h_mu,k.hi)+get(sc.h_mu,k.lo));mgu+=k.u*(p+m);mtt+=k.t*(pt-mt);
+                }
+            }
+            const float den=std::max(1e-8f,s);
+            if(!linear){out[o]=v/den;continue;}
+            b.geo[o]={1.f/den,0.f,0.f,0.f,0.f,0.f,0.f};
+            const float inv_den=1.f/den,mean=v*inv_den;
+            if(s>.025f){
+                const float x=mx*inv_den,yy=my*inv_den,cx=ztx*inv_den-mean*x,cy=zty*inv_den-mean*yy;
+                const float vx=mug*inv_den-x*x+reg,vy=mgu*inv_den-yy*yy+reg,xy=mtt*inv_den-x*yy;
+                const float det=std::max(1e-10f,vx*vy-xy*xy);
+                b.geo[o]={inv_den,x,yy,vx,vy,xy,det};
+                out[o]=mean-(x*(vy*cx-xy*cy)+yy*(vx*cy-xy*cx))/det;
+            }else out[o]=mean;
+        }
+    }
+}
+
 // Exact C++ port of sharp_physical.lattice(m, z, sigma, scale, linear)
 // m, z are Hq x Wq x 3 (Hq = H1 * 4, Wq = W1 * 4). Output is (H1 * scale) x (W1 * scale) x 3.
+// Re-project a new right-hand side through a fixed full Q4 mass geometry.
+// Signed-zero terms and the reflected stencils follow the original dense route.
+extern "C" bool hq40_rhs_gpu(const float*,float*,int,int,int,int,const float*,const float*);
+inline void hq40_lattice_rhs(const float* z,int Hq,int Wq,int step,int rad,float* out,LatticeScratch& sc,const FFG* geom){
+    const int H=Hq/step,W=Wq/step,n=3*W;const float *kg=sc.kg.data()+rad,*kt=sc.kt.data()+rad;
+    sc.v_acc.resize(size_t(H)*n*3);
+    if(hq40_rhs_gpu(z,sc.v_acc.data(),Hq,Wq,step,rad,sc.kg.data(),sc.kt.data())){
+        for(size_t i=0;i<size_t(H)*n;i++){const auto& f=geom[i];const float* u=sc.v_acc.data()+i*3;
+            float m=u[0]*f.id;if(f.det>0.f){const float cx=u[1]*f.id-m*f.x,cy=u[2]*f.id-m*f.y;
+                out[i]=m-(f.x*(f.vy*cx-f.xy*cy)+f.y*(f.vx*cy-f.xy*cx))/f.det;}else out[i]=m;
+        }
+        return;
+    }
+    sc.h_zg.resize(size_t(Hq)*n);sc.h_zt.resize(size_t(Hq)*n);
+    for(int y=0;y<Hq;y++){
+        const float* s=z+size_t(y)*Wq*3;float* a=sc.h_zg.data()+size_t(y)*n,*b=sc.h_zt.data()+size_t(y)*n;
+        for(int x=0;x<W;x++){
+            const int q=x*step;float g[3]{},t[3]{};
+            if(q>=rad&&q+rad<Wq){
+                for(int c=0;c<3;++c)g[c]=kg[0]*s[q*3+c];
+                for(int k=1;k<=rad;++k){const auto *lo=s+(q-k)*3,*hi=s+(q+k)*3;
+                    for(int c=0;c<3;++c){const float sum=hi[c]+lo[c],diff=hi[c]-lo[c];
+                        g[c]=std::fma(kg[k],sum,g[c]);t[c]=std::fma(kt[k],diff,t[c]);}}
+            }else{
+                for(int k=-rad;k<=rad;k++){
+                    const auto *p=s+idx_reflect101_cv(q+k,Wq)*3;for(int c=0;c<3;c++){g[c]=std::fma(kg[k],p[c],g[c]);t[c]=std::fma(kt[k],p[c],t[c]);}
+                }
+            }
+            for(int c=0;c<3;++c){a[3*x+c]=g[c];b[3*x+c]=t[c];}
+        }
+    }
+    sc.v_acc.resize(size_t(3)*n);float* v=sc.v_acc.data(),*tx=v+n,*ty=tx+n;
+    for(int y=0;y<H;y++){
+        const int q=y*step;const size_t base=size_t(q)*n;
+        for(int i=0;i<n;i++){v[i]=kg[0]*sc.h_zg[base+i];tx[i]=kg[0]*sc.h_zt[base+i];ty[i]=0.f;}
+        for(int k=1;k<=rad;k++){
+            const size_t l=size_t(idx_reflect101_cv(q-k,Hq))*n,r=size_t(idx_reflect101_cv(q+k,Hq))*n;
+            for(int i=0;i<n;i++){
+                const float ga=sc.h_zg[l+i],gb=sc.h_zg[r+i];
+                v[i]+=kg[k]*(gb+ga);tx[i]+=kg[k]*(sc.h_zt[r+i]+sc.h_zt[l+i]);ty[i]+=kt[k]*(gb-ga);
+            }
+        }
+        const auto *g=geom+size_t(y)*n;float *dst=out+size_t(y)*n;
+        for(int i=0;i<n;i++){
+            const auto& f=g[i];const float m=v[i]*f.id;
+            if(f.det>0.f){const float cx=tx[i]*f.id-m*f.x,cy=ty[i]*f.id-m*f.y;
+                dst[i]=m-(f.x*(f.vy*cx-f.xy*cy)+f.y*(f.vx*cy-f.xy*cx))/f.det;}
+            else dst[i]=m;
+        }
+    }
+}
+
 inline void lattice_hwc3(
     const float* __restrict m, const float* __restrict z,
     int Hq, int Wq, double sigma, int scale, bool linear,
@@ -354,6 +730,68 @@ inline void lattice_hwc3(
         sc.ku[size_t(k + rad)] = float(g * pos * pos);
     }
 
+    if(sc.ff_compact && !linear && sigma==1.05 && scale==1 && sc.ff_id[2]==m){
+        // Apple M1 ordered binary: the symmetric 15-tap horizontal kernel
+        // processes 1..8 in its vectorized group and finishes 9..15 with
+        // scalar FMA. On the native lattice only taps 4,8,12 have mass.
+        auto &b=sc.ff_bank[2];const int w=b.w,h=b.h;const size_t st=size_t(w)*3;
+        sc.h_mg.resize(st*h);sc.h_zg.resize(st*h);
+        const float *kg=sc.kg.data()+rad;
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            size_t o=size_t(y)*st+x*3;
+            for(int c=0;c<3;c++){
+                auto calc=[&](const float*row){
+                    if(x*4>=rad && x*4+rad<w*4){
+#if defined(__clang__)
+                        #pragma clang fp contract(off)
+#endif
+                        const float *p=row+3*x+c;
+                        float v=kg[0]*p[0];
+                        v+=kg[4]*(p[-3]+p[3]);
+                        v+=kg[8]*(p[-6]+p[6]);
+                        return std::fma(kg[12],p[-9]+p[9],v);
+                    }
+                    float v=0.f;for(int j=-rad;j<=rad;j++){
+                        int k=idx_reflect101_cv(x*4+j,w*4);
+                        if(!(k&3))v=std::fma(kg[j],row[(k/4)*3+c],v);
+                    }
+                    return v;
+                };
+                sc.h_mg[o+c]=calc(b.m.data()+y*st);sc.h_zg[o+c]=calc(b.z.data()+y*st);
+            }
+        }
+        sc.v_acc.resize(2*st);float *M=sc.v_acc.data(),*V=M+st;
+        for(int y=0;y<h;y++){
+            size_t o=size_t(y)*st;
+            for(size_t i=0;i<st;i++){M[i]=kg[0]*sc.h_mg[o+i];V[i]=kg[0]*sc.h_zg[o+i];}
+            for(int j=1;j<=rad;j++){
+                int l=idx_reflect101_cv(y*4-j,h*4),r=idx_reflect101_cv(y*4+j,h*4);
+                if((l&3)&&(r&3))continue;
+                for(size_t i=0;i<st;i++){
+                    float lm=(l&3)?0.f:sc.h_mg[size_t(l/4)*st+i],lz=(l&3)?0.f:sc.h_zg[size_t(l/4)*st+i];
+                    float rm=(r&3)?0.f:sc.h_mg[size_t(r/4)*st+i],rz=(r&3)?0.f:sc.h_zg[size_t(r/4)*st+i];
+                    M[i]=std::fma(kg[j],rm+lm,M[i]);V[i]=std::fma(kg[j],rz+lz,V[i]);
+                }
+            }
+            for(size_t i=0;i<st;i++)out[o+i]=V[i]/std::max(1.e-8f,M[i]);
+        }
+        return;
+    }
+
+    if(sc.ff_compact && scale==1 && linear){
+        for(int i=0;i<3;i++)if(sc.ff_id[i]==m){auto &b=sc.ff_bank[i];ff_lattice(b,b.z.data(),sigma,linear,out,sc);return;}
+    }
+    int dense_slot=-1;
+    bool reuse_dense=false;
+    if(linear&&!sc.ff_compact){
+        for(int j=0;j<3;j++)if(sc.dense_key[j]==m){dense_slot=j;break;}
+        if(dense_slot>=0){
+            auto& g=sc.dense_geo[dense_slot];const size_t np=size_t(Ho)*Wo*3;
+            reuse_dense=g.size()==np&&sc.dense_sig[dense_slot]==sigma;
+            if(!reuse_dense){g.resize(np);sc.dense_sig[dense_slot]=sigma;}
+        }
+    }
+    if(reuse_dense){hq40_lattice_rhs(z,Hq,Wq,step,rad,out,sc,sc.dense_geo[dense_slot].data());return;}
     const size_t h_sz = size_t(Hq) * size_t(Wo) * 3u;
     sc.h_mg.resize(h_sz);
     sc.h_zg.resize(h_sz);
@@ -374,6 +812,22 @@ inline void lattice_hwc3(
         const size_t dbase = size_t(yq) * size_t(Wo) * 3u;
         float* __restrict dmg = sc.h_mg.data() + dbase;
         float* __restrict dzg = sc.h_zg.data() + dbase;
+        // Empty Q4 rows have neither signal nor mass for any of the three
+        // channels. Replicate their exact +0 moments, also for signed slopes.
+        // Check both bit patterns (-0 is deliberately not treated as empty).
+        bool zero=true;
+        for(size_t i=0;i<size_t(Wq)*3;i+=1){
+            uint32_t a,b;std::memcpy(&a,mrow+i,4);std::memcpy(&b,zrow+i,4);
+            if(a||b){zero=false;break;}
+        }
+        if(zero){
+            const size_t len=size_t(Wo)*3;
+            std::fill_n(dmg,len,0.f);std::fill_n(dzg,len,0.f);
+            if(linear){std::fill_n(sc.h_mt.data()+dbase,len,0.f);std::fill_n(sc.h_mu.data()+dbase,len,0.f);
+                       std::fill_n(sc.h_zt.data()+dbase,len,0.f);}
+            continue;
+        }
+
         if (!linear) {
             for (int xo = 0; xo < Wo; ++xo) {
                 const int xq = xo * step;
@@ -569,8 +1023,10 @@ inline void lattice_hwc3(
                     const float vy = mgu_row[i] * inv_den - my * my + reg;
                     const float xy = mtt_row[i] * inv_den - mx * my;
                     const float det = std::max(1e-10f, vx * vy - xy * xy);
+                    if(dense_slot>=0)sc.dense_geo[dense_slot][size_t(yo)*w3+i]={inv_den,mx,my,vx,vy,xy,det};
                     drow[i] = mean - (mx * (vy * cx - xy * cy) + my * (vx * cy - xy * cx)) / det;
                 } else {
+                    if(dense_slot>=0)sc.dense_geo[dense_slot][size_t(yo)*w3+i]={inv_den,0,0,0,0,0,0};
                     drow[i] = mean;
                 }
             }
@@ -590,6 +1046,13 @@ inline void scatter_hwc3(
 ) {
     const auto& D = dicts();
     const int step = kQ / scale; // 4 for 1x, 2 for 2x
+    if(lsc.ff_compact && scale==1){
+        for(int j=0;j<3;j++) if(lsc.ff_id[j]==weights){
+            auto &b=lsc.ff_bank[j];const size_t n=b.m.size();res_q_buf.resize(n);
+            for(size_t i=0;i<n;i++)res_q_buf[i]=(b.m[i]>0.f)?(b.z[i]-b.m[i]*resolution[i]):0.f;
+            ff_lattice(b,res_q_buf.data(),sigma,true,out,lsc);return;
+        }
+    }
     up_h_buf.resize(size_t(Ho) * size_t(Wq) * 3u);
 
     // 1. Horizontal Lanczos-4 upsample: Ho x Wo -> Ho x Wq
@@ -727,7 +1190,6 @@ inline std::vector<Proposal> find_proposals(
     gaussian_filter_hw1_reflect(gxy.data(), ab.data(), H1, W1, 2.5, 4.0, scratch_a, scratch_b);
     gaussian_filter_hw1_reflect(gyy.data(), bb.data(), H1, W1, 2.5, 4.0, scratch_a, scratch_b);
 
-    std::vector<float> coh(n1), phi(n1), loc(n1);
     auto bilerp_r101 = [&](float fx, float fy) -> float {
         const int x0 = int(std::floor(fx));
         const int y0 = int(std::floor(fy));
@@ -744,23 +1206,6 @@ inline std::vector<Proposal> find_proposals(
         return (1.0f - ty) * ((1.0f - tx) * v00 + tx * v01) +
                ty * ((1.0f - tx) * v10 + tx * v11);
     };
-
-    for (int y = 0; y < H1; ++y) {
-        for (int x = 0; x < W1; ++x) {
-            const size_t i = size_t(y) * W1 + x;
-            const double d_a = double(aa[i]) - double(bb[i]);
-            const double d_b = 2.0 * double(ab[i]);
-            const double disc = std::hypot(d_a, d_b);
-            coh[i] = float(disc / std::max(1e-15, double(aa[i]) + double(bb[i])));
-            const double ph = 0.5 * std::atan2(d_b, d_a);
-            phi[i] = float(ph);
-            const float nx = float(1.2 * std::cos(ph));
-            const float ny = float(1.2 * std::sin(ph));
-            const float up = bilerp_r101(float(x) + nx, float(y) + ny);
-            const float dn = bilerp_r101(float(x) - nx, float(y) - ny);
-            loc[i] = std::max(up, dn);
-        }
-    }
 
     // Align 7x7 cell origins to global coordinates (9 + 7*k) so multi-tile & stripe halos agree
     int y_start = 9;
@@ -784,25 +1229,26 @@ inline std::vector<Proposal> find_proposals(
         for (int x = x_start; x < W1 - 9; x += 7) {
             if (full_W1 > 0 && (global_x0 + x) >= full_W1 - 9) break;
             const int ie = std::min(7, W1 - x);
-            float best_z = -1.0f;
-            int best_j = 0, best_i = 0;
-            for (int jj = 0; jj < je; ++jj) {
-                for (int ii = 0; ii < ie; ++ii) {
-                    const size_t idx = size_t(y + jj) * W1 + (x + ii);
-                    const float z = (mag[idx] >= loc[idx] * (1.0f - 1e-7f)) ? (mag[idx] * coh[idx]) : 0.0f;
-                    if (z > best_z) {
-                        best_z = z;
-                        best_j = jj;
-                        best_i = ii;
-                    }
+            float best_z=-1.f,best_phi=0,best_coh=0;int best_j=0,best_i=0;
+            for(int jj=0;jj<je;jj++)for(int ii=0;ii<ie;ii++){
+                int yy=y+jj,xx=x+ii;size_t i=size_t(yy)*W1+xx;
+                const double da=double(aa[i])-double(bb[i]),db=2.*double(ab[i]);
+                const double den=std::max(1e-15,double(aa[i])+double(bb[i]));
+                // ||(a,b)||2 <= ||(a,b)||1. Round the bound outwards.
+                const float ub=float((std::abs(da)+std::abs(db))*(1.+0x1p-48)/den);
+                if(mag[i]*ub<=std::max(1e-6f,best_z))continue;
+                const float coh=float(std::hypot(da,db)/den),z=mag[i]*coh;
+                if(z<=std::max(1e-6f,best_z))continue;
+                const double ph=.5*std::atan2(db,da);
+                const float nx=float(1.2*std::cos(ph)),ny=float(1.2*std::sin(ph));
+                float up=bilerp_r101(float(xx)+nx,float(yy)+ny),dn=bilerp_r101(float(xx)-nx,float(yy)-ny);
+                if(mag[i]>=std::max(up,dn)*(1.f-1e-7f)){
+                    best_z=z;best_phi=float(ph);best_coh=coh;best_j=jj;best_i=ii;
                 }
             }
-            const int iy = y + best_j;
-            const int ix = x + best_i;
-            const size_t cidx = size_t(iy) * W1 + ix;
-            if (best_z > 1e-6f && coh[cidx] > 0.28f) {
-                centres.push_back({iy, ix, std::cos(phi[cidx]), std::sin(phi[cidx]), coh[cidx]});
-            }
+            if(best_z>1e-6f && best_coh>.28f)
+                centres.push_back({y+best_j,x+best_i,std::cos(best_phi),std::sin(best_phi),best_coh});
+
         }
     }
     return centres;
@@ -819,7 +1265,48 @@ struct Fit1D {
     double err = 0.0;
 };
 
-inline Fit1D fit_1d_profile(const double prof[kStepBins], const double wt[kStepBins], bool is_line) noexcept {
+struct M5ColHist{double z[2][kColBins][3],w[2][kColBins][3],noise[3];};
+struct F2Hist{double mass[3][3][kStepBins],vals[3][3][kStepBins];};
+struct F2Batch{
+    static constexpr int A=kStepAtoms,K=kStepBinsPad,M=4*A;
+    std::vector<float> rhs,result;std::vector<double> norms,ranges;bool valid=false;
+    bool scheduled=false;
+    std::vector<double> native_mass;
+    using Gemm=void(*)(int,int,int,int,int,int,float,const float*,int,const float*,int,float,float*,int);
+    void prepare(const std::vector<F2Hist>& h){
+        static const Gemm gemm=[]()->Gemm{
+#if defined(__APPLE__)
+            void *p=dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",RTLD_LOCAL|RTLD_LAZY);
+            return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;
+#else
+            return nullptr;
+#endif
+        }();
+        if(!gemm)return;
+        struct F2Matrix{alignas(64) float a[M][K],cov[2*A][K];F2Matrix(){const auto &d=dicts();
+            for(int j=0;j<A;j++)for(int i=0;i<K;i++){a[j][i]=float(d.dic[j][i]);a[j+A][i]=float(d.dic2[j][i]);a[j+2*A][i]=float(d.ridge[j][i]);a[j+3*A][i]=float(d.ridge2[j][i]);cov[j][i]=a[j][i];cov[j+A][i]=a[j+2*A][i];}}};
+        static const F2Matrix mat;
+        int n=int(h.size())*6;rhs.assign(size_t(2*n)*K,0.f);result.resize(size_t(n)*6*A);norms.assign(n,0.);ranges.assign(n,0.);
+        native_mass.resize(n);
+        for(int r=0;r<n;r++){
+            const auto& hh=h[r/6];const auto *w=hh.mass[(r%6)/3][r%3],*z=hh.vals[(r%6)/3][r%3];
+            double sum=0,avg=0,p[kStepBins],weights[kStepBins];for(int i=0;i<kStepBins;i++)sum+=w[i];
+            native_mass[r]=sum;
+            if(sum<=1e-8)continue;
+            double inv=1./sum;float *W=&rhs[size_t(2*r)*K],*P=W+K;
+            for(int i=0;i<kStepBins;i++){
+                p[i]=z[i]/std::max(w[i],1e-10);ranges[r]=std::max(ranges[r],std::abs(p[i]));
+                weights[i]=w[i]*inv;avg+=weights[i]*p[i];W[i]=float(weights[i]);
+            }
+            for(int i=0;i<kStepBins;i++){double v=weights[i]*(p[i]-avg);P[i]=float(v);norms[r]+=std::abs(v);}
+        }
+        gemm(101,111,112,n,M,K,1.f,rhs.data(),2*K,mat.a[0],K,0.f,result.data(),6*A);
+        gemm(101,111,112,n,2*A,K,1.f,rhs.data()+K,2*K,mat.cov[0],K,0.f,result.data()+M,6*A);valid=true;
+    }
+};
+
+inline Fit1D fit_1d_profile(const double prof[kStepBins], const double wt[kStepBins], bool is_line,const F2Batch *batch=nullptr,int qidx=-1) noexcept {
+    (void)batch;(void)qidx;
     Fit1D res;
     double total = 0.0, left12 = 0.0, right12 = 0.0;
     for (int b = 0; b < kStepBins; ++b) total += wt[b];
@@ -847,11 +1334,113 @@ inline Fit1D fit_1d_profile(const double prof[kStepBins], const double wt[kStepB
     }
     den = std::max(1e-13, den);
 
-    const auto& dic = is_line ? D.ridge : D.dic;
-    const auto& sq = is_line ? D.ridge2 : D.dic2;
     int best_ix = 0;
     double best_score = -1.0;
     double best_cov = 0.0, best_var = 1.0, best_df = 0.0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if(batch && batch->valid && qidx>=0 &&
+       batch->norms[qidx]>std::max(16.*std::sqrt(double(std::numeric_limits<float>::min())),0x1p-24*batch->ranges[qidx]) &&
+       batch->norms[qidx]<std::sqrt(double(std::numeric_limits<float>::max())/kStepAtoms)/256.){
+        const auto &d=is_line?D.ridge:D.dic,&d2=is_line?D.ridge2:D.dic2;
+        const float *row=batch->result.data()+size_t(qidx)*(batch->scheduled?3:6)*kStepAtoms;
+        const float *df=row+(batch->scheduled?0:int(is_line)*2*kStepAtoms),*sq=df+kStepAtoms;
+        const float *cc=row+(batch->scheduled?2:(4+int(is_line)))*kStepAtoms;
+        // Bound an IEEE fp32 dot and the ordered fp64 dot separately:
+        // <= gamma_104 sum|x*y| plus input conversion, without relying on
+        // BLAS' contraction order. |d|<=1, sum(weights)~=1.
+        constexpr double eps=0x1p-15;
+        const float *approxw=batch->rhs.data()+size_t(2*qidx)*F2Batch::K;
+        double ew=0.,ep=0.;
+        for(int j=0;j<kStepBins;j++){
+            ew+=std::abs(weight[j]-double(approxw[j]));
+            ep+=std::abs(w_prof[j]-double(approxw[F2Batch::K+j]));
+        }
+        const double ed=eps+2*ew;
+        const double ec=eps*batch->norms[qidx]+2*ep+0x1p-42*batch->ranges[qidx]+1.e-34;
+        int guess=0;
+        {
+            float32x4_t best=vdupq_n_f32(-1.f);uint32x4_t idx=vdupq_n_u32(0),n={0,1,2,3};
+            int i=0;
+            for(;i+4<=kStepAtoms;i+=4){
+                auto f=vld1q_f32(df+i),c=vld1q_f32(cc+i);
+                auto var=vmaxq_f32(vdupq_n_f32(1e-10f),vfmsq_f32(vld1q_f32(sq+i),f,f));
+                auto approx=vmulq_f32(vmulq_f32(c,c),vrecpeq_f32(var));
+                auto test=vcgtq_f32(approx,best);idx=vbslq_u32(test,n,idx);best=vmaxq_f32(approx,best);
+                n=vaddq_u32(n,vdupq_n_u32(4));
+            }
+            float a[4];uint32_t ix[4];vst1q_f32(a,best);vst1q_u32(ix,idx);
+            int k=0;for(int j=1;j<4;j++)if(a[j]>a[k])k=j;guess=int(ix[k]);
+        }
+
+        auto exact=[&](int i){
+            double f=0,s=0,c=0;
+            for(int k=0;k<kStepBinsPad;k++){f=std::fma(d[i][k],weight[k],f);
+                s=std::fma(d2[i][k],weight[k],s);c=std::fma(d[i][k],w_prof[k],c);}
+            double v=std::max(1e-10,s-f*f),score=c*c/v;
+            if(score>best_score||(score==best_score&&i<best_ix)){best_score=score;best_ix=i;best_df=f;best_var=v;best_cov=c;}
+        };
+        exact(guess);
+        int f2last=0;
+        const auto e=vdupq_n_f32(float(4*ed)),cb=vdupq_n_f32(float(ec*(1.+eps)+1.e-34));
+        for(;f2last+4<=kStepAtoms;f2last+=4){
+            auto f=vld1q_f32(df+f2last),z=vld1q_f32(cc+f2last);
+            // Slightly widen the binary64 bounds before the fp32 comparison.
+            auto lo=vmaxq_f32(vdupq_n_f32(9.999e-11f),vsubq_f32(vfmsq_f32(vld1q_f32(sq+f2last),f,f),vaddq_f32(e,e)));
+            auto hi=vaddq_f32(vabsq_f32(z),cb);
+            auto mask=vcgeq_f32(vmulq_n_f32(vmulq_f32(hi,hi),float(1+8*eps)),
+                                vmulq_n_f32(lo,float(best_score*(1.-8*eps))));
+            if(vmaxvq_u32(mask)){
+                uint32_t a[4];vst1q_u32(a,mask);
+                for(int j=0;j<4;j++)if(a[j]&&f2last+j!=guess)exact(f2last+j);
+            }
+        }
+
+        for(;f2last<kStepAtoms;f2last++){
+            const int i=f2last; double f=df[i],lo=std::max(1.e-10,sq[i]-f*f-4*ed),hi=std::abs(double(cc[i]))+ec;
+            if(i!=guess && !(hi*hi*(1.+eps)<best_score*lo))exact(i);
+        }
+    }
+
+    else{
+    // Groups of eight independent atoms, in dictionary order. Dot products
+    // still consume every (including padded) detector bin in increasing order.
+    constexpr int pack=8,blocks=(kStepAtoms+pack-1)/pack;
+    struct Packed {
+        alignas(64) double d[2][blocks][kStepBinsPad][pack]{};
+        alignas(64) double s[2][blocks][kStepBinsPad][pack]{};
+        explicit Packed(const Dictionaries& z) {
+            for(int mode=0;mode<2;++mode) for(int i=0;i<kStepAtoms;++i)
+                for(int b=0;b<kStepBinsPad;++b){
+                    d[mode][i/pack][b][i%pack]=(mode?z.ridge:z.dic)[i][b];
+                    s[mode][i/pack][b][i%pack]=(mode?z.ridge2:z.dic2)[i][b];
+                }
+        }
+    };
+    static const Packed packed(D);
+    for(int g=0;g<blocks;++g){
+        float64x2_t df[4]{},sqw[4]{},cov[4]{};
+        for(int b=0;b<kStepBinsPad;++b){
+            const double* dp=packed.d[is_line][g][b],*vp=packed.s[is_line][g][b];
+            const double wb=weight[b],wp=w_prof[b];
+            for(int k=0;k<4;++k){
+                const auto dv=vld1q_f64(dp+2*k),sv=vld1q_f64(vp+2*k);
+                df[k]=vfmaq_n_f64(df[k],dv,wb);sqw[k]=vfmaq_n_f64(sqw[k],sv,wb);
+                cov[k]=vfmaq_n_f64(cov[k],dv,wp);
+            }
+        }
+        double dd[8],ss[8],cc[8];
+        for(int k=0;k<4;++k) {vst1q_f64(dd+2*k,df[k]);vst1q_f64(ss+2*k,sqw[k]);vst1q_f64(cc+2*k,cov[k]);}
+        for(int k=0;k<pack && g*pack+k<kStepAtoms;++k){
+            const double var=std::max(1e-10,ss[k]-dd[k]*dd[k]);
+            const double score=(cc[k]*cc[k])/var;
+            if(score>best_score){best_score=score;best_ix=g*pack+k;best_cov=cc[k];best_var=var;best_df=dd[k];}
+        }
+    }
+    }
+#else
+
+    const auto& dic = is_line ? D.ridge : D.dic;
+    const auto& sq = is_line ? D.ridge2 : D.dic2;
     for (int ix = 0; ix < kStepAtoms; ++ix) {
         const double* __restrict d_row = dic[ix];
         const double* __restrict s_row = sq[ix];
@@ -872,6 +1461,7 @@ inline Fit1D fit_1d_profile(const double prof[kStepBins], const double wt[kStepB
         }
     }
 
+#endif
     const double delta = best_cov / best_var;
     const double err = std::max(0.0, den - best_score);
     double x_bar = 0.0;
@@ -894,6 +1484,52 @@ inline Fit1D fit_1d_profile(const double prof[kStepBins], const double wt[kStepB
     res.err = err;
     return res;
 }
+
+// A scheduled row corresponds to one exact call which survived H4's donor
+// gates. Keep the raw base/anchor histograms alive until both batches finish.
+struct M5StepQuery{const double* w;const double* z;Fit1D* out;};
+inline void m5_step_queries(std::vector<M5StepQuery>& requests,bool line,F2Batch& b){
+    const int n=int(requests.size());if(!n)return;
+    static constexpr int A=F2Batch::A,K=F2Batch::K,M=3*A;
+    const auto& d=dicts();struct Tables {
+        alignas(64) float pair[2][2*A][K]{};
+        Tables(const Dictionaries& d){for(int i=0;i<A;++i)for(int j=0;j<K;++j){
+            pair[0][i][j]=float(d.dic[i][j]);pair[0][A+i][j]=float(d.dic2[i][j]);
+            pair[1][i][j]=float(d.ridge[i][j]);pair[1][A+i][j]=float(d.ridge2[i][j]);}}
+    };static const Tables table(d);
+    using Gemm=F2Batch::Gemm;static const Gemm gemm=[]()->Gemm{
+#if defined(__APPLE__)
+        void* p=dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",RTLD_LOCAL|RTLD_LAZY);
+        return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;
+#else
+        return nullptr;
+#endif
+    }();
+    b.scheduled=true;b.valid=false;
+    std::vector<std::array<double,kStepBins>> prof(size_t(n),std::array<double,kStepBins>{});
+    if(gemm&&n>=4){b.rhs.assign(size_t(n)*2*K,0.f);b.norms.assign(n,0.);b.ranges.assign(n,0.);b.result.resize(size_t(n)*M);}
+    for(int i=0;i<n;++i){
+        const auto& q=requests[i];double sum=0.,avg=0.,weight[kStepBins];
+        for(int j=0;j<kStepBins;++j){prof[i][j]=q.z[j]/std::max(q.w[j],1.e-10);sum+=q.w[j];}
+        if(!gemm||n<4||sum<=1.e-8)continue;
+        const double inv=1./sum;float* ww=b.rhs.data()+size_t(i)*2*K,*wp=ww+K;
+        for(int j=0;j<kStepBins;++j){b.ranges[i]=std::max(b.ranges[i],std::abs(prof[i][j]));
+            weight[j]=q.w[j]*inv;ww[j]=float(weight[j]);avg+=weight[j]*prof[i][j];}
+        for(int j=0;j<kStepBins;++j){const double z=weight[j]*(prof[i][j]-avg);b.norms[i]+=std::abs(z);wp[j]=float(z);}
+    }
+    if(gemm&&n>=4){
+        gemm(101,111,112,n,2*A,K,1.f,b.rhs.data(),2*K,table.pair[line][0],K,0.f,b.result.data(),M);
+        gemm(101,111,112,n,A,K,1.f,b.rhs.data()+K,2*K,table.pair[line][0],K,0.f,b.result.data()+2*A,M);
+        b.valid=true;
+    }
+    for(int i=0;i<n;++i){const auto& q=requests[i];*q.out=fit_1d_profile(prof[i].data(),q.w,line,&b,i);}
+    requests.clear();
+}
+struct M5Plan {
+    struct Ch{Fit1D step[3],line[3],base,base_line;bool step_ok=false,line_ok=false,prefer=false,alive=false;};
+    Ch colors[3];
+    double bmass[kStepBins]{},bvals[3][kStepBins]{};
+};
 
 inline double fit_quality(const Fit1D& ctx) noexcept {
     return detail::clamp_v(ctx.explained, 0.0, 1.0) * std::sqrt(ctx.shape);
@@ -934,6 +1570,307 @@ struct PatchFlow {
     std::vector<float> flux;
 };
 
+#if defined(__aarch64__) && defined(HQ_FROZEN_M1_ARITHMETIC)
+inline void sensor_inverse4(const float* py, const float* px, int h, int w,
+                          float sy, float sx0, float ry_out[4], float rx_out[4]) {
+
+    if(sy>=0.f && sx0>=0.f && sy<float(2*h) && sx0<float(2*w)-3.f){
+        const int r=int(sy*.5f),c=int(sx0*.5f);
+        if(r+1<h && c+3<w){
+            const size_t i=size_t(r)*w+c;
+            uint32x4_t bits=vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(py+i)),vreinterpretq_u32_f32(vld1q_f32(px+i)));
+            bits=vorrq_u32(bits,vreinterpretq_u32_f32(vld1q_f32(py+i+w)));
+            bits=vorrq_u32(bits,vreinterpretq_u32_f32(vld1q_f32(px+i+w)));
+            if(vmaxvq_u32(vshlq_n_u32(bits,1))==0u){
+                vst1q_f32(ry_out,vdupq_n_f32(sy));rx_out[0]=sx0;rx_out[1]=sx0+1.f;
+                rx_out[2]=sx0+2.f;rx_out[3]=sx0+3.f;return;
+            }
+        }
+    }
+    const float32x4_t zero_v = vdupq_n_f32(0.0f);
+    const float32x4_t one_v = vdupq_n_f32(1.0f);
+    const float32x4_t two_v = vdupq_n_f32(2.0f);
+    const float32x4_t half_v = vdupq_n_f32(0.5f);
+    const float32x4_t hmax_v = vdupq_n_f32(float(h - 1));
+    const float32x4_t wmax_v = vdupq_n_f32(float(w - 1));
+    const float32x4_t sy_v = vdupq_n_f32(sy);
+    const float sx_init[4] = {sx0, sx0 + 1.0f, sx0 + 2.0f, sx0 + 3.0f};
+    const float32x4_t sx_v = vld1q_f32(sx_init);
+    float32x4_t ry_v = sy_v, rx_v = sx_v;
+    uint32x4_t active = vdupq_n_u32(0xFFFFFFFFu);
+    const uint8x16_t byte_seq = {0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3};
+    for (int k = 0; k < 5; ++k) {
+        const float32x4_t y_v = vminq_f32(hmax_v, vmaxq_f32(zero_v, vmulq_f32(ry_v, half_v)));
+        const float32x4_t x_v = vminq_f32(wmax_v, vmaxq_f32(zero_v, vmulq_f32(rx_v, half_v)));
+        const int32x4_t r_i = vcvtq_s32_f32(y_v);
+        const int32x4_t c_i = vcvtq_s32_f32(x_v);
+        const float32x4_t ty = vsubq_f32(y_v, vcvtq_f32_s32(r_i));
+        const float32x4_t tx = vsubq_f32(x_v, vcvtq_f32_s32(c_i));
+        const float32x4_t oty = vsubq_f32(one_v, ty);
+        const float32x4_t otx = vsubq_f32(one_v, tx);
+        float32x4_t py00, py01, py10, py11, px00, px01, px10, px11;
+        const int r_min = vminvq_s32(r_i), r_max = vmaxvq_s32(r_i);
+        const int c_min = vminvq_s32(c_i), c_max = vmaxvq_s32(c_i);
+        if (r_min == r_max && c_max <= c_min + 2 && c_min >= 0 && c_min + 3 < w) [[likely]] {
+            const int r1 = std::min(r_min + 1, h - 1);
+            const std::size_t off0 = std::size_t(r_min) * w + c_min;
+            const std::size_t off1 = std::size_t(r1) * w + c_min;
+            const uint32x4_t dc4 = vreinterpretq_u32_s32(vshlq_n_s32(vsubq_s32(c_i, vdupq_n_s32(c_min)), 2));
+            const uint8x16_t idx0 = vaddq_u8(vreinterpretq_u8_u32(vmulq_n_u32(dc4, 0x01010101u)), byte_seq);
+            const uint8x16_t idx1 = vaddq_u8(idx0, vdupq_n_u8(4));
+            const uint8x16_t vy0 = vreinterpretq_u8_f32(vld1q_f32(py + off0));
+            const uint8x16_t vy1 = vreinterpretq_u8_f32(vld1q_f32(py + off1));
+            const uint8x16_t vx0 = vreinterpretq_u8_f32(vld1q_f32(px + off0));
+            const uint8x16_t vx1 = vreinterpretq_u8_f32(vld1q_f32(px + off1));
+            py00 = vreinterpretq_f32_u8(vqtbl1q_u8(vy0, idx0));
+            py01 = vreinterpretq_f32_u8(vqtbl1q_u8(vy0, idx1));
+            py10 = vreinterpretq_f32_u8(vqtbl1q_u8(vy1, idx0));
+            py11 = vreinterpretq_f32_u8(vqtbl1q_u8(vy1, idx1));
+            px00 = vreinterpretq_f32_u8(vqtbl1q_u8(vx0, idx0));
+            px01 = vreinterpretq_f32_u8(vqtbl1q_u8(vx0, idx1));
+            px10 = vreinterpretq_f32_u8(vqtbl1q_u8(vx1, idx0));
+            px11 = vreinterpretq_f32_u8(vqtbl1q_u8(vx1, idx1));
+        } else {
+            int rl[4], cl[4];
+            vst1q_s32(rl, r_i); vst1q_s32(cl, c_i);
+            float ay00[4], ay01[4], ay10[4], ay11[4], ax00[4], ax01[4], ax10[4], ax11[4];
+            for (int l = 0; l < 4; ++l) {
+                const int r = rl[l], c = cl[l];
+                const int r1 = std::min(r + 1, h - 1), c1 = std::min(c + 1, w - 1);
+                const std::size_t i00 = std::size_t(r) * w + c, i01 = std::size_t(r) * w + c1;
+                const std::size_t i10 = std::size_t(r1) * w + c, i11 = std::size_t(r1) * w + c1;
+                ay00[l] = py[i00]; ay01[l] = py[i01]; ay10[l] = py[i10]; ay11[l] = py[i11];
+                ax00[l] = px[i00]; ax01[l] = px[i01]; ax10[l] = px[i10]; ax11[l] = px[i11];
+            }
+            py00 = vld1q_f32(ay00); py01 = vld1q_f32(ay01); py10 = vld1q_f32(ay10); py11 = vld1q_f32(ay11);
+            px00 = vld1q_f32(ax00); px01 = vld1q_f32(ax01); px10 = vld1q_f32(ax10); px11 = vld1q_f32(ax11);
+        }
+        const float32x4_t dy = vfmaq_f32(vmulq_f32(ty, vfmaq_f32(vmulq_f32(tx, py11), otx, py10)),
+                                         oty, vfmaq_f32(vmulq_f32(tx, py01), otx, py00));
+        const float32x4_t dx = vfmaq_f32(vmulq_f32(ty, vfmaq_f32(vmulq_f32(tx, px11), otx, px10)),
+                                         oty, vfmaq_f32(vmulq_f32(tx, px01), otx, px00));
+        const float32x4_t ny = vbslq_f32(active, vfmsq_f32(sy_v, two_v, dy), ry_v);
+        const float32x4_t nx = vbslq_f32(active, vfmsq_f32(sx_v, two_v, dx), rx_v);
+        const uint32x4_t moving=vmvnq_u32(vandq_u32(
+            vceqq_u32(vreinterpretq_u32_f32(ny),vreinterpretq_u32_f32(ry_v)),
+            vceqq_u32(vreinterpretq_u32_f32(nx),vreinterpretq_u32_f32(rx_v))));
+        active = vandq_u32(active, moving);
+        ry_v = ny; rx_v = nx;
+        if (vmaxvq_u32(active) == 0) break;
+    }
+    vst1q_f32(ry_out, ry_v);
+    vst1q_f32(rx_out, rx_v);
+
+}
+struct RsSampleRows{
+    struct Sample{float x;uint32_t fc;float w,z;};
+    static_assert(sizeof(Sample)==16);
+    std::vector<uint32_t> row;std::vector<Sample> cells;int pitch=0;
+    void build(int h,int w,const uint64_t* bits,int words,const float* m0,const float* m1,const float* m2,
+               const float* z0,const float* z1,const float* z2){
+        pitch=words+1;row.resize(size_t(h)*pitch);cells.reserve(size_t(h)*w/3);
+        const float* m[]={m0,m1,m2},*z[]={z0,z1,z2};
+        for(int y=0;y<h;++y){
+            for(int g=0;g<words;++g){row[size_t(y)*pitch+g]=uint32_t(cells.size());
+                auto word=bits[size_t(y)*words+g];while(word){
+                    int x=64*g+__builtin_ctzll(word);word&=word-1u;
+                    auto j=(size_t(y)*w+x)*3;
+                    for(int f=0;f<3;++f)for(int c=0;c<3;++c)if(m[f][j+c]>0.f)
+                        cells.push_back({float(x),unsigned(3*f+c),m[f][j+c],z[f][j+c]});
+                }
+            }
+            row[size_t(y)*pitch+words]=uint32_t(cells.size());
+        }
+    }
+    static inline float32x4_t cos2_f32(float32x4_t v) noexcept {
+        const float32x4_t s = vmulq_f32(v, v);
+        float32x4_t c = vdupq_n_f32(2.4801587e-5f);
+        c = vfmsq_f32(vdupq_n_f32(1.3888889e-3f), s, c);
+        c = vfmsq_f32(vdupq_n_f32(4.1666668e-2f), s, c);
+        c = vfmsq_f32(vdupq_n_f32(0.5f), s, c);
+        c = vfmsq_f32(vdupq_n_f32(1.0f), s, c);
+        return vmulq_f32(c, c);
+    }
+    void histogram(const Proposal& pr,int sy,int ey,int sx,int ex,int oy,int ox,F2Hist& out,M5ColHist& cv)const{
+        float32x2_t step[9][kStepBins]{};
+        float32x2_t col[6][kColBins];
+        for(int fc=0;fc<6;++fc)for(int b=0;b<kColBins;++b)col[fc][b]=float32x2_t{float(cv.w[fc/3][b][fc%3]),float(cv.z[fc/3][b][fc%3])};
+        // Exact conservative row/col bounds for the rotated box |t|<11.5, |d|<=8.125 (1x-px)
+        const float an_x=std::fabs(pr.nx),an_y=std::fabs(pr.ny);
+        const int dy_lim=int(std::ceil(4.f*(8.5f*an_y+11.75f*an_x+0.25f)));
+        const int y_lo=std::max(sy,oy-dy_lim),y_hi=std::min(ey,oy+dy_lim+1);
+        const float dx_min_all=float(sx-ox)*0.25f,dx_max_all=float(ex-1-ox)*0.25f;
+        const float32x4_t k_a = vdupq_n_f32(float(kPi / 21.0));
+        const float32x4_t k_b = vdupq_n_f32(float(kPi / 23.0));
+        const float32x4_t ox_v = vdupq_n_f32(float(ox));
+        for(int y=y_lo;y<y_hi;++y){
+            const float dy=float(y-oy)*.25f,dyx=dy*pr.nx,dyz=dy*pr.ny;
+            float dxl=dx_min_all,dxh=dx_max_all;
+            if(an_y>1e-4f){
+                float a=(dyx-11.75f)/pr.ny,b=(dyx+11.75f)/pr.ny;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyx)>11.8f)continue;
+            if(an_x>1e-4f){
+                float a=(-8.5f-dyz)/pr.nx,b=(8.5f-dyz)/pr.nx;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyz)>8.55f)continue;
+            if(dxl>dxh)continue;
+            const int rsx=std::max(sx,ox+int(std::floor(4.f*dxl))-1);
+            const int rex=std::min(ex,ox+int(std::ceil(4.f*dxh))+2);
+            if(rsx>=rex)continue;
+            const uint32_t* p=row.data()+size_t(y)*pitch;
+            unsigned i=p[rsx>>6],end=p[((rex-1)>>6)+1];
+            while(i<end&&cells[i].x<rsx)++i;while(i<end&&cells[end-1].x>=rex)--end;
+            const float32x4_t dyx_v = vdupq_n_f32(dyx), dyz_v = vdupq_n_f32(dyz);
+            for(;i+4<=end;i+=4){
+                const auto v = vld4q_u32(reinterpret_cast<const uint32_t*>(cells.data()+i));
+                const auto x = vreinterpretq_f32_u32(v.val[0]);
+                const auto fc = v.val[1];
+                const auto wf = vreinterpretq_f32_u32(v.val[2]);
+                const auto zf = vreinterpretq_f32_u32(v.val[3]);
+                const auto dx = vmulq_n_f32(vsubq_f32(x, ox_v), 0.25f);
+                const auto t = vfmsq_n_f32(dyx_v, dx, pr.ny);
+                const auto d = vfmaq_n_f32(dyz_v, dx, pr.nx);
+                const auto ai = vcvtnq_s32_f32(vmulq_n_f32(vaddq_f32(d, vdupq_n_f32(6.f)), 4.f));
+                const auto bi = vcvtnq_s32_f32(vmulq_n_f32(vaddq_f32(d, vdupq_n_f32(8.f)), 4.f));
+                const auto at = vabsq_f32(t);
+                const auto av = vandq_u32(vcltq_f32(at, vdupq_n_f32(10.5f)), vcltq_u32(vreinterpretq_u32_s32(ai), vdupq_n_u32(unsigned(kStepBins))));
+                const auto bv = vandq_u32(vandq_u32(vcltq_f32(at, vdupq_n_f32(11.5f)), vcltq_u32(vreinterpretq_u32_s32(bi), vdupq_n_u32(unsigned(kColBins)))), vcltq_u32(fc, vdupq_n_u32(6u)));
+                if(!vmaxvq_u32(vorrq_u32(av, bv)))continue;
+                alignas(16) uint32_t fc_u[4], av_u[4], bv_u[4];
+                alignas(16) int32_t ai_s[4], bi_s[4];
+                vst1q_u32(fc_u, fc); vst1q_u32(av_u, av); vst1q_u32(bv_u, bv);
+                vst1q_s32(ai_s, ai); vst1q_s32(bi_s, bi);
+                if(vmaxvq_u32(av)){
+                    const auto wa = cos2_f32(vmulq_f32(t, k_a));
+                    const auto ww = vmulq_f32(wa, wf), wz = vmulq_f32(wa, zf);
+                    alignas(16) float ww_a[4], wz_a[4];
+                    vst1q_f32(ww_a, ww); vst1q_f32(wz_a, wz);
+                    for(int l=0;l<4;++l)if(av_u[l]){
+                        step[fc_u[l]][ai_s[l]] = vadd_f32(step[fc_u[l]][ai_s[l]], float32x2_t{ww_a[l], wz_a[l]});
+                    }
+                }
+                if(vmaxvq_u32(bv)){
+                    const auto wb = cos2_f32(vmulq_f32(t, k_b));
+                    const auto ww = vmulq_f32(wb, wf), wz = vmulq_f32(wb, zf);
+                    alignas(16) float ww_b[4], wz_b[4];
+                    vst1q_f32(ww_b, ww); vst1q_f32(wz_b, wz);
+                    for(int l=0;l<4;++l)if(bv_u[l]){
+                        col[fc_u[l]][bi_s[l]] = vadd_f32(col[fc_u[l]][bi_s[l]], float32x2_t{ww_b[l], wz_b[l]});
+                    }
+                }
+            }
+            for(;i<end;++i){const auto& z=cells[i];float dx=(z.x-float(ox))*.25f;
+                const float t=-dx*pr.ny+dy*pr.nx,d=dx*pr.nx+dy*pr.ny;
+                const int a=int(std::rint((d+6.f)*4.f)),b=int(std::rint((d+8.f)*4.f));
+                const float32x2_t vs{z.w,z.z};
+                if(std::abs(t)<10.5f&&unsigned(a)<kStepBins){
+                    const float u=float(kPi/21.)*t,s=u*u;
+                    const float c=1.f-s*(.5f-s*(4.1666668e-2f-s*(1.3888889e-3f-s*2.4801587e-5f)));
+                    step[z.fc][a]=vfma_n_f32(step[z.fc][a],vs,c*c);
+                }
+                if(z.fc<6&&std::abs(t)<11.5f&&unsigned(b)<kColBins){
+                    const float u=float(kPi/23.)*t,s=u*u;
+                    const float c=1.f-s*(.5f-s*(4.1666668e-2f-s*(1.3888889e-3f-s*2.4801587e-5f)));
+                    col[z.fc][b]=vfma_n_f32(col[z.fc][b],vs,c*c);
+                }
+            }
+        }
+        for(int fc=0;fc<9;++fc)for(int b=0;b<kStepBins;++b){
+            out.mass[fc/3][fc%3][b]=double(step[fc][b][0]);out.vals[fc/3][fc%3][b]=double(step[fc][b][1]);}
+        for(int fc=0;fc<6;++fc)for(int b=0;b<kColBins;++b){
+            cv.w[fc/3][b][fc%3]=double(col[fc][b][0]);cv.z[fc/3][b][fc%3]=double(col[fc][b][1]);}
+    }
+};
+#endif
+
+#if defined(__aarch64__) && defined(HQ_FROZEN_M1_ARITHMETIC)
+struct NsBayerHist {
+    int W=0,phase[4]{-1,-1,-1,-1};bool certified=false;
+    // One row per actual 1x cell. Empty shutters contribute exactly +0.
+    // A negative zero observation is kept in the original branch (it can
+    // affect the sign of a sparse, subnormal-valued histogram sum).
+    struct Cell{float w0,z0,w1,z1,w2,z2;};std::vector<Cell> obs;
+    void init(int h,int w,const float* m0,const float* m1,const float* m2,const float* z0,const float* z1,const float* z2){
+        W=w;obs.resize(size_t(h)*w);
+        const float* mm[]={m0,m1,m2},*zz[]={z0,z1,z2};
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            auto i=size_t(y)*w+x;float q[6]{};int& c=phase[(y&1)*2+(x&1)];
+            for(int f=0;f<3;++f)for(int k=0;k<3;++k){float m=mm[f][3*i+k];if(!std::isfinite(m)||m<0.f)return;if(m==0.f)continue;
+                float z=zz[f][3*i+k];
+                if(!std::isfinite(z)||(std::bit_cast<uint32_t>(z)==0x80000000u))return;
+                if(c==-1)c=k;else if(c!=k)return;q[2*f]=m;q[2*f+1]=z;
+            }
+            std::memcpy(&obs[i],q,sizeof(q));
+        }
+        for(int& c:phase)if(c<0)c=0;
+        certified=true;
+    }
+    using A=float64x2_t;
+    static inline A cos2(A z){
+        const auto s=z*z;
+        auto c=1.-s*(.5-s*(4.1666666666666664e-2-s*(1.3888888888888889e-3-s*(2.4801587301587302e-5-s*(2.7557319223985893e-7-s*2.0876756987868099e-9)))));
+        return c*c;
+    }
+    void run(const Proposal& pr,int syq,int eyq,int sxq,int exq,F2Hist& h,M5ColHist& col)const{
+        A accum[3][kStepBins][3]{},colour[3][kColBins][2]{};
+        for(int c=0;c<3;++c)for(int j=0;j<kColBins;++j)for(int f=0;f<2;++f)colour[c][j][f]=A{col.w[f][j][c],col.z[f][j][c]};
+        const int y0=(syq+3)/4,ye=(eyq+3)/4,x0=(sxq+3)/4,xe=(exq+3)/4;
+        const float an_x=std::fabs(pr.nx),an_y=std::fabs(pr.ny);
+        const int dy_lim=int(std::ceil(8.5f*an_y+11.75f*an_x+0.5f));
+        const int ry0=std::max(y0,pr.y-dy_lim),rye=std::min(ye,pr.y+dy_lim+1);
+        for(int y=ry0;y<rye;++y){
+            const float dy=float(y-pr.y),dyx=dy*pr.nx,dyy=dy*pr.ny;
+            float dxl=float(x0-pr.x),dxh=float(xe-1-pr.x);
+            if(an_y>1e-4f){
+                float a=(dyx-11.75f)/pr.ny,b=(dyx+11.75f)/pr.ny;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyx)>11.8f)continue;
+            if(an_x>1e-4f){
+                float a=(-8.5f-dyy)/pr.nx,b=(8.5f-dyy)/pr.nx;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyy)>8.55f)continue;
+            if(dxl>dxh)continue;
+            const int rx0=std::max(x0,pr.x+int(std::floor(dxl))-1);
+            const int rxe=std::min(xe,pr.x+int(std::ceil(dxh))+2);
+            if(rx0>=rxe)continue;
+            const Cell* row=obs.data()+size_t(y)*W;
+            const int* par=phase+(y&1)*2;int x=rx0;
+            auto add=[&](const Cell& v,int c,int s,double ws,int b,double wc){
+                const auto a=vcvt_f64_f32(float32x2_t{v.w0,v.z0}),d=vcvt_f64_f32(float32x2_t{v.w1,v.z1});
+                if(unsigned(s)<kStepBins){
+                    const auto e=vcvt_f64_f32(float32x2_t{v.w2,v.z2});auto* z=accum[c][s];
+                    z[0]=vfmaq_n_f64(z[0],a,ws);z[1]=vfmaq_n_f64(z[1],d,ws);z[2]=vfmaq_n_f64(z[2],e,ws);
+                }
+                if(unsigned(b)<kColBins){auto* z=colour[c][b];z[0]=vfmaq_n_f64(z[0],a,wc);z[1]=vfmaq_n_f64(z[1],d,wc);}
+            };
+            for(;x+4<=rxe;x+=4){
+                const float32x4_t dx=vcvtq_f32_s32(int32x4_t{x-pr.x,x+1-pr.x,x+2-pr.x,x+3-pr.x});
+                const auto t=vfmsq_n_f32(vdupq_n_f32(dyx),dx,pr.ny),d=vfmaq_n_f32(vdupq_n_f32(dyy),dx,pr.nx);
+                auto s=vcvtnq_s32_f32((d+6.f)*4.f),b=vcvtnq_s32_f32((d+8.f)*4.f);s=vbslq_s32(vabsq_f32(t)<10.5f,s,vdupq_n_s32(-1));b=vbslq_s32(vabsq_f32(t)<11.5f,b,vdupq_n_s32(-1));
+                if(!vmaxvq_u32((vreinterpretq_u32_s32(s)<unsigned(kStepBins))|(vreinterpretq_u32_s32(b)<unsigned(kColBins))))continue;
+                const auto u=t*float(kPi/21.);
+                auto ws=vcombine_f32(vcvt_f32_f64(cos2(vcvt_f64_f32(vget_low_f32(u)))),vcvt_f32_f64(cos2(vcvt_high_f64_f32(u))));
+                const auto cw0=cos2(vcvt_f64_f32(vget_low_f32(t))*(kPi/23.)),cw1=cos2(vcvt_high_f64_f32(t)*(kPi/23.));
+                add(row[x],par[x&1],s[0],double(ws[0]),b[0],cw0[0]);
+                add(row[x+1],par[(x+1)&1],s[1],double(ws[1]),b[1],cw0[1]);
+                add(row[x+2],par[x&1],s[2],double(ws[2]),b[2],cw1[0]);
+                add(row[x+3],par[(x+1)&1],s[3],double(ws[3]),b[3],cw1[1]);
+            }
+            for(;x<rxe;++x){const float dx=float(x-pr.x),t=-dx*pr.ny+dy*pr.nx,d=dx*pr.nx+dy*pr.ny;
+                int s=std::abs(t)<10.5f?int(std::rint((d+6.f)*4.f)):-1,b=std::abs(t)<11.5f?int(std::rint((d+8.f)*4.f)):-1;
+                add(row[x],par[x&1],s,double(float(cos2_half_pi_d(double(float(kPi/21.)*t)))),b,cos2_half_pi_d(double(t)*(kPi/23.)));}
+        }
+        for(int c=0;c<3;++c)for(int j=0;j<kStepBins;++j)for(int f=0;f<3;++f){auto v=accum[c][j][f];h.mass[f][c][j]=v[0];h.vals[f][c][j]=v[1];}
+        for(int c=0;c<3;++c)for(int j=0;j<kColBins;++j)for(int f=0;f<2;++f){auto v=colour[c][j][f];col.w[f][j][c]=v[0];col.z[f][j][c]=v[1];}
+    }
+};
+#endif
+
 // Step 1: sharp_physical.sharpen(..., ridges=True)
 inline void run_step1_sharp_physical(
     const float* __restrict base, int Ho, int Wo, int scale,
@@ -943,7 +1880,7 @@ inline void run_step1_sharp_physical(
     int Hq, int Wq, const double noise2[3], const std::vector<Proposal>& centres,
     float* __restrict sharp_out, float* __restrict shape_conf_out,
     size_t& out_fits, size_t& out_ridges, int inner_threads = 1,
-    double read_var = 0.0, double shot_gain = 0.0
+    double read_var = 0.0, double shot_gain = 0.0,bool ff_native_input=false,std::vector<M5ColHist>* joint_hist=nullptr
 ) {
     const size_t no3 = size_t(Ho) * size_t(Wo) * 3u;
     std::vector<float> weight(no3, 0.0f);
@@ -956,9 +1893,21 @@ inline void run_step1_sharp_physical(
     std::vector<uint8_t> prop_mask(n_prop, 0u);
     std::vector<uint8_t> prop_ridge_cnt(n_prop, 0u);
 
+#if defined(__aarch64__) && defined(HQ_FROZEN_M1_ARITHMETIC)
+    RsSampleRows rsrows;
+    NsBayerHist native_scan;
+    if(ff_native_input && joint_hist)native_scan.init(Hq/4,Wq/4,m0,m1,m2,z0,z1,z2);
+
+    if(!ff_native_input&&joint_hist&&n_prop)rsrows.build(Hq,Wq,nz_bits_all,qwords,m0,m1,m2,z0,z1,z2);
+#endif
     auto eval_prop_range = [&](size_t p0, size_t p1) {
         std::vector<float> do_patch, field_patch;
-        for (size_t pi = p0; pi < p1; ++pi) {
+        F2Batch f2batch;size_t ns_cert_no=0;
+        std::vector<F2Hist> f2hist;
+        for(size_t batch0=p0;batch0<p1;batch0+=24){
+        size_t batch1=std::min(p1,batch0+24);
+        f2hist.assign(batch1-batch0,{});
+        for (size_t pi = batch0; pi < batch1; ++pi) {
             const auto& pr = centres[pi];
             // 1. Single-pass Q=4 patch histogramming scanning only non-empty sites via 64-bit bitset
             const int iy_q = pr.y * kQ;
@@ -970,8 +1919,17 @@ inline void run_step1_sharp_physical(
             const uint64_t lo_mask = ~uint64_t(0) << (xsq & 63);
             const uint64_t hi_mask = (xeq & 63) ? ((uint64_t(1) << (xeq & 63)) - 1u) : ~uint64_t(0);
 
-            double f_mass[3][3][kStepBins]{};
-            double f_vals[3][3][kStepBins]{};
+            auto &f_mass=f2hist[pi-batch0].mass,&f_vals=f2hist[pi-batch0].vals;
+#if defined(__aarch64__) && defined(HQ_FROZEN_M1_ARITHMETIC)
+            if(native_scan.certified){
+                native_scan.run(pr,ysq,yeq,xsq,xeq,f2hist[pi-batch0],(*joint_hist)[pi]);
+                continue;
+            }
+            if(!rsrows.row.empty()){
+                rsrows.histogram(pr,ysq,yeq,xsq,xeq,iy_q,ix_q,f2hist[pi-batch0],(*joint_hist)[pi]);
+                continue;
+            }
+#endif
             const float inv_q = 1.0f / float(kQ);
             for (int py = ysq; py < yeq; ++py) {
                 const float dy = float(py - iy_q) * inv_q;
@@ -987,12 +1945,25 @@ inline void run_step1_sharp_physical(
                         const int px = (wi << 6) + bit;
                         const float dx = float(px - ix_q) * inv_q;
                         const float t = -dx * pr.ny + dy * pr.nx;
-                        if (std::fabs(t) >= 10.5f) continue;
                         const float d = dx * pr.nx + dy * pr.ny;
+                        const size_t idx=ff_native_input?(size_t(py/4)*(Wq/4)+px/4)*3:row_q3+size_t(px)*3u;
+                        if(joint_hist && std::fabs(t)<11.5f){
+                            const int j=int(std::rint((d+8.f)*4.f));
+                            if(unsigned(j)<unsigned(kColBins)){
+                                const double cw=cos2_half_pi_d(double(t)*(kPi/23.));
+                                auto& hc=(*joint_hist)[pi];
+                                for(int c=0;c<3;++c){
+                                    if(m0[idx+c]>0.f){hc.w[0][j][c]+=cw*double(m0[idx+c]);hc.z[0][j][c]+=cw*double(z0[idx+c]);}
+                                    if(m1[idx+c]>0.f){hc.w[1][j][c]+=cw*double(m1[idx+c]);hc.z[1][j][c]+=cw*double(z1[idx+c]);}
+                                }
+                            }
+                        }
+                        if (std::fabs(t) >= 10.5f) continue;
+
                         const int loc = int(std::rint((d + 6.0f) * 4.0f));
                         if (unsigned(loc) >= unsigned(kStepBins)) continue;
                         const double wt = double( float(cos2_half_pi_d(double(float(kPi / 21.0) * t))) );
-                        const size_t idx = row_q3 + size_t(px) * 3u;
+
                         for (int c = 0; c < 3; ++c) {
                             const float mk0 = m0[idx + c], mk1 = m1[idx + c], mk2 = m2[idx + c];
                             if (mk0 > 0.0f) { f_mass[0][c][loc] += wt * double(mk0); f_vals[0][c][loc] += wt * double(z0[idx + c]); }
@@ -1003,6 +1974,115 @@ inline void run_step1_sharp_physical(
                 }
             }
 
+        }
+        f2batch.prepare(f2hist);
+        std::vector<M5Plan> plan(batch1-batch0);std::vector<M5StepQuery> query[2];F2Batch fb40;
+        for(size_t pi=batch0;pi<batch1;++pi){
+            size_t j=pi-batch0;const int f2id=int(j)*6;const auto& pr=centres[pi];const auto& h=f2hist[j];
+            for(int c=0;c<3;++c){auto& v=plan[j].colors[c];
+                double prof[2][kStepBins];
+                auto donor=[&](int f){for(int b=0;b<kStepBins;++b)prof[f][b]=h.vals[f][c][b]/std::max(h.mass[f][c][b],1e-10);
+                    v.step[f]=fit_1d_profile(prof[f],h.mass[f][c],false,&f2batch,f2id+3*f+c);};
+                double m0sum=-1.,m1sum=0.;
+                auto possible=[&](const Fit1D& u,const Fit1D& v){
+                    if(!(u.amplitude*v.amplitude>0.0))return false;
+                    const double dc=(u.centre-v.centre)/.85;
+                    const double agree=(2.0*std::fabs(u.amplitude*v.amplitude))/
+                        (u.amplitude*u.amplitude+v.amplitude*v.amplitude+1e-12);
+                    const double upper=(std::exp(-.5*dc*dc)*agree)*std::sqrt(fit_quality(u)*fit_quality(v));
+                    if(upper*double(pr.coh)<=.01)return false;
+                    if(m0sum<0.){m0sum=0.;for(int j=0;j<kStepBins;++j){m0sum+=h.mass[0][c][j];m1sum+=h.mass[1][c][j];}}
+                    // local_noise2 >= noise2[c]. The two remaining fit-quality
+                    // factors in the final transport probability are <= 1.
+                    const double fisher=.5*(m0sum*u.amplitude*u.amplitude+m1sum*v.amplitude*v.amplitude)/
+                        (std::max(1.e-9,noise2[c])*40.);
+                    return !(upper*(fisher/(fisher+1.))*double(pr.coh)<=.01);
+                };
+
+                donor(0);if(!v.step[0].valid)continue;
+                v.line[0]=fit_1d_profile(prof[0],h.mass[0][c],true,&f2batch,f2id+c);
+                v.prefer=v.line[0].explained-v.step[0].explained>.07;
+                if(ff_native_input) {
+                    // For amplitudes a,b same sign, t=abs(b/a), M=max(m0,m1),
+                    // B=M*a*a/(2*noise*40).  Agreement times the two-fold
+                    // Fisher gate is <= 2*t*B/(1+B*(1+t*t)).
+                    // Its maximum over an arbitrary partner is sqrt(B/(1+B)).
+                    // Other coherence/quality multipliers are <=1 for valid fits.
+                    if(f2batch.valid){m0sum=f2batch.native_mass[f2id+c];m1sum=f2batch.native_mass[f2id+3+c];}
+                    else{m0sum=0.;for(int k=0;k<kStepBins;++k){m0sum+=h.mass[0][c][k];m1sum+=h.mass[1][c][k];}}
+                    const double nm=std::max(m0sum,m1sum);
+                    const double inv=1./(2.*std::max(1.e-9,noise2[c])*40.);
+                    auto can=[&](const Fit1D& u){
+                        const double z=nm*std::abs(u.amplitude)*std::abs(u.amplitude)*inv;
+                        if(!std::isfinite(z))return true;
+                        // Square twice: all factors are nonnegative. Outward
+                        // rounding margin exceeds the error of both products
+                        // and H4's gate evaluation. Singular inputs fall back.
+                        const double r=double(pr.coh)*pr.coh*detail::clamp_v(u.explained,0.,1.)*(z/(1.+z));
+                        return !(r*r*u.shape*(1.+0x1p-37)+0x1p-90 <1.e-8);
+                    };
+                    if(!can(v.step[0])&&!(v.prefer&&can(v.line[0]))){++ns_cert_no;continue;}
+                }
+                donor(1);if(!v.step[1].valid)continue;
+                v.step_ok=possible(v.step[0],v.step[1]);
+                if(v.prefer){v.line[1]=fit_1d_profile(prof[1],h.mass[1][c],true,&f2batch,f2id+3+c);
+                    v.prefer=v.line[1].explained-v.step[1].explained>.07;v.line_ok=v.prefer&&possible(v.line[0],v.line[1]);}
+                if(!v.step_ok&&!v.line_ok)continue;
+                v.alive=true;query[0].push_back({h.mass[2][c],h.vals[2][c],&v.step[2]});
+                if(v.prefer)query[1].push_back({h.mass[2][c],h.vals[2][c],&v.line[2]});
+            }
+        }
+        for(int line=0;line<2;++line)m5_step_queries(query[line],line!=0,fb40);
+        for(size_t pi=batch0;pi<batch1;++pi){size_t j=pi-batch0;bool need=false;
+            for(auto& v:plan[j].colors){if(!v.alive)continue;
+                v.step_ok=v.step_ok&&v.step[0].amplitude*v.step[2].amplitude>0.;
+                if(v.prefer){v.prefer=v.line[2].explained-v.step[2].explained>0.;
+                    v.line_ok=v.line_ok&&v.prefer&&v.line[0].amplitude*v.line[2].amplitude>0.;}
+                v.alive=v.step[2].valid&&(v.step_ok||v.line_ok);need|=v.alive;
+            }
+            if(!need)continue;
+            const auto& pr=centres[pi];auto& b_mass=plan[j].bmass;auto& b_vals=plan[j].bvals;
+            // 2. Output-grid patch geometry & base histogramming
+            const int iy_o = pr.y * scale;
+            const int ix_o = pr.x * scale;
+            const int yso = std::max(0, iy_o - r_o), yeo = std::min(Ho, iy_o + r_o + 1);
+            const int xso = std::max(0, ix_o - r_o), xeo = std::min(Wo, ix_o + r_o + 1);
+            const int ph = yeo - yso, pw = xeo - xso;
+            auto base_hist=[&](){
+            const float inv_s = 1.0f / float(scale);
+            for (int ry = 0; ry < ph; ++ry) {
+                const float dy = float((yso + ry) - iy_o) * inv_s;
+                const float* __restrict brow = base + size_t(yso + ry) * size_t(Wo) * 3u;
+                for (int rx = 0; rx < pw; ++rx) {
+                    const float dx = float((xso + rx) - ix_o) * inv_s;
+                    const float d = dx * pr.nx + dy * pr.ny;
+                    const float t = -dx * pr.ny + dy * pr.nx;
+                    const bool in_t = (std::fabs(t) < 10.5f);
+                    const float ct2 = in_t ? float(cos2_half_pi_d(double(float(kPi / 21.0) * t))) : 0.0f;
+                    const int loc = int(std::rint((d + 6.0f) * 4.0f));
+                    if (in_t && unsigned(loc) < unsigned(kStepBins)) {
+                        const double w = double(ct2);
+                        b_mass[loc] += w;
+                        const float* bp = brow + size_t(xso + rx) * 3u;
+                        b_vals[0][loc] += w * double(bp[0]);
+                        b_vals[1][loc] += w * double(bp[1]);
+                        b_vals[2][loc] += w * double(bp[2]);
+                    }
+                }
+            }
+
+            };
+
+            base_hist();
+            for(int c=0;c<3;++c){auto& v=plan[j].colors[c];if(!v.alive)continue;
+                query[0].push_back({b_mass,b_vals[c],&v.base});
+                if(v.prefer)query[1].push_back({b_mass,b_vals[c],&v.base_line});
+            }
+        }
+        for(int line=0;line<2;++line)m5_step_queries(query[line],line!=0,fb40);
+        for(size_t pi=batch0;pi<batch1;++pi){
+            const auto& pr=centres[pi];const auto& vplan=plan[pi-batch0];
+            auto &f_mass=f2hist[pi-batch0].mass,&f_vals=f2hist[pi-batch0].vals;
             // 2. Output-grid patch geometry & base histogramming
             const int iy_o = pr.y * scale;
             const int ix_o = pr.x * scale;
@@ -1010,15 +2090,12 @@ inline void run_step1_sharp_physical(
             const int xso = std::max(0, ix_o - r_o), xeo = std::min(Wo, ix_o + r_o + 1);
             const int ph = yeo - yso, pw = xeo - xso;
             const size_t psz = size_t(ph) * size_t(pw);
-            do_patch.resize(psz);
-            field_patch.resize(psz);
-
-            double b_mass[kStepBins]{};
-            double b_vals[3][kStepBins]{};
+            bool have_field=false;
+            auto transport_field=[&](){
+                do_patch.resize(psz);field_patch.resize(psz);
             const float inv_s = 1.0f / float(scale);
             for (int ry = 0; ry < ph; ++ry) {
                 const float dy = float((yso + ry) - iy_o) * inv_s;
-                const float* __restrict brow = base + size_t(yso + ry) * size_t(Wo) * 3u;
                 for (int rx = 0; rx < pw; ++rx) {
                     const float dx = float((xso + rx) - ix_o) * inv_s;
                     const float d = dx * pr.nx + dy * pr.ny;
@@ -1032,51 +2109,19 @@ inline void run_step1_sharp_physical(
                     } else {
                         field_patch[p] = 0.0f;
                     }
-                    const int loc = int(std::rint((d + 6.0f) * 4.0f));
-                    if (in_t && unsigned(loc) < unsigned(kStepBins)) {
-                        const double w = double(ct2);
-                        b_mass[loc] += w;
-                        const float* bp = brow + size_t(xso + rx) * 3u;
-                        b_vals[0][loc] += w * double(bp[0]);
-                        b_vals[1][loc] += w * double(bp[1]);
-                        b_vals[2][loc] += w * double(bp[2]);
-                    }
                 }
             }
+            };
 
-            // 3. Per-channel model fit, line/step selection, and two-reservoir transport
-            uint8_t mask_c = 0u, ridges_c = 0u;
-            for (int c = 0; c < 3; ++c) {
-                double b_prof[kStepBins];
-                for (int b = 0; b < kStepBins; ++b) b_prof[b] = b_vals[c][b] / std::max(b_mass[b], 1e-10);
-                const Fit1D b_step = fit_1d_profile(b_prof, b_mass, false);
-                if (!b_step.valid) continue;
 
-                Fit1D f_step[3], f_line[3];
-                double f_prof[3][kStepBins];
-                bool ok_folds = true;
-                for (int k = 0; k < 3; ++k) {
-                    for (int b = 0; b < kStepBins; ++b) f_prof[k][b] = f_vals[k][c][b] / std::max(f_mass[k][c][b], 1e-10);
-                    f_step[k] = fit_1d_profile(f_prof[k], f_mass[k][c], false);
-                    if (!f_step[k].valid) { ok_folds = false; break; }
-                }
-                if (!ok_folds) continue;
-
-                bool use_line = false;
-                Fit1D b_line{};
-                bool folds_prefer_line = true;
-                for (int k = 0; k < 3; ++k) {
-                    f_line[k] = fit_1d_profile(f_prof[k], f_mass[k][c], true);
-                    if (!(f_line[k].explained - f_step[k].explained > (k == 2 ? 0.0 : 0.07))) {
-                        folds_prefer_line = false;
-                        break;
-                    }
-                }
-                if (folds_prefer_line) {
-                    b_line = fit_1d_profile(b_prof, b_mass, true);
-                    use_line = (b_line.explained > b_step.explained);
-                }
-
+            uint8_t mask_c=0u,ridges_c=0u;
+            for(int c=0;c<3;++c){
+                const auto& vch=vplan.colors[c];
+                if(!vch.alive||!vch.base.valid)continue;
+                const bool use_line=vch.prefer&&vch.base_line.explained>vch.base.explained;
+                if(!(use_line?vch.line_ok:vch.step_ok))continue;
+                const auto& f_line=vch.line;const auto& f_step=vch.step;
+                const auto& b_step=vch.base;const auto& b_line=vch.base_line;
                 const Fit1D& bv = use_line ? b_line : b_step;
                 const Fit1D& u = use_line ? f_line[0] : f_step[0];
                 const Fit1D& v = use_line ? f_line[1] : f_step[1];
@@ -1099,6 +2144,7 @@ inline void run_step1_sharp_physical(
                 prob *= fit_quality(bv) * double(pr.coh);
                 if (prob <= 0.01) continue;
 
+                if(!have_field){transport_field();have_field=true;}
                 mask_c |= uint8_t(1u << c);
                 if (use_line) ++ridges_c;
 
@@ -1114,10 +2160,81 @@ inline void run_step1_sharp_physical(
                 const double inv_amp = 1.0 / amp;
                 const double low = bv.low;
                 const float prob_f = float(prob);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                auto exp_neg4 = [](float32x4_t x) noexcept -> float32x4_t {
+                    const float32x4_t xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(80.f));
+                    const float32x4_t xf = vnegq_f32(xc);
+                    const int32x4_t ki = vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-0.5f), xf, 1.4426950408889634f));
+                    const float32x4_t kf = vcvtq_f32_s32(ki);
+                    const float32x4_t r = vfmsq_n_f32(vfmsq_n_f32(xf, kf, 0.693145751953125f), kf, 1.4286067653301870e-6f);
+                    float32x4_t p = vdupq_n_f32(0.00138888889f);
+                    p = vfmaq_f32(vdupq_n_f32(0.00833333333f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(0.0416666667f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(0.166666667f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                    const float32x4_t sc = vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(ki, vdupq_n_s32(127))), 23));
+                    return vmulq_f32(p, sc);
+                };
+                auto ncdf4 = [&](float32x4_t u) noexcept -> float32x4_t {
+                    const float32x4_t x = vmulq_n_f32(vabsq_f32(u), 0.7071067811865475f);
+                    const float32x4_t t = vdivq_f32(vdupq_n_f32(1.f), vfmaq_n_f32(vdupq_n_f32(1.f), x, 0.3275911f));
+                    float32x4_t poly = vdupq_n_f32(1.061405429f);
+                    poly = vfmaq_f32(vdupq_n_f32(-1.453152027f), poly, t);
+                    poly = vfmaq_f32(vdupq_n_f32(1.421413741f), poly, t);
+                    poly = vfmaq_f32(vdupq_n_f32(-0.284496736f), poly, t);
+                    poly = vfmaq_f32(vdupq_n_f32(0.254829592f), poly, t);
+                    const float32x4_t half_erfc = vmulq_n_f32(vmulq_f32(vmulq_f32(poly, t), exp_neg4(vmulq_f32(x, x))), 0.5f);
+                    return vbslq_f32(vcgeq_f32(u, vdupq_n_f32(0.f)), vsubq_f32(vdupq_n_f32(1.f), half_erfc), half_erfc);
+                };
+                const float32x4_t v_prob = vdupq_n_f32(prob_f);
+                const float32x4_t v_ctr = vdupq_n_f32(float(centre));
+                const float32x4_t v_ibw = vdupq_n_f32(float(1.0 / bw));
+                const float32x4_t v_itw = vdupq_n_f32(float(1.0 / target_w));
+                const float32x4_t v_rat = vdupq_n_f32(float(ratio));
+                const float32x4_t v_cap = vdupq_n_f32(float(cap));
+                const float32x4_t v_amp = vdupq_n_f32(float(amp));
+                const float32x4_t v_iamp = vdupq_n_f32(float(inv_amp));
+                const float32x4_t v_low = vdupq_n_f32(float(low));
+                const float32x4_t v_zero = vdupq_n_f32(0.f);
+                const float32x4_t v_eps = vdupq_n_f32(1e-8f);
+#endif
 
                 for (int ry = 0; ry < ph; ++ry) {
                     const float* __restrict brow = base + size_t(yso + ry) * size_t(Wo) * 3u;
-                    for (int rx = 0; rx < pw; ++rx) {
+                    int rx = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                    for (; rx + 4 <= pw; rx += 4) {
+                        const size_t p = size_t(ry) * size_t(pw) + size_t(rx);
+                        const float32x4_t pw_v = vmulq_f32(vld1q_f32(field_patch.data() + p), v_prob);
+                        vst1q_f32(pf.flux.data() + psz + p, pw_v);
+                        const uint32x4_t active = vcgtq_f32(pw_v, v_zero);
+                        if (!vmaxvq_u32(active)) continue;
+                        const float32x4_t dv = vsubq_f32(vld1q_f32(do_patch.data() + p), v_ctr);
+                        float32x4_t fb, ft;
+                        if (use_line) {
+                            const float32x4_t ub = vmulq_f32(dv, v_ibw);
+                            const float32x4_t ut = vmulq_f32(dv, v_itw);
+                            fb = exp_neg4(vmulq_n_f32(vmulq_f32(ub, ub), 0.5f));
+                            ft = vmulq_f32(v_rat, exp_neg4(vmulq_n_f32(vmulq_f32(ut, ut), 0.5f)));
+                        } else {
+                            fb = ncdf4(vmulq_f32(dv, v_ibw));
+                            ft = ncdf4(vmulq_f32(dv, v_itw));
+                        }
+                        const float* bp = brow + size_t(xso + rx) * 3u + size_t(c);
+                        const float32x4_t val = {bp[0], bp[3], bp[6], bp[9]};
+                        const float32x4_t inside = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(val, v_low), v_iamp), v_zero), v_cap);
+                        const float32x4_t df = vsubq_f32(ft, fb);
+                        const uint32x4_t pos = vcgeq_f32(df, v_zero);
+                        const float32x4_t num = vbslq_f32(pos, vsubq_f32(v_cap, inside), inside);
+                        const float32x4_t den = vmaxq_f32(v_eps, vbslq_f32(pos, vsubq_f32(v_cap, fb), fb));
+                        const float32x4_t dz = vmulq_f32(vdivq_f32(vmulq_f32(num, df), den), v_amp);
+                        const float32x4_t fl = vbslq_f32(active, vmulq_f32(pw_v, dz), v_zero);
+                        vst1q_f32(pf.flux.data() + p, fl);
+                    }
+#endif
+                    for (; rx < pw; ++rx) {
                         const size_t p = size_t(ry) * size_t(pw) + size_t(rx);
                         const float pw_f = field_patch[p] * prob_f;
                         pf.flux[psz + p] = pw_f;
@@ -1208,13 +2325,15 @@ inline void run_step1_sharp_physical(
             prop_mask[pi] = mask_c;
             prop_ridge_cnt[pi] = ridges_c;
         }
+        }
+        if(std::getenv("NS_TRACE"))std::fprintf(stderr,"[NsCert] rejected=%zu all=%zu\n",ns_cert_no,3*(p1-p0));
     };
 
     const int eff_it = std::min<int>(std::max(1, inner_threads), int(std::max<size_t>(1u, n_prop / 16u)));
     if (eff_it <= 1) {
         eval_prop_range(0, n_prop);
     } else {
-        std::vector<std::thread> pool;
+        std::vector<hqp::Thread> pool;
         pool.reserve(size_t(eff_it - 1));
         for (int t = 1; t < eff_it; ++t) {
             pool.emplace_back(eval_prop_range, (n_prop * size_t(t)) / size_t(eff_it), (n_prop * size_t(t + 1)) / size_t(eff_it));
@@ -1283,6 +2402,17 @@ inline void run_step1_sharp_physical(
     }
 }
 
+extern "C" void* rs_m5_open(int,int,int,int,const float*const[3],const float*const[3],const float*,const float*,const float*,const float*,const float**);
+extern "C" bool rs_m5_dirs(void*,const float*,const float*,const float*,const float**);
+extern "C" void rs_m5_close(void*);
+extern "C" bool rs_m5_step2_fused(int,int,int,const float*const[3],const float*const[3],const float*,const float*,const float*,const float*,float,float,int,const float*,int,const float*,const float*,float*);
+extern "C" bool nat_m5_blurs(const float*const*,float*const*,int,int,int,int,const float*);
+inline bool nat_m5_gauss(const float*const* src,float*const* dst,int count,int h,int w,double sigma){
+    int r=int(4.*sigma+.5);if(w<2*r+4||r>13)return false;
+    float k[27];double sum=0.;for(int j=-r;j<=r;++j){double v=std::exp(-.5*(double(j)/sigma)*(double(j)/sigma));k[r+j]=float(v);sum+=v;}
+    const float inv=float(1./sum);for(int j=0;j<2*r+1;++j)k[j]*=inv;
+    return nat_m5_blurs(src,dst,count,h,w,r,k);
+}
 struct Step2Scratch {
     std::vector<float> dview0, dview1, dir0, dir1;
     std::vector<float> up_h_buf, res_q_buf;
@@ -1301,25 +2431,79 @@ inline void run_step2_joint_residual(
 ) {
     const size_t no = size_t(Ho) * size_t(Wo);
     const size_t no3 = no * 3u;
-    s2.dview0.resize(no3); s2.dview1.resize(no3);
-    s2.dir0.resize(no3);   s2.dir1.resize(no3);
-    s2.prod.resize(no3);   s2.diff2.resize(no3);   s2.prod2.resize(no3);
-    s2.sign_s.resize(no3); s2.noise_s.resize(no3); s2.prod2_s.resize(no3);
-    s2.node.resize(no3);   s2.inc.resize(no3);
-    s2.node_avg.resize(no3); s2.ninc_avg.resize(no3);
-
     const double s_rep = 3.2 * double(scale);
     const double s_ac = 2.6 * double(scale);
     const double indep_side = 3.2 / std::max(0.75, 1.6 * sigma);
     const double inv_indep_area = 1.0 / (indep_side * indep_side);
 
-    lattice_hwc3(m0, z0, Hq, Wq, sigma, scale, true, s2.dview0.data(), lsc);
-    lattice_hwc3(m1, z1, Hq, Wq, sigma, scale, true, s2.dview1.data(), lsc);
+    auto ensure_s2 = [&]() {
+        if (s2.dview0.size() == no3) return;
+        s2.dview0.resize(no3); s2.dview1.resize(no3);
+        s2.dir0.resize(no3);   s2.dir1.resize(no3);
+        s2.prod.resize(no3);   s2.diff2.resize(no3);   s2.prod2.resize(no3);
+        s2.sign_s.resize(no3); s2.noise_s.resize(no3); s2.prod2_s.resize(no3);
+        s2.node.resize(no3);   s2.inc.resize(no3);
+        s2.node_avg.resize(no3); s2.ninc_avg.resize(no3);
+    };
 
+    if(scale==1&&!lsc.ff_compact&&size_t(Hq)*Wq>=32768u){
+        const int r=int(std::ceil(3.5*sigma*double(kQ))),ks=2*r+1;
+        std::vector<float> kg(ks),kt(ks),ku(ks);
+        for(int k=-r;k<=r;++k){double pos=double(k)/kQ,gv=std::exp(-.5*(pos/sigma)*(pos/sigma));
+            kg[k+r]=float(gv);kt[k+r]=float(gv*pos);ku[k+r]=float(gv*pos*pos);}
+        const float* ms[]={m0,m1,m3},*zs[]={z0,z1,z3};
+        const int r_rep=int(4.0*s_rep+0.5),r_ac=int(4.0*s_ac+0.5);
+        if(r_rep>=1&&r_rep<=20&&r_ac>=1&&r_ac<=20&&Wo>=2*r_rep+4&&Ho>=2*r_rep+4){
+            auto make_gker=[](int rad,double sig,float* out){
+                double sum=0.;
+                for(int j=-rad;j<=rad;++j){const double v=std::exp(-0.5*(double(j)/sig)*(double(j)/sig));out[rad+j]=float(v);sum+=v;}
+                const float inv=float(1./sum);for(int j=0;j<2*rad+1;++j)out[j]*=inv;
+            };
+            float k_rep[41],k_ac[41];
+            make_gker(r_rep,s_rep,k_rep);
+            make_gker(r_ac,s_ac,k_ac);
+            if(rs_m5_step2_fused(Hq,Wq,r,ms,zs,kg.data(),kt.data(),ku.data(),&dicts().lanczos_s1[0][0],
+                                 float(0.035*sigma*sigma),float(inv_indep_area),
+                                 r_rep,k_rep,r_ac,k_ac,shape_conf,sharp)){
+                return;
+            }
+        }
+        ensure_s2();
+        const float* moments=nullptr;
+        struct RsScope{void* p;~RsScope(){if(p)rs_m5_close(p);}};
+        RsScope ctx{rs_m5_open(Hq,Wq,4,r,ms,zs,kg.data(),kt.data(),ku.data(),&dicts().lanczos_s1[0][0],&moments)};
+        if(ctx.p){
+            // Geometry is computed once; the scalar normal-equation evaluation
+            // uses the H4 CPU's FP32 divisions and contraction order.
+            std::vector<FFG> g(no3*3);
+            const float reg=float(0.035*sigma*sigma);
+            for(int f=0;f<3;++f){
+                const float* base=moments+size_t(f)*no3*9;float* dst=f==0?s2.dview0.data():s2.dview1.data();
+                auto* geom=g.data()+size_t(f)*no3;
+                for(size_t i=0;i<no3;++i){const auto* u=base+9*i;
+                    const float id=1.f/std::max(1e-8f,u[0]),av=u[1]*id;
+                    if(u[0]>.025f){const float mx=u[2]*id,my=u[3]*id;
+                        const float vx=u[6]*id-mx*mx+reg,vy=u[7]*id-my*my+reg,xy=u[8]*id-mx*my;
+                        const float det=std::max(1e-10f,vx*vy-xy*xy);geom[i]={id,mx,my,vx,vy,xy,det};
+                        if(f<2){const float cx=u[4]*id-av*mx,cy=u[5]*id-av*my;
+                            dst[i]=av-(mx*(vy*cx-xy*cy)+my*(vx*cy-xy*cx))/det;}
+                    }else{geom[i]={id,0,0,0,0,0,0};if(f<2)dst[i]=av;}
+                }
+            }
+            bool success=true;
+            std::vector<float> before(sharp,sharp+no3);
     for (int iter = 0; iter < 2; ++iter) {
-        scatter_hwc3(s2.dview0.data(), Ho, Wo, m0, z0, nz_q, 1u, Hq, Wq, sigma, scale, s2.dir0.data(), s2.up_h_buf, s2.res_q_buf, lsc);
-        scatter_hwc3(s2.dview1.data(), Ho, Wo, m1, z1, nz_q, 2u, Hq, Wq, sigma, scale, s2.dir1.data(), s2.up_h_buf, s2.res_q_buf, lsc);
-
+        const float* vals=nullptr;
+        if(!rs_m5_dirs(ctx.p,s2.dview0.data(),s2.dview1.data(),sharp,&vals)){success=false;break;}
+        for(int f=0;f<3;++f){
+            float* dst=f==0?s2.dir0.data():(f==1?s2.dir1.data():s2.inc.data());
+            const auto* geo=g.data()+size_t(f)*no3;const float* u=vals+size_t(f)*no3*3;
+            for(size_t i=0;i<no3;++i){
+                const auto& t=geo[i];const auto* v=u+3*i;float av=v[0]*t.id;
+                if(t.det>0.f){const float cx=v[1]*t.id-av*t.x,cy=v[2]*t.id-av*t.y;
+                    dst[i]=av-(t.x*(t.vy*cx-t.xy*cy)+t.y*(t.vx*cy-t.xy*cx))/t.det;}else dst[i]=av;
+            }
+        }
         for (size_t i = 0; i < no3; ++i) {
             const float d1 = s2.dir0[i], d2 = s2.dir1[i];
             const float p = d1 * d2;
@@ -1342,7 +2526,7 @@ inline void run_step2_joint_residual(
             s2.node[i] = std::sqrt(rep) * std::sqrt(std::max(0.0f, 1.0f - shape_conf[i]));
         }
 
-        scatter_hwc3(sharp, Ho, Wo, m3, z3, nz_q, 7u, Hq, Wq, sigma, scale, s2.inc.data(), s2.up_h_buf, s2.res_q_buf, lsc);
+
         for (size_t i = 0; i < no3; ++i) s2.prod[i] = s2.node[i] * s2.inc[i];
 
         gaussian_filter_hwc3_reflect(s2.node.data(), s2.node_avg.data(), Ho, Wo, s_ac, 4.0, scratch_a, scratch_b);
@@ -1361,6 +2545,71 @@ inline void run_step2_joint_residual(
             }
         }
     }
+            if(success)return;
+            std::copy(before.begin(),before.end(),sharp);
+        }
+    }
+
+    ensure_s2();
+    lattice_hwc3(m0, z0, Hq, Wq, sigma, scale, true, s2.dview0.data(), lsc);
+    lattice_hwc3(m1, z1, Hq, Wq, sigma, scale, true, s2.dview1.data(), lsc);
+
+    for (int iter = 0; iter < 2; ++iter) {
+        scatter_hwc3(s2.dview0.data(), Ho, Wo, m0, z0, nz_q, 1u, Hq, Wq, sigma, scale, s2.dir0.data(), s2.up_h_buf, s2.res_q_buf, lsc);
+        scatter_hwc3(s2.dview1.data(), Ho, Wo, m1, z1, nz_q, 2u, Hq, Wq, sigma, scale, s2.dir1.data(), s2.up_h_buf, s2.res_q_buf, lsc);
+
+        for (size_t i = 0; i < no3; ++i) {
+            const float d1 = s2.dir0[i], d2 = s2.dir1[i];
+            const float p = d1 * d2;
+            const float df = d1 - d2;
+            s2.prod[i] = p;
+            s2.diff2[i] = df * df;
+            s2.prod2[i] = p * p;
+        }
+
+        const float* rs0[]={s2.prod.data(),s2.diff2.data(),s2.prod2.data()};
+        float* rd0[]={s2.sign_s.data(),s2.noise_s.data(),s2.prod2_s.data()};
+        if(!(lsc.ff_compact&&scale==1&&nat_m5_gauss(rs0,rd0,3,Ho,Wo,s_rep))){
+        gaussian_filter_hwc3_reflect(s2.prod.data(), s2.sign_s.data(), Ho, Wo, s_rep, 4.0, scratch_a, scratch_b);
+        gaussian_filter_hwc3_reflect(s2.diff2.data(), s2.noise_s.data(), Ho, Wo, s_rep, 4.0, scratch_a, scratch_b);
+        gaussian_filter_hwc3_reflect(s2.prod2.data(), s2.prod2_s.data(), Ho, Wo, s_rep, 4.0, scratch_a, scratch_b);
+
+        }
+        for (size_t i = 0; i < no3; ++i) {
+            const double sg = double(s2.sign_s[i]);
+            const double nz = 0.25 * double(s2.noise_s[i]);
+            const double err = std::sqrt(std::max(1e-24, double(s2.prod2_s[i]) - sg * sg) * inv_indep_area);
+            const double sig = std::max(0.0, sg - err);
+            const float rep = float(sig / (sig + nz + 1e-12));
+            s2.node[i] = std::sqrt(rep) * std::sqrt(std::max(0.0f, 1.0f - shape_conf[i]));
+        }
+
+        scatter_hwc3(sharp, Ho, Wo, m3, z3, nz_q, 7u, Hq, Wq, sigma, scale, s2.inc.data(), s2.up_h_buf, s2.res_q_buf, lsc);
+        for (size_t i = 0; i < no3; ++i) s2.prod[i] = s2.node[i] * s2.inc[i];
+
+        const float* rs1[]={s2.node.data(),s2.prod.data(),s2.dir0.data(),s2.dir1.data()};
+        float* rd1[]={s2.node_avg.data(),s2.ninc_avg.data(),s2.sign_s.data(),s2.noise_s.data()};
+        const bool nat_gauss=lsc.ff_compact&&scale==1&&nat_m5_gauss(rs1,rd1,iter==0?4:2,Ho,Wo,s_ac);
+        if(!nat_gauss){
+        gaussian_filter_hwc3_reflect(s2.node.data(), s2.node_avg.data(), Ho, Wo, s_ac, 4.0, scratch_a, scratch_b);
+        gaussian_filter_hwc3_reflect(s2.prod.data(), s2.ninc_avg.data(), Ho, Wo, s_ac, 4.0, scratch_a, scratch_b);
+
+        }
+        for (size_t i = 0; i < no3; ++i) {
+            sharp[i] += s2.node[i] * (s2.inc[i] * s2.node_avg[i] - s2.ninc_avg[i]);
+        }
+
+        if (iter == 0) {
+            if(!nat_gauss){
+            gaussian_filter_hwc3_reflect(s2.dir0.data(), s2.node_avg.data(), Ho, Wo, s_ac, 4.0, scratch_a, scratch_b);
+            gaussian_filter_hwc3_reflect(s2.dir1.data(), s2.ninc_avg.data(), Ho, Wo, s_ac, 4.0, scratch_a, scratch_b);
+            }
+            for (size_t i = 0; i < no3; ++i) {
+                s2.dview0[i] += s2.dir0[i] - (nat_gauss?s2.sign_s[i]:s2.node_avg[i]);
+                s2.dview1[i] += s2.dir1[i] - (nat_gauss?s2.noise_s[i]:s2.ninc_avg[i]);
+            }
+        }
+    }
 }
 
 struct PathFit {
@@ -1375,9 +2624,59 @@ struct PathFit {
     double shape = 0.0;
 };
 
+
+struct M5ColBatch {
+    static constexpr int A=(kColAtoms+7)&~7,K=kColBinsPad;
+    struct Part{double sumW=0.,absZ=0.,absR=0.;};
+    struct Bound{double centre[3]{};Part fold[2][3]{};bool safe=true;};
+    std::vector<M5ColHist> hist;std::vector<Bound> bound;
+    std::vector<float> rhs,mom;bool ready=false;
+    void prepare(M5ColHist* records,int count){
+        (void)records;(void)count;
+        ready=false;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(HQ_FROZEN_M1_ARITHMETIC)
+        using Gemm=F2Batch::Gemm;
+        static const Gemm gemm=[]()->Gemm{
+#if defined(__APPLE__)
+            void* p=dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",RTLD_LOCAL|RTLD_LAZY);
+            return p?reinterpret_cast<Gemm>(dlsym(p,"cblas_sgemm$NEWLAPACK")):nullptr;
+#else
+            return nullptr;
+#endif
+        }();
+        if(!gemm)return;
+        struct Bank {
+            alignas(64) float dict[2*A][K]{};
+            Bank(){const auto& d=dicts();for(int i=0;i<kColAtoms;++i)for(int j=0;j<kColBins;++j){
+                dict[i][j]=float(d.shapes[i][j]);dict[A+i][j]=float(d.shapes2[i][j]);}}
+        };static const Bank table;
+        int nr=count*12;rhs.assign(size_t(nr)*K,0.f);mom.resize(size_t(nr)*2*A);
+        bound.assign(size_t(count),{});
+        for(int i=0;i<count;++i){auto& h=records[i];auto& v=bound[i];
+            for(int c=0;c<3;++c){
+                double sw=0.,sz=0.;for(int b=0;b<kColBins;++b){sw+=h.w[0][b][c]+h.w[1][b][c];sz+=h.z[0][b][c]+h.z[1][b][c];}
+                const double center=sw>0.?sz/sw:0.;v.centre[c]=center;
+                for(int f=0;f<2;++f){
+                    auto& m=v.fold[f][c];float* w=rhs.data()+size_t(i*12+f*6+c*2)*K;float* z=w+K;
+                    for(int b=0;b<kColBins;++b){
+                        double ww=h.w[f][b][c],zz=h.z[f][b][c],r=std::fma(-center,ww,zz);
+                        m.sumW+=ww;m.absZ+=std::abs(zz);m.absR+=std::abs(r);
+                        if(!(ww>=0.&&ww<0x1p40&&std::abs(zz)<0x1p40&&std::abs(r)<0x1p40))v.safe=false;
+                        w[b]=float(ww);z[b]=float(r);
+                    }
+                }
+            }
+        }
+        gemm(101,111,112,nr,2*A,K,1.f,rhs.data(),K,table.dict[0],K,0.f,mom.data(),2*A);
+        ready=true;
+#endif
+    }
+};
+
 inline PathFit fit_colour_path_1d(
-    const double z[kColBins][3], const double w[kColBins][3], const double nvar[3]
+    const double z[kColBins][3], const double w[kColBins][3], const double nvar[3],const M5ColBatch* batch=nullptr,int id=-1,int fold=-1
 ) noexcept {
+    (void)batch;(void)id;(void)fold;
     PathFit res;
     double mass[3]{}, left16[3]{}, right16[3]{};
     double ws[3][kColBinsPad]{};
@@ -1415,6 +2714,125 @@ inline PathFit fit_colour_path_1d(
     int best_idx = 0;
     double best_score = -1.0;
     double best_cov[3]{}, best_vf[3]{1.0, 1.0, 1.0}, best_ef[3]{};
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(HQ_FROZEN_M1_ARITHMETIC)
+    if(batch&&batch->ready&&id>=0&&fold>=0&&batch->bound[id].safe) {
+        constexpr int A=M5ColBatch::A;
+        const auto& bd=batch->bound[id];const float* row=batch->mom.data()+size_t(id)*12*2*A;
+        alignas(64) double approx[A]{},upper[A]{};
+        for(int c=0;c<3;++c){
+            const int f=fold==1?1:0;const float* w=row+(f*6+c*2)*2*A,*z=w+2*A;
+            const float* w2=fold==2?w+6*2*A:nullptr,*z2=fold==2?z+6*2*A:nullptr;
+            auto a=bd.fold[f][c];if(fold==2){const auto& b=bd.fold[1][c];a.sumW+=b.sumW;a.absR+=b.absR;a.absZ+=b.absZ;}
+            const double im=inv_mass[c],mu=means[c],cent=bd.centre[c],offset=cent-mu;
+            // 65 products; gamma_(2*65+4) < 2^-16 for binary32. Include
+            // rounding of both conversions, CPU FMA sums, centering, the
+            // per-bin additions of the two folds, and FTZ of tiny inputs.
+            const double ew=0x1p-15*(a.sumW*im)+0x1p-80;
+            const double ec=0x1p-15*(a.absR*im)+std::abs(offset)*ew+
+                0x1p-38*((a.absZ+std::abs(cent)*a.sumW)*im+std::abs(mu))+0x1p-80;
+            // The analytic variance may be negative after subtraction; the
+            // H4 floor is a lower bound in that case too.
+            for(int ix=0;ix<kColAtoms;++ix){
+                const double ef=(double(w[ix])+(w2?double(w2[ix]):0.))*im;
+                const double eq=(double(w[A+ix])+(w2?double(w2[A+ix]):0.))*im;
+                const double cv=(double(z[ix])+(z2?double(z2[ix]):0.))*im+offset*ef;
+                const double var=eq-ef*ef;
+                const double lo=std::max(1.e-10,var-ew*(1.+2.*std::abs(ef)+ew)-0x1p-45);
+                const double hi=std::abs(cv)+ec;
+                upper[ix]+=(hi*hi/lo)*weights[c];
+                approx[ix]+=(cv*cv/std::max(1.e-10,var))*weights[c];
+            }
+        }
+        int guess=int(std::max_element(approx,approx+kColAtoms)-approx);
+        auto exact=[&](int ix){const auto* sh=D.shapes[ix],*sq=D.shapes2[ix];
+            double sw[3]{},qw[3]{},sz[3]{};
+            for(int b=0;b<kColBinsPad;++b)for(int c=0;c<3;++c){
+                sw[c]=std::fma(sh[b],ws[c][b],sw[c]);qw[c]=std::fma(sq[b],ws[c][b],qw[c]);sz[c]=std::fma(sh[b],zs[c][b],sz[c]);}
+            const double sw0=sw[0],sw1=sw[1],sw2=sw[2],qw0=qw[0],qw1=qw[1],qw2=qw[2],sz0=sz[0],sz1=sz[1],sz2=sz[2];
+        const double ef[3] = {sw0 * inv_mass[0], sw1 * inv_mass[1], sw2 * inv_mass[2]};
+        const double vf[3] = {
+            std::max(1e-10, qw0 * inv_mass[0] - ef[0] * ef[0]),
+            std::max(1e-10, qw1 * inv_mass[1] - ef[1] * ef[1]),
+            std::max(1e-10, qw2 * inv_mass[2] - ef[2] * ef[2])
+        };
+        const double cov[3] = {
+            sz0 * inv_mass[0] - ef[0] * means[0],
+            sz1 * inv_mass[1] - ef[1] * means[1],
+            sz2 * inv_mass[2] - ef[2] * means[2]
+        };
+        const double score = (cov[0] * cov[0] / vf[0]) * weights[0] +
+                             (cov[1] * cov[1] / vf[1]) * weights[1] +
+                             (cov[2] * cov[2] / vf[2]) * weights[2];
+        if (score > best_score || (score==best_score && ix<best_idx)) {
+            best_score = score;
+            best_idx = ix;
+            for (int c = 0; c < 3; ++c) {
+                best_cov[c] = cov[c];
+                best_vf[c] = vf[c];
+                best_ef[c] = ef[c];
+            }
+        }
+        };
+        exact(guess);
+        for(int j=0;j<kColAtoms;++j)if(j!=guess&&!(upper[j]*(1.+0x1p-38)<best_score))exact(j);
+    }
+
+    else {
+    constexpr int group=4,ng=(kColAtoms+group-1)/group;
+    struct PackedColour {
+        alignas(64) double shapes[ng][kColBinsPad][group]{};
+        alignas(64) double shapes2[ng][kColBinsPad][group]{};
+        explicit PackedColour(const Dictionaries& d) {
+            for(int a=0;a<kColAtoms;++a)for(int b=0;b<kColBinsPad;++b){
+                shapes[a/group][b][a%group]=d.shapes[a][b];shapes2[a/group][b][a%group]=d.shapes2[a][b];
+            }
+        }
+    };
+    static const PackedColour packed(D);
+    for(int block=0;block<ng;++block) {
+        float64x2_t sw[3][2]{},qw[3][2]{},sz[3][2]{};
+        for(int b=0;b<kColBinsPad;++b)for(int j=0;j<2;++j){
+            const auto s=vld1q_f64(packed.shapes[block][b]+2*j),q=vld1q_f64(packed.shapes2[block][b]+2*j);
+            for(int c=0;c<3;++c){
+                sw[c][j]=vfmaq_n_f64(sw[c][j],s,ws[c][b]);qw[c][j]=vfmaq_n_f64(qw[c][j],q,ws[c][b]);
+                sz[c][j]=vfmaq_n_f64(sz[c][j],s,zs[c][b]);
+            }
+        }
+        double u[3][4],v[3][4],z[3][4];
+        for(int c=0;c<3;++c)for(int j=0;j<2;++j){
+            vst1q_f64(u[c]+2*j,sw[c][j]);vst1q_f64(v[c]+2*j,qw[c][j]);vst1q_f64(z[c]+2*j,sz[c][j]);}
+        for(int j=0;j<4 && 4*block+j<kColAtoms;++j){
+            const int ix=4*block+j;
+            const double sw0=u[0][j],sw1=u[1][j],sw2=u[2][j],qw0=v[0][j],qw1=v[1][j],qw2=v[2][j],
+                         sz0=z[0][j],sz1=z[1][j],sz2=z[2][j];
+        const double ef[3] = {sw0 * inv_mass[0], sw1 * inv_mass[1], sw2 * inv_mass[2]};
+        const double vf[3] = {
+            std::max(1e-10, qw0 * inv_mass[0] - ef[0] * ef[0]),
+            std::max(1e-10, qw1 * inv_mass[1] - ef[1] * ef[1]),
+            std::max(1e-10, qw2 * inv_mass[2] - ef[2] * ef[2])
+        };
+        const double cov[3] = {
+            sz0 * inv_mass[0] - ef[0] * means[0],
+            sz1 * inv_mass[1] - ef[1] * means[1],
+            sz2 * inv_mass[2] - ef[2] * means[2]
+        };
+        const double score = (cov[0] * cov[0] / vf[0]) * weights[0] +
+                             (cov[1] * cov[1] / vf[1]) * weights[1] +
+                             (cov[2] * cov[2] / vf[2]) * weights[2];
+        if (score > best_score) {
+            best_score = score;
+            best_idx = ix;
+            for (int c = 0; c < 3; ++c) {
+                best_cov[c] = cov[c];
+                best_vf[c] = vf[c];
+                best_ef[c] = ef[c];
+            }
+        }
+        }
+    }
+    }
+#else
     const double* __restrict w0 = ws[0], * __restrict w1 = ws[1], * __restrict w2 = ws[2];
     const double* __restrict z0 = zs[0], * __restrict z1 = zs[1], * __restrict z2 = zs[2];
     for (int ix = 0; ix < kColAtoms; ++ix) {
@@ -1453,6 +2871,8 @@ inline PathFit fit_colour_path_1d(
             }
         }
     }
+
+#endif
 
     double amp[3]{}, lo[3]{};
     for (int c = 0; c < 3; ++c) {
@@ -1519,7 +2939,37 @@ inline PathFit fit_colour_path_1d(
     return res;
 }
 
+// The finite edge grid and scalar sigma specify the entire coefficient and
+// reflection layout. Reuse the tap sequence across all colour components and
+// proposals. A SIMD lane owns one output (never a reduction tree across taps).
+struct M5Gauss65 {
+    int r;double k[63]{};
+    M5Gauss65(double sigma) noexcept:r(std::min(int(4.*sigma+.5),31)){
+        double sum=0.;for(int i=-r;i<=r;++i){double v=std::exp(-.5*(double(i)/sigma)*(double(i)/sigma));k[i+r]=v;sum+=v;}
+        const double inv=1./sum;for(int i=0;i<=2*r;++i)k[i]*=inv;
+    }
+    void run(const double* src,double* dst,bool reflect)const noexcept {
+        alignas(16) double pad[kColBins+62];
+        std::memcpy(pad+r,src,kColBins*sizeof(double));
+        for(int i=0;i<r;++i){
+            pad[i]=src[reflect?idx_reflect_scipy(i-r,kColBins):0];
+            pad[r+kColBins+i]=src[reflect?idx_reflect_scipy(kColBins+i,kColBins):kColBins-1];
+        }
+        int i=0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(HQ_FROZEN_M1_ARITHMETIC)
+        for(;i+8<=kColBins;i+=8){float64x2_t s[4]{};
+            for(int j=0;j<=2*r;++j)for(int g=0;g<4;++g)s[g]=vfmaq_n_f64(s[g],vld1q_f64(pad+i+j+2*g),k[j]);
+            for(int g=0;g<4;++g)vst1q_f64(dst+i+2*g,s[g]);}
+#endif
+        for(;i<kColBins;++i){double z=0.;for(int j=0;j<=2*r;++j)z+=k[j]*pad[i+j];dst[i]=z;}
+    }
+};
+
 inline void gauss1d_65(const double* src, double* dst, double sigma, bool reflect_mode) noexcept {
+    static const M5Gauss65 a(2.1),b(1.6),c(2.4);
+    if(sigma==2.1){a.run(src,dst,reflect_mode);return;}
+    if(sigma==1.6){b.run(src,dst,reflect_mode);return;}
+    if(sigma==2.4){c.run(src,dst,reflect_mode);return;}
     const int rad = int(4.0 * sigma + 0.5);
     double kw[64];
     const int eff_r = std::min(rad, 31);
@@ -1582,7 +3032,7 @@ inline void run_step3_colour_path(
     int Hq, int Wq, const double noise_in[3], const std::vector<Proposal>& choices,
     std::vector<float>& scratch_a, std::vector<float>& scratch_b,
     size_t& out_accepted, int inner_threads = 1,
-    double read_var = 0.0, double shot_gain = 0.0
+    double read_var = 0.0, double shot_gain = 0.0,bool ff_native_input=false,std::vector<M5ColHist>* joint_hist=nullptr
 ) {
     const auto& D = dicts();
     const size_t no = size_t(Ho) * size_t(Wo);
@@ -1610,7 +3060,12 @@ inline void run_step3_colour_path(
 
     auto eval_col_range = [&](size_t c0, size_t c1) {
         std::vector<float> do_patch, to_patch;
-        for (size_t ci = c0; ci < c1; ++ci) {
+        M5ColBatch batch;
+        for(size_t start=c0;start<c1;start+=16){
+        const int count=int(std::min<size_t>(16,c1-start));
+        if(!joint_hist)batch.hist.assign(size_t(count),{});
+        auto* hc=joint_hist?joint_hist->data()+start:batch.hist.data();
+        for(int i=0;i<count;++i){const size_t ci=start+i;auto& hist=hc[i];
             const auto& pr = choices[ci];
             const int iy_q = pr.y * kQ;
             const int ix_q = pr.x * kQ;
@@ -1621,11 +3076,10 @@ inline void run_step3_colour_path(
             const uint64_t lo_mask = ~uint64_t(0) << (xsq & 63);
             const uint64_t hi_mask = (xeq & 63) ? ((uint64_t(1) << (xeq & 63)) - 1u) : ~uint64_t(0);
 
-            double zo0[kColBins][3]{}, wo0[kColBins][3]{};
-            double zo1[kColBins][3]{}, wo1[kColBins][3]{};
+            auto &zo0=hist.z[0],&wo0=hist.w[0],&zo1=hist.z[1],&wo1=hist.w[1];
             const float inv_q = 1.0f / float(kQ);
 
-            for (int py = ysq; py < yeq; ++py) {
+            if(!joint_hist) for (int py = ysq; py < yeq; ++py) {
                 const float dy = float(py - iy_q) * inv_q;
                 const uint64_t* __restrict rbits = nz_bits_don + size_t(py) * size_t(qwords);
                 const size_t row_q3 = size_t(py) * size_t(Wq) * 3u;
@@ -1644,7 +3098,7 @@ inline void run_step3_colour_path(
                         const int j = int(std::rint((d + 8.0f) * 4.0f));
                         if (unsigned(j) >= unsigned(kColBins)) continue;
                         const double wt = cos2_half_pi_d(double(t) * (kPi / 23.0));
-                        const size_t idx = row_q3 + size_t(px) * 3u;
+                        const size_t idx=ff_native_input?(size_t(py/4)*(Wq/4)+px/4)*3:row_q3+size_t(px)*3u;
                         for (int c = 0; c < 3; ++c) {
                             const float mk0 = m0[idx + c], mk1 = m1[idx + c];
                             if (mk0 > 0.0f) { wo0[j][c] += wt * double(mk0); zo0[j][c] += wt * double(z0[idx + c]); }
@@ -1654,7 +3108,7 @@ inline void run_step3_colour_path(
                 }
             }
 
-            double loc_noise[3] = {noise[0], noise[1], noise[2]};
+            auto& loc_noise=hist.noise;
             for (int c = 0; c < 3; ++c) {
                 double m_sum_c = 0.0, z_sum_c = 0.0;
                 for (int b = 0; b < kColBins; ++b) {
@@ -1664,28 +3118,23 @@ inline void run_step3_colour_path(
                 const double loc_mean_c = std::max(0.0, z_sum_c / std::max(1e-10, m_sum_c));
                 loc_noise[c] = std::max(noise[c], read_var + shot_gain * loc_mean_c);
             }
+        }
+        batch.prepare(hc,count);
+        for(int i=0;i<count;++i){const size_t ci=start+i;auto& hist=hc[i];
+            const auto& pr=choices[ci];auto &zo0=hist.z[0],&wo0=hist.w[0],&zo1=hist.z[1],&wo1=hist.w[1];
+            const auto& loc_noise=hist.noise;
             const double loc_mean_noise = (loc_noise[0] + loc_noise[1] + loc_noise[2]) / 3.0;
 
-            const PathFit fa = fit_colour_path_1d(zo0, wo0, loc_noise);
-            if (!fa.valid) continue;
-            const PathFit fb = fit_colour_path_1d(zo1, wo1, loc_noise);
+            const PathFit fa = fit_colour_path_1d(zo0, wo0, loc_noise,&batch,i,0);
+            if (!fa.valid || fa.explained < 0.52) continue;
+            if(fa.explained*std::sqrt(fa.shape)*double(pr.coh)<.04)continue;
+            const PathFit fb = fit_colour_path_1d(zo1, wo1, loc_noise,&batch,i,1);
             if (!fb.valid) continue;
 
             const double dot = (fa.amp[0] * fb.amp[0] + fa.amp[1] * fb.amp[1] + fa.amp[2] * fb.amp[2]) /
                                (fa.norm * fb.norm);
             if (dot <= 0.55 || std::min(fa.explained, fb.explained) < 0.52) continue;
 
-            double z_tot[kColBins][3]{}, w_tot[kColBins][3]{};
-            for (int b = 0; b < kColBins; ++b) {
-                for (int c = 0; c < 3; ++c) {
-                    z_tot[b][c] = zo0[b][c] + zo1[b][c];
-                    w_tot[b][c] = wo0[b][c] + wo1[b][c];
-                }
-            }
-            const PathFit fit = fit_colour_path_1d(z_tot, w_tot, loc_noise);
-            if (!fit.valid) continue;
-
-            const double axis[3] = {fit.amp[0] / fit.norm, fit.amp[1] / fit.norm, fit.amp[2] / fit.norm};
             const double dc = (fa.centre - fb.centre) / 0.80;
             double q = detail::clamp_v((dot - 0.55) / 0.45, 0.0, 1.0) *
                        std::min(fa.explained, fb.explained) *
@@ -1699,6 +3148,18 @@ inline void run_step3_colour_path(
             }
             q *= info / (info + 24.0);
             if (q < 0.04) continue;
+            double z_tot[kColBins][3]{}, w_tot[kColBins][3]{};
+            for (int b = 0; b < kColBins; ++b) {
+                for (int c = 0; c < 3; ++c) {
+                    z_tot[b][c] = zo0[b][c] + zo1[b][c];
+                    w_tot[b][c] = wo0[b][c] + wo1[b][c];
+                }
+            }
+            const PathFit fit = fit_colour_path_1d(z_tot, w_tot, loc_noise,&batch,i,2);
+            if (!fit.valid) continue;
+
+            const double axis[3] = {fit.amp[0] / fit.norm, fit.amp[1] / fit.norm, fit.amp[2] / fit.norm};
+
 
             const int iy_o = pr.y * scale;
             const int ix_o = pr.x * scale;
@@ -1831,13 +3292,14 @@ inline void run_step3_colour_path(
                 }
             }
         }
+        }
     };
 
     const int eff_it = std::min<int>(std::max(1, inner_threads), int(std::max<size_t>(1u, n_ch / 16u)));
     if (eff_it <= 1) {
         eval_col_range(0, n_ch);
     } else {
-        std::vector<std::thread> pool;
+        std::vector<hqp::Thread> pool;
         pool.reserve(size_t(eff_it - 1));
         for (int t = 1; t < eff_it; ++t) {
             pool.emplace_back(eval_col_range, (n_ch * size_t(t)) / size_t(eff_it), (n_ch * size_t(t + 1)) / size_t(eff_it));
@@ -1974,7 +3436,7 @@ inline RestoreStats restore_from_bank(
     detail::TileWorkspace* ext_ws = nullptr,
     int inner_threads = 1,
     double read_var = 0.0, double shot_gain = 0.0,
-    const nj_col::TextureWitness1x* witness=nullptr,int witness_y=0,int witness_x=0
+    const nj_col::TextureWitness1x* witness=nullptr,int witness_y=0,int witness_x=0,bool ff_native_splats=false,bool ff_native_input=false
 ) {
     const auto t0 = std::chrono::steady_clock::now();
     RestoreStats st{};
@@ -1992,32 +3454,34 @@ inline RestoreStats restore_from_bank(
     const size_t nq3 = nq * 3u;
     const size_t no3 = size_t(Ho) * size_t(Wo) * 3u;
 
-    ws.m3.resize(nq3);
-    ws.z3.resize(nq3);
-    ws.nz_q.resize(nq);
+    const size_t sn=ff_native_input?size_t(H1)*W1*3:nq3;
+    ws.m3.resize(sn);
+    ws.z3.resize(sn);
+    ws.nz_q.resize(ff_native_input?0:nq);
     ws.nz_bits_all.assign(size_t(Hq) * size_t(qwords), 0u);
     ws.nz_bits_don.assign(size_t(Hq) * size_t(qwords), 0u);
-    for (int yq = 0; yq < Hq; ++yq) {
-        uint8_t* __restrict nzr = ws.nz_q.data() + size_t(yq) * size_t(Wq);
+    const int f2stride=ff_native_input?4:1;
+    for (int yq = 0; yq < Hq; yq+=f2stride) {
+        uint8_t* __restrict nzr=ff_native_input?nullptr:ws.nz_q.data()+size_t(yq)*Wq;
         uint64_t* __restrict b_all = ws.nz_bits_all.data() + size_t(yq) * size_t(qwords);
         uint64_t* __restrict b_don = ws.nz_bits_don.data() + size_t(yq) * size_t(qwords);
         const size_t row_base = size_t(yq) * size_t(Wq) * 3u;
-        for (int xq = 0; xq < Wq; ++xq) {
-            const size_t i = row_base + size_t(xq) * 3u;
-            const float f0_0 = m0[i], f0_1 = m0[i + 1], f0_2 = m0[i + 2];
-            const float f1_0 = m1[i], f1_1 = m1[i + 1], f1_2 = m1[i + 2];
-            const float a0 = m2[i], a1 = m2[i + 1], a2 = m2[i + 2];
+        for (int xq = 0; xq < Wq; xq+=f2stride) {
+            const size_t i=ff_native_input?(size_t(yq/4)*W1+xq/4)*3:row_base+size_t(xq)*3;const size_t fi=i;
+            const float f0_0 = m0[fi], f0_1 = m0[fi + 1], f0_2 = m0[fi + 2];
+            const float f1_0 = m1[fi], f1_1 = m1[fi + 1], f1_2 = m1[fi + 2];
+            const float a0 = m2[fi], a1 = m2[fi + 1], a2 = m2[fi + 2];
             ws.m3[i] = f0_0 + f1_0 + a0;
             ws.m3[i + 1] = f0_1 + f1_1 + a1;
             ws.m3[i + 2] = f0_2 + f1_2 + a2;
-            ws.z3[i] = z0[i] + z1[i] + z2[i];
-            ws.z3[i + 1] = z0[i + 1] + z1[i + 1] + z2[i + 1];
-            ws.z3[i + 2] = z0[i + 2] + z1[i + 2] + z2[i + 2];
+            ws.z3[i] = z0[fi] + z1[fi] + z2[fi];
+            ws.z3[i + 1] = z0[fi + 1] + z1[fi + 1] + z2[fi + 1];
+            ws.z3[i + 2] = z0[fi + 2] + z1[fi + 2] + z2[fi + 2];
             const uint8_t m_bits = uint8_t(
                 (((f0_0 + f0_1 + f0_2) > 0.0f) ? 1u : 0u) |
                 (((f1_0 + f1_1 + f1_2) > 0.0f) ? 2u : 0u) |
                 (((a0 + a1 + a2) > 0.0f) ? 4u : 0u));
-            nzr[xq] = m_bits;
+            if(nzr)nzr[xq]=m_bits;
             if (m_bits != 0u) {
                 const uint64_t bit = uint64_t(1) << (xq & 63);
                 b_all[xq >> 6] |= bit;
@@ -2026,6 +3490,25 @@ inline RestoreStats restore_from_bank(
         }
     }
 
+    // Splat coordinates establish support: skip zeros only when EVERY fold
+    // is native-aligned. Bits here are built from nonnegative physical mass.
+    const bool ff_grid=scale==1 && ff_native_splats;
+    auto &fc=ws.lsc;fc.ff_compact=ff_grid;
+    fc.dense_key[0]=m0;fc.dense_key[1]=m1;fc.dense_key[2]=ws.m3.data();
+    std::fill_n(fc.dense_sig,3,-1.);
+    if(ff_grid){
+        const float* mm[]={m0,m1,ws.m3.data()},*zz[]={z0,z1,ws.z3.data()};
+        for(int j=0;j<3;j++){
+            auto &b=fc.ff_bank[j];b.geo.clear();b.h=H1;b.w=W1;b.m.resize(size_t(H1)*W1*3);b.z.resize(b.m.size());fc.ff_id[j]=mm[j];
+            for(int y=0;y<H1;y++)for(int x=0;x<W1;x++){
+                const size_t o=(size_t(y)*W1+x)*3,i=(size_t(4*y)*Wq+4*x)*3;
+                for(int c=0;c<3;c++){const size_t si=ff_native_input?o:i;b.m[o+c]=mm[j][si+c];b.z[o+c]=zz[j][si+c];}
+            }
+        }
+    }
+#ifdef FF_SUBPROFILE
+    std::fprintf(stderr,"[ffgrid] %d\n",int(ff_grid));
+#endif
     ws.pilot.resize(size_t(H1) * size_t(W1) * 3u);
     detail::lattice_hwc3(ws.m3.data(), ws.z3.data(), Hq, Wq, 1.05, 1, false, ws.pilot.data(), ws.lsc);
 
@@ -2045,9 +3528,10 @@ inline RestoreStats restore_from_bank(
     st.proposals = proposals.size();
 
     ws.shape_conf.resize(no3);
+    std::vector<detail::M5ColHist> joint_hist(proposals.size());
     detail::run_step1_sharp_physical(
         use_base, Ho, Wo, scale, m0, m1, m2, z0, z1, z2, ws.nz_bits_all.data(), qwords, Hq, Wq, noise2, proposals,
-        out_rgb, ws.shape_conf.data(), st.step1_fits, st.ridge_fits, inner_threads, read_var, shot_gain);
+        out_rgb, ws.shape_conf.data(), st.step1_fits, st.ridge_fits, inner_threads, read_var, shot_gain,ff_native_input,&joint_hist);
 
     std::vector<detail::NativeResidualAxis> native_axes;
     const bool project=scale==1 && witness && witness->n>=2 &&
@@ -2062,7 +3546,7 @@ inline RestoreStats restore_from_bank(
 
     detail::run_step3_colour_path(
         out_rgb, Ho, Wo, scale, m0, m1, z0, z1, ws.nz_bits_don.data(), qwords, Hq, Wq, noise2, proposals,
-        ws.scratch_a, ws.scratch_b, st.colour_fits, inner_threads, read_var, shot_gain);
+        ws.scratch_a, ws.scratch_b, st.colour_fits, inner_threads, read_var, shot_gain,ff_native_input,&joint_hist);
 
     double sq_sum = 0.0;
     double mean_d[3]{};
@@ -2333,8 +3817,10 @@ inline RestoreStats restore_band(
                              ty * ((1.0f - tx) * py10 + tx * py11);
             const float dx = (1.0f - ty) * ((1.0f - tx) * px00 + tx * px01) +
                              ty * ((1.0f - tx) * px10 + tx * px11);
-            yb = sr - 2.0f * dy;
-            xb = sc_x - 2.0f * dx;
+            const float yy=sr-2.0f*dy,xx=sc_x-2.0f*dx;
+            if(std::bit_cast<uint32_t>(yy)==std::bit_cast<uint32_t>(yb) &&
+               std::bit_cast<uint32_t>(xx)==std::bit_cast<uint32_t>(xb)) break;
+            yb=yy;xb=xx;
         }
     };
 
@@ -2346,9 +3832,10 @@ inline RestoreStats restore_band(
 
     std::atomic<size_t> next_tile{0};
     std::vector<RestoreStats> worker_stats(static_cast<size_t>(eff_nt));
+    std::vector<detail::TileWorkspace> worker_ws(static_cast<size_t>(eff_nt));
 
     auto run_worker = [&](int wid) {
-        detail::TileWorkspace ws;
+        auto& ws = worker_ws[size_t(wid)];
         RestoreStats loc_st{};
         std::vector<float> tile_in, tile_out;
 
@@ -2365,18 +3852,57 @@ inline RestoreStats restore_band(
             const size_t nq3 = size_t(Hq) * size_t(Wq) * 3u;
             const size_t no3 = size_t(Ho) * size_t(Wo) * 3u;
 
-            ws.m0.assign(nq3, 0.0f);
-            ws.m1.assign(nq3, 0.0f);
-            ws.m2.assign(nq3, 0.0f);
-            ws.z0.assign(nq3, 0.0f);
-            ws.z1.assign(nq3, 0.0f);
-            ws.z2.assign(nq3, 0.0f);
+            bool ff_native_input=scale==1;
+            const size_t ff_in_size=ff_native_input?size_t(th)*tw*3:nq3;
+            ws.m0.assign(ff_in_size, 0.0f);
+            ws.m1.assign(ff_in_size, 0.0f);
+            ws.m2.assign(ff_in_size, 0.0f);
+            ws.z0.assign(ff_in_size, 0.0f);
+            ws.z1.assign(ff_in_size, 0.0f);
+            ws.z2.assign(ff_in_size, 0.0f);
 
             float* m_ptrs[3] = {ws.m0.data(), ws.m1.data(), ws.m2.data()};
             float* z_ptrs[3] = {ws.z0.data(), ws.z1.data(), ws.z2.data()};
 
+            bool ff_native_splats=true;
+#if defined(__aarch64__) && defined(HQ_FROZEN_M1_ARITHMETIC)
+            struct Map4{int f=-1,y=-1,x=-8;float yy[4]{},xx[4]{};} cached4;
+            auto photo_map=[&](int f,int y,int x,float& yy,float& xx){
+                if(y>=0&&y<sub_H1&&x>=0&&(x|3)<W1){
+                    const int start=x&~3;
+                    if(cached4.f!=f||cached4.y!=y||cached4.x!=start){
+                        cached4.f=f;cached4.y=y;cached4.x=start;
+                        detail::sensor_inverse4(flows_fy[f].data(),flows_fx[f].data(),sub_Hh,Wh,float(y),float(start),cached4.yy,cached4.xx);
+                    }
+                    yy=cached4.yy[x&3];xx=cached4.xx[x&3];
+                }else invert_flow_px(f,float(y),float(x),yy,xx);
+            };
+#else
+            auto photo_map=[&](int f,int y,int x,float& yy,float& xx){
+                invert_flow_px(f,float(y),float(x),yy,xx);
+            };
+#endif
+
             // Populate Q=4 same-colour splat bank from raw exposures overlapping [sy, ey) x [sx, ex)
             for (const auto& fe : active_frames) {
+                if(ff_native_input && grid_offset_1x==0.f && !has_lca && std::all_of(fe.ois,fe.ois+4,[](float v){return v==0.f;}) &&
+                  W1<=32768 && sub_H1<=32768 && std::max({std::fabs(fe.min_dx),std::fabs(fe.max_dx),std::fabs(fe.min_dy),std::fabs(fe.max_dy)})<.0625f){
+                    const float *p=raw_frames[size_t(fe.idx)].data(),*mw=(fe.idx>0&&!fe.unit_mw)?mw_half[size_t(fe.idx)].data():nullptr;
+                    float *m=m_ptrs[fe.fold],*z=z_ptrs[fe.fold];
+                    for(int y=tl.sy;y<tl.ey;y++){const auto *cfa=cfa6x6[(y+by6)%6];int xphase=tl.sx%6;
+                        for(int x=tl.sx;x<tl.ex;x++){
+                            uint8_t c=cfa[xphase];if(++xphase==6)xphase=0;const float v=p[size_t(y)*W1+x];
+                            if(!std::isfinite(v)||v<=-.08f||v>=fe.sat||c>2u)continue;
+                            float wt=fe.rel_w;
+                            if(mw){float yy,xx;
+                                if(fe.const_flow){yy=float(y)-fe.min_dy;xx=float(x)-fe.min_dx;}
+                                else photo_map(fe.idx,y,x,yy,xx);
+                                wt*=detail::clamp_v(bilerp_half(mw,.5f*yy,.5f*xx),0.f,1.f);if(wt<=0.f)continue;}
+                            const size_t o=(size_t(y-tl.sy)*tw+x-tl.sx)*3+c;m[o]+=wt;z[o]+=wt*v;
+                        }
+                    }
+                    continue;
+                }
                 const float max_ois = std::max({
                     std::fabs(fe.ois[0]), std::fabs(fe.ois[1]),
                     std::fabs(fe.ois[2]), std::fabs(fe.ois[3])
@@ -2401,9 +3927,12 @@ inline RestoreStats restore_band(
                 for (int r = r_beg; r < r_end; ++r) {
                     const uint8_t* rcfa = cfa6x6[(r + by6) % 6];
                     const float* __restrict rrow = rframe + size_t(r) * size_t(W1);
+                    int xphase = c_beg % 6;
                     for (int c = c_beg; c < c_end; ++c) {
+                        const uint8_t ch = rcfa[xphase];
+                        if (++xphase == 6) xphase = 0;
                         const float v = rrow[c];
-                        if (!std::isfinite(v) || v <= -0.08f || v >= fe.sat) continue;
+                        if (!std::isfinite(v) || v <= -0.08f || v >= fe.sat || ch > 2u) continue;
 
                         float yb = float(r), xb = float(c);
                         if (fe.idx > 0) {
@@ -2411,7 +3940,7 @@ inline RestoreStats restore_band(
                                 yb = float(r) - fe.min_dy;
                                 xb = float(c) - fe.min_dx;
                             } else {
-                                invert_flow_px(fe.idx, float(r), float(c), yb, xb);
+                                photo_map(fe.idx,r,c,yb,xb);
                             }
                             if (yb < -1.0f || yb > float(sub_H1) + 1.0f || xb < -1.0f || xb > float(W1) + 1.0f) continue;
                         }
@@ -2422,8 +3951,6 @@ inline RestoreStats restore_band(
                             if (w <= 0.0f) continue;
                         }
 
-                        const uint8_t ch = rcfa[c % 6];
-                        if (ch > 2u) continue;
                         float ry = yb, rx = xb;
                         if (ch != 1u && (has_lca || has_ois_f)) {
                             const int b_idx = (ch == 2u) ? 1 : 0;
@@ -2447,7 +3974,22 @@ inline RestoreStats restore_band(
                         const int xx_q = int(std::rint(float(detail::kQ) * (rx - float(tl.sx))));
                         if (unsigned(yy_q) >= unsigned(Hq) || unsigned(xx_q) >= unsigned(Wq)) continue;
 
-                        const size_t qidx = (size_t(yy_q) * size_t(Wq) + size_t(xx_q)) * 3u + size_t(ch);
+                        if(ff_native_input && ((yy_q|xx_q)&3)){
+                            auto promote=[&](std::vector<float>& src){
+                                auto old=std::move(src);src.assign(nq3,0.f);
+                                for(int iy=0;iy<th;iy++)for(int ix=0;ix<tw;ix++){
+                                    const size_t i=(size_t(iy)*tw+ix)*3,o=(size_t(iy*4)*Wq+4*ix)*3;
+                                    std::memcpy(src.data()+o,old.data()+i,3*sizeof(float));
+                                }
+                            };
+                            promote(ws.m0);promote(ws.m1);promote(ws.m2);promote(ws.z0);promote(ws.z1);promote(ws.z2);
+                            m_ptrs[0]=ws.m0.data();m_ptrs[1]=ws.m1.data();m_ptrs[2]=ws.m2.data();
+                            z_ptrs[0]=ws.z0.data();z_ptrs[1]=ws.z1.data();z_ptrs[2]=ws.z2.data();
+                            mf=m_ptrs[fe.fold];zf=z_ptrs[fe.fold];ff_native_input=false;
+                        }
+                        const size_t site=ff_native_input?(size_t(yy_q/4)*tw+xx_q/4):(size_t(yy_q)*Wq+xx_q);
+                        const size_t qidx=site*3+ch;
+                        if((yy_q|xx_q)&3)ff_native_splats=false;
                         mf[qidx] += w;
                         zf[qidx] += w * v;
                     }
@@ -2473,7 +4015,7 @@ inline RestoreStats restore_band(
                 band_y + tl.sy, tl.sx,
                 full_H1 > 0 ? full_H1 : sub_H1,
                 full_W1 > 0 ? full_W1 : W1,
-                &ws, inner_nt, read_var, shot_gain,&witness,tl.sy,tl.sx);
+                &ws, inner_nt, read_var, shot_gain,&witness,tl.sy,tl.sx,ff_native_splats,ff_native_input);
 
             loc_st.tiles += 1u;
             loc_st.proposals += tst.proposals;
@@ -2518,7 +4060,7 @@ inline RestoreStats restore_band(
     if (eff_nt <= 1) {
         run_worker(0);
     } else {
-        std::vector<std::thread> pool;
+        std::vector<hqp::Thread> pool;
         pool.reserve(size_t(eff_nt - 1));
         for (int t = 1; t < eff_nt; ++t) pool.emplace_back(run_worker, t);
         run_worker(0);
