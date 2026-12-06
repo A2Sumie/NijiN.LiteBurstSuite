@@ -304,7 +304,10 @@ build/hq_metal/hq_metal_stubs_linux.o: hq_metal/hq_metal_stubs.cpp
 nijinLBS_linux: heraw_sr2x.cpp $(HDRS) build/hq_metal/hq_metal_stubs_linux.o $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(BAYER1X_LINUX_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(HQ_DEFINES) heraw_sr2x.cpp build/hq_metal/hq_metal_stubs_linux.o $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(BAYER1X_LINUX_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
 
-.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-xtrans-pipeline test-af2d test-scale-4to3 test-tele-roi test-autoframe preview2-module-cli dmg windows-zip linux-tar clean
+.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-xtrans-pipeline test-af2d test-scale-4to3 test-tele-roi test-autoframe test-grating-qa preview2-module-cli dmg windows-zip linux-tar clean
+
+test-grating-qa: tests/test_grating_artifact_qa.py
+	python3 tests/test_grating_artifact_qa.py --self-test
 
 test-autoframe: tests/test_autoframe.cpp tests/mock_autoframe_plugin.c heraw_autoframe.hpp heraw_preview_jpeg.hpp heraw_focus_meta.hpp heraw_exif_io.hpp heraw_fs_utf8.hpp $(if $(filter Linux,$(UNAME_S)),,heraw_autoframe_mac.o)
 	@mkdir -p build
