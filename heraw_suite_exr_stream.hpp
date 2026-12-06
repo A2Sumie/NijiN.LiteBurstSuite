@@ -31,6 +31,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
 #endif
 
 #include <zlib.h>
@@ -811,12 +815,34 @@ struct StripePlan {
     std::string effective_tier = "full";
 };
 
+inline uint64_t detect_host_physical_ram_bytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) return static_cast<uint64_t>(ms.ullTotalPhys);
+    return 0ULL;
+#elif defined(__APPLE__)
+    uint64_t mem = 0ULL;
+    size_t sz = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) == 0 && mem > 0ULL) return mem;
+    return 0ULL;
+#elif defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psz > 0) return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz);
+    return 0ULL;
+#else
+    return 0ULL;
+#endif
+}
+
 // Plan memory-bounded streaming geometry against explicit mem_budget_gb (Audit Cross-Section #3).
 // Example: 8256 x 4644 at 2x RGB32f = 1.714 GiB alone for 1 buffer; 2 GiB budget triggers stripe mode.
 inline StripePlan plan_streaming_execution(
     int N, int H1, int W1, int out_scale,
     int stream_pref, // 0=auto, 1=on, -1=off
-    double mem_budget_gb
+    double mem_budget_gb,
+    uint64_t hq_extra_bytes_per_1x_px = 0ULL
 ) noexcept {
     StripePlan pl;
     const double eff_gb = std::clamp(std::isfinite(mem_budget_gb) ? mem_budget_gb : 4.0, 0.0625, 256.0);
@@ -824,10 +850,14 @@ inline StripePlan plan_streaming_execution(
     const uint64_t p1 = static_cast<uint64_t>(std::max(1, H1)) * static_cast<uint64_t>(std::max(1, W1));
     const uint64_t p_out = p1 * static_cast<uint64_t>(out_scale * out_scale);
     const uint64_t active_rgb_b = p_out * 12ULL;
-    pl.est_full_stack_bytes = static_cast<uint64_t>(std::max(1, N)) * p1 * 4ULL + active_rgb_b;
+    const uint64_t hq_extra_b = p1 * hq_extra_bytes_per_1x_px;
+    pl.est_full_stack_bytes = static_cast<uint64_t>(std::max(1, N)) * p1 * 4ULL + active_rgb_b + hq_extra_b;
 
+    const uint64_t auto_cap = (hq_extra_bytes_per_1x_px > 0ULL)
+        ? budget
+        : std::min<uint64_t>(budget, 3ULL * 1024ULL * 1024ULL * 1024ULL);
     const bool auto_trigger = (N > 20) ||
-                              (pl.est_full_stack_bytes > std::min<uint64_t>(budget, 3ULL * 1024ULL * 1024ULL * 1024ULL)) ||
+                              (pl.est_full_stack_bytes > auto_cap) ||
                               (active_rgb_b > (budget * 55ULL) / 100ULL);
     if (stream_pref < 0) pl.use_streaming = false;
     else if (stream_pref > 0) pl.use_streaming = true;
@@ -845,15 +875,17 @@ inline StripePlan plan_streaming_execution(
         return pl;
     }
 
-    // Subtract active_rgb_b when sizing O(1) working stripe buffers against budget
-    const uint64_t avail_stripe_b = (budget > active_rgb_b) ? (budget - active_rgb_b) : (budget / 8ULL);
+    // Subtract active_rgb_b monotonically when sizing O(1) working stripe buffers against budget.
+    const uint64_t avail_stripe_b = (budget > active_rgb_b)
+        ? std::max<uint64_t>(budget / 8ULL, budget - active_rgb_b)
+        : (budget / 8ULL);
     const uint64_t target_pix_budget = std::min<uint64_t>((budget * 65ULL) / 100ULL, (avail_stripe_b * 85ULL) / 100ULL);
     const uint64_t bytes_per_1x_row = static_cast<uint64_t>(std::max(1, W1)) *
-        (4ULL * 2ULL + 12ULL * static_cast<uint64_t>(out_scale * out_scale) * 2ULL);
+        (4ULL * 2ULL + 12ULL * static_cast<uint64_t>(out_scale * out_scale) * 2ULL + hq_extra_bytes_per_1x_px);
     const uint64_t max_total_rows = target_pix_budget / std::max<uint64_t>(1ULL, bytes_per_1x_row);
     const uint64_t min_core_rows = (eff_gb < 1.0 && H1 >= 192) ? 96ULL : 128ULL;
     const uint64_t max_core_rows = (max_total_rows > 192ULL) ? (max_total_rows - 64ULL) : min_core_rows;
-    if (static_cast<int>(max_core_rows) >= H1 && eff_gb >= 4.0 && active_rgb_b <= (budget * 55ULL) / 100ULL && stream_pref <= 0) {
+    if (static_cast<int>(max_core_rows) >= H1 && eff_gb >= 4.0 && active_rgb_b <= (budget * 55ULL) / 100ULL && stream_pref <= 0 && hq_extra_bytes_per_1x_px == 0ULL) {
         pl.use_stripe = false;
         pl.stripe_h1 = H1;
         pl.halo_h1 = 0;

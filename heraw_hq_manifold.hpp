@@ -3637,7 +3637,7 @@ inline RawRbPeakStats restore_raw_rb_peaks(
             prepared[i]={estimate,z_comb,z_thr};
         }
         b_calls.fetch_add(local_b,std::memory_order_relaxed);
-        },8);
+        },std::max(1,n_threads));
         const size_t reg_b=b_calls.load(std::memory_order_relaxed);
         if(scale==1 && sparse_apply(ch,events,eligible,prepared,cst)){
             std::fprintf(stderr,"[HQ-PeakWork] c=%d all=%zu score=%zu regressA=%zu regressB=%zu accepted=%zu null=%.9g sparse=1\n",
@@ -3790,7 +3790,8 @@ inline CapturePrep make_capture_prep(int Ho,int Wo,int scale,
     float opt_cy_1x = 0.0f, float opt_cx_1x = 0.0f, float inv_opt_r_1x = 0.0f,
     float grid_offset_1x = 0.0f,
     int win_y0 = 0, int win_h = -1, int win_x0 = 0, int win_w = -1,
-    int n_threads = 1
+    int n_threads = 1,
+    int search_threads = 0
 ) {
     CapturePrep result;
     auto& bank=result.raw->bank;auto& shot_a=result.raw->shot_a;auto& shot_b=result.raw->shot_b;
@@ -3817,13 +3818,14 @@ inline CapturePrep make_capture_prep(int Ho,int Wo,int scale,
     }
 
 
-    result.reserved=n_threads;
-    result.search=std::async(std::launch::async,[hold=result.raw,scale,n_threads,qclass=hqp::WorkerClass{}](){
+    const int st = (search_threads > 0) ? search_threads : n_threads;
+    result.reserved=st;
+    result.search=std::async(std::launch::async,[hold=result.raw,scale,st,qclass=hqp::WorkerClass{}](){
         qclass.set();detail::MfRowTeam private_team;
         struct Scope{~Scope(){detail::hq40_local=nullptr;}} scope;detail::hq40_local=&private_team;
         std::array<std::vector<RawPeakEvent>,2> events;raw_peaks::PairGuide capture_pair;
         for(int ch:{0,2})events[ch/2]=raw_peaks::search_twofold(hold->shot_a.data(),hold->shot_b.data(),hold->bank.min_cov_1x.data(),
-            scale,nullptr,hold->bank,ch,n_threads,&capture_pair);
+            scale,nullptr,hold->bank,ch,st,&capture_pair);
         return events;
     });
     return result;

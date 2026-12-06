@@ -5965,6 +5965,7 @@ struct PipelineConfig {
     int chroma_pyr_levels = 5;                // 5 (GC2S L=5 default) | 3 (legacy L=3 A/B)
     std::string streaming_mode = "auto";      // auto | on | off
     double mem_budget_gb = 4.0;
+    bool mem_budget_explicit = false;
     std::string codec_constraint = "off";     // off | box | probit
     std::string sat_model = "hard";           // hard | probit
     std::string highlight_mode = "legacy";    // legacy | oklab-stage | hard-clip
@@ -13037,9 +13038,22 @@ static int execute_sr_group(
     const int active_H = need_2x ? H2 : H1;
     const int active_W = need_2x ? W2 : W1;
     const int stream_pref = (cfg.streaming_mode == "on") ? 1 : ((cfg.streaming_mode == "off") ? -1 : 0);
-    const auto splan = heraw_stream::plan_streaming_execution(N, H1, W1, need_2x ? 2 : 1, stream_pref, cfg.mem_budget_gb);
-    const bool auto_fits_single_pass = (stream_pref == 0 && cfg.mem_budget_gb >= 4.0 && N <= 12 &&
-                                        (double)splan.est_full_stack_bytes <= std::max(4.0, cfg.mem_budget_gb) * 1073741824.0);
+    const uint64_t hq_extra_bpx = want_hq_manifold ? 380ULL : 0ULL;
+    double eff_plan_budget_gb = cfg.mem_budget_gb;
+    if (stream_pref == 0 && want_hq_manifold && !cfg.mem_budget_explicit) {
+        const uint64_t host_ram_b = heraw_stream::detect_host_physical_ram_bytes();
+        if (host_ram_b > 0ULL) {
+            eff_plan_budget_gb = std::clamp(
+                (double)host_ram_b * 0.72 / (1024.0 * 1024.0 * 1024.0), 1.0, 256.0);
+        }
+    }
+    const auto splan = heraw_stream::plan_streaming_execution(
+        N, H1, W1, need_2x ? 2 : 1, stream_pref, eff_plan_budget_gb, hq_extra_bpx);
+    const double fit_budget_gb = (want_hq_manifold && !cfg.mem_budget_explicit)
+        ? eff_plan_budget_gb
+        : (want_hq_manifold ? cfg.mem_budget_gb : std::max(4.0, cfg.mem_budget_gb));
+    const bool auto_fits_single_pass = (stream_pref == 0 && fit_budget_gb >= 4.0 && N <= 12 &&
+                                        (double)splan.est_full_stack_bytes <= fit_budget_gb * 1073741824.0);
     const bool use_stripe_2pass = reconstruct_any && !auto_fits_single_pass && splan.use_streaming && splan.use_stripe;
 
     UninitBuf<float> rgb_2x;
@@ -14052,59 +14066,43 @@ static int execute_sr_group(
         const auto t_stage45 = std::chrono::steady_clock::now();
         const int all_workers=n_threads;
         std::atomic<int> raw_finished{0};
-        int cap_slots=0,early_fab_slots=0,early_field_slots=0;
+        int cap_slots=0,early_fab_slots=0;
         std::future<heraw_hq_manifold::CapturePrep> capture_task;
         std::future<nj_noise::detail_flow::FoldBank> early_fab_task;
-        std::future<native_field::FittedField> early_field_task;
         // The band-completion masks and master are not read by search_twofold.
         // Source planes live through the futures even on early return (RAII join).
         if(!use_stripe_2pass && !need_2x && want_hq_manifold && n_threads>=4 &&
            size_t(H1)*W1>=1048576 && cfg.mem_budget_gb>=4.0){
-            const int scan_threads=std::clamp(n_threads/4,2,3);
+            const bool early_gpu_s45=(cfg.backend!=heraw_gpu::BackendPref::CPU && !gpu_auto_disabled);
+            const int scan_threads=early_gpu_s45
+                ? std::clamp(all_workers/2, 3, 4)
+                : std::clamp(n_threads/4, 2, 3);
+            const int search_threads=early_gpu_s45
+                ? std::clamp(all_workers/3, 2, 3)
+                : scan_threads;
             cap_slots=scan_threads;
-            n_threads-=scan_threads; gjob.n_threads=n_threads;
-            capture_task=std::async(std::launch::async,[&,scan_threads,qclass=hqp::WorkerClass{}]{ qclass.set();
+            n_threads=std::max(1,all_workers-cap_slots); gjob.n_threads=n_threads;
+            capture_task=std::async(std::launch::async,[&,scan_threads,search_threads,qclass=hqp::WorkerClass{}]{ qclass.set();
                 const float sat=core_noise.frame_saturation_levels?core_noise.frame_saturation_levels[0]:.985f;
                 return heraw_hq_manifold::make_capture_prep(H1,W1,1,H1,W1,0,cfa6x6,frames_lin,flows_fy,flows_fx,mw_half,
                     nullptr,&resident_is_dup_exposure,nullptr,core_noise.frame_saturation_levels,sat,
                     flux_rel_weights.empty()?nullptr:&flux_rel_weights,lca_coeffs,&frame_ois_shifts,
                     float(geom_contract.local_opt_cy_1x(H1,0)),float(geom_contract.local_opt_cx_1x(W1)),
-                    float(geom_contract.inv_opt_radius_1x(H1,W1)),0.0f,0,H1,0,W1,scan_threads);
+                    float(geom_contract.inv_opt_radius_1x(H1,W1)),0.0f,0,H1,0,W1,scan_threads,search_threads);
             });
-            // When Metal/GPU runs Stage 4/5, CPU cores are mostly idle: overlap fold prep & field prep now.
-            const bool early_gpu_s45=(cfg.backend!=heraw_gpu::BackendPref::CPU && !gpu_auto_disabled);
-            if(early_gpu_s45 && !frames_lin.empty()){
-                if(flat_band_enabled){
-                    const int fab_n=std::clamp((all_workers-cap_slots)/2,2,3);
-                    early_fab_slots=fab_n;
-                    early_fab_task=std::async(std::launch::async,[&,fab_n,qclass=hqp::WorkerClass{}]{ qclass.set();
-                        auto qtime=std::chrono::steady_clock::now();nj_noise::detail_flow::FoldBank f;
-                        nj_noise::refine_flow(nullptr,H1,W1,cfa6x6,frames_lin,flows_fy,flows_fx,mw_half,
-                            resident_is_dup_exposure,core_noise.frame_saturation_levels,pg_sig0_sq,pg_gain,cam_wb,lca_coeffs,frame_ois_shifts,
-                            0,geom_contract.local_opt_cy_1x(H1,0),geom_contract.local_opt_cx_1x(W1),
-                            geom_contract.inv_opt_radius_1x(H1,W1),0,H1,fab_n,cfg.chroma_denoise,&f);
-                        log_err("[HQ40] fold prep %.6f\n",elapsed_s(qtime));raw_finished.fetch_add(fab_n,std::memory_order_release);
-                        return f;
-                    });
-                }
-                if(!is_xtrans && reconstruct_any && !cfg.relay_raw && !is_astro && !bracket_exposures &&
-                   auto_photo_anchored && !use_synthetic_aperture && N>=3){
-                    const int fit_n=std::clamp(all_workers-cap_slots-early_fab_slots-1,2,3);
-                    early_field_slots=fit_n;
-                    std::array<std::array<uint8_t,6>,6> cfa_copy{};
-                    for(int y=0;y<6;++y)for(int x=0;x<6;++x)cfa_copy[y][x]=cfa6x6[y][x];
-                    early_field_task=std::async(std::launch::async,[&,fit_n,cfa_copy,qclass=hqp::WorkerClass{}]{ qclass.set();
-                        auto qtime=std::chrono::steady_clock::now();native_field::FittedField field;
-                        uint8_t local_cfa[6][6];
-                        for(int y=0;y<6;++y)for(int x=0;x<6;++x)local_cfa[y][x]=cfa_copy[y][x];
-                        native_field::refine(nullptr,H1,W1,1,0,H1,local_cfa,
-                            frames_lin,flows_fy,flows_fx,mw_half,resident_is_dup_exposure,core_noise,nullptr,lca_coeffs,
-                            frame_ois_shifts,geom_contract.local_opt_cy_1x(H1,0),geom_contract.local_opt_cx_1x(W1),
-                            geom_contract.inv_opt_radius_1x(H1,W1),fit_n,&field);
-                        log_err("[HQ40] field prep %.6f\n",elapsed_s(qtime));raw_finished.fetch_add(fit_n,std::memory_order_release);
-                        return field;
-                    });
-                }
+            // When Metal/GPU runs Stage 4/5, overlap fold prep on 2t (keeps >=4-8t for router; field prep stays post-GLS).
+            if(early_gpu_s45 && flat_band_enabled && !frames_lin.empty()){
+                const int fab_n=std::min(2,std::max(1,all_workers-cap_slots-4));
+                early_fab_slots=fab_n;
+                early_fab_task=std::async(std::launch::async,[&,fab_n,qclass=hqp::WorkerClass{}]{ qclass.set();
+                    auto qtime=std::chrono::steady_clock::now();nj_noise::detail_flow::FoldBank f;
+                    nj_noise::refine_flow(nullptr,H1,W1,cfa6x6,frames_lin,flows_fy,flows_fx,mw_half,
+                        resident_is_dup_exposure,core_noise.frame_saturation_levels,pg_sig0_sq,pg_gain,cam_wb,lca_coeffs,frame_ois_shifts,
+                        0,geom_contract.local_opt_cy_1x(H1,0),geom_contract.local_opt_cx_1x(W1),
+                        geom_contract.inv_opt_radius_1x(H1,W1),0,H1,fab_n,cfg.chroma_denoise,&f);
+                    log_err("[HQ40] fold prep %.6f\n",elapsed_s(qtime));raw_finished.fetch_add(fab_n,std::memory_order_release);
+                    return f;
+                });
             }
         }
         double stage4_seconds = 0.0;
@@ -14342,9 +14340,6 @@ static int execute_sr_group(
             if(early_fab_task.valid()){
                 fab_task=std::move(early_fab_task);fab_slots=early_fab_slots;early_fab_slots=0;
             }
-            if(early_field_task.valid()){
-                field_task=std::move(early_field_task);fit_slots=early_field_slots;early_field_slots=0;
-            }
             auto recompute_threads=[&]{
                 n_threads=std::max(1,all_workers-cap_slots-fab_slots-fit_slots);
                 gjob.n_threads=n_threads;
@@ -14378,11 +14373,13 @@ static int execute_sr_group(
             auto return_capture_share=[&]{
                 if(capture_task.valid() && capture_task.wait_for(std::chrono::seconds(0))==std::future_status::ready){
                     retrieved.emplace(capture_task.get());
-                    if(!retrieved->search.valid()||retrieved->search.wait_for(std::chrono::seconds(0))==std::future_status::ready){
-                        if(retrieved->search.valid())retrieved->events=retrieved->search.get();
-                        retrieved->reserved=0;cap_slots=0;recompute_threads();
-                    }
+                    cap_slots=retrieved->reserved;
                 }
+                if(retrieved && (!retrieved->search.valid()||retrieved->search.wait_for(std::chrono::seconds(0))==std::future_status::ready)){
+                    if(retrieved->search.valid())retrieved->events=retrieved->search.get();
+                    retrieved->reserved=0;cap_slots=0;
+                }
+                recompute_threads();
             };
             return_capture_share();
             auto claim_fab=[&]{ claim_early(); };
@@ -19988,6 +19985,7 @@ static int run_cli_impl(int argc, char** argv) {
         } else if (a == "--mem-budget-gb" && i + 1 < cli_args.size()) {
             const double mb_gb = std::atof(next_s().c_str());
             cfg.mem_budget_gb = std::clamp(std::isfinite(mb_gb) ? mb_gb : 4.0, 0.0625, 256.0);
+            cfg.mem_budget_explicit = true;
         } else if (a == "--codec-constraint" && i + 1 < cli_args.size()) {
             cfg.codec_constraint = next_s();
         } else if (a == "--sat-model" && i + 1 < cli_args.size()) {
