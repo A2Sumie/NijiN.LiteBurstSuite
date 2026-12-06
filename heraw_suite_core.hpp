@@ -360,6 +360,19 @@ inline void inverse_flow(const Frames& fy, const Frames& fx, std::size_t n,
 inline void inverse_flow4(const float* py, const float* px, int h, int w,
                           float sy, float sx0, float ry_out[4], float rx_out[4]) {
 #if defined(__aarch64__)
+    if(sy>=0.f && sx0>=0.f && sy<float(2*h) && sx0<float(2*w)-3.f){
+        const int r=int(sy*.5f),c=int(sx0*.5f);
+        if(r+1<h && c+3<w){
+            const size_t i=size_t(r)*w+c;
+            uint32x4_t bits=vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(py+i)),vreinterpretq_u32_f32(vld1q_f32(px+i)));
+            bits=vorrq_u32(bits,vreinterpretq_u32_f32(vld1q_f32(py+i+w)));
+            bits=vorrq_u32(bits,vreinterpretq_u32_f32(vld1q_f32(px+i+w)));
+            if(vmaxvq_u32(vshlq_n_u32(bits,1))==0u){
+                vst1q_f32(ry_out,vdupq_n_f32(sy));rx_out[0]=sx0;rx_out[1]=sx0+1.f;
+                rx_out[2]=sx0+2.f;rx_out[3]=sx0+3.f;return;
+            }
+        }
+    }
     const float32x4_t zero_v = vdupq_n_f32(0.0f);
     const float32x4_t one_v = vdupq_n_f32(1.0f);
     const float32x4_t two_v = vdupq_n_f32(2.0f);
@@ -1093,7 +1106,18 @@ inline void cached_inverse_flow(const Frames& fy,const Frames& fx,size_t n,int h
     const auto& b=cache->bounds[n];
     if(b[0]==b[1]&&b[2]==b[3]) {
         y=sy-b[0];x=sx-b[2];
-    } else inverse_flow(fy,fx,n,h,w,sy,sx,y,x);
+    } else {
+        // A positive bilinear stencil with four zero displacements is already
+        // the exact fixed point. The reference repeats that same coordinate.
+        const int r=int(sy*.5f),c=int(sx*.5f);
+        bool fixed=false;
+        if(r>=0&&c>=0&&r+1<h&&c+1<w){
+            auto lane=[&](const float* a){uint32_t u=0;for(int i:{0,1,w,w+1})u|=std::bit_cast<uint32_t>(a[i]);return u;};
+            const size_t i=size_t(r)*w+c;
+            fixed=((lane(fy[n].data()+i)|lane(fx[n].data()+i))<<1)==0;
+        }
+        if(fixed){y=sy;x=sx;}else inverse_flow(fy,fx,n,h,w,sy,sx,y,x);
+    }
     if(gate) *gate=inside(y,x,h*2,w*2)?(cache->mask?field(*cache->mask,n,h,w,y*.5f,x*.5f,1):1):0;
 }
 // Pixel-aperture tent, width two RAW pixels, normalized at sensor boundaries.
@@ -5892,7 +5916,8 @@ inline double eval_forward_gls_chi2(
                     const float s10 = rp1[std::size_t(ic0) * 3], s11 = rp1[std::size_t(ic1) * 3];
                     p_min = std::min(std::min(s00, s01), std::min(s10, s11));
                     p_max = std::max(std::max(s00, s01), std::max(s10, s11));
-                    proj = (1.0f - ty) * ((1.0f - tx) * s00 + tx * s01) +
+                    if(tx==0.f && ty==0.f && s00!=0.f && std::isfinite(s00+s01+s10+s11))proj=s00;
+                    else proj = (1.0f - ty) * ((1.0f - tx) * s00 + tx * s01) +
                            ty * ((1.0f - tx) * s10 + tx * s11);
                 }
 
@@ -6285,12 +6310,193 @@ inline StageStats unified_forward_gls(
                             }
                         };
 
+                        auto native_sample = [&](int ch,float v,int r,int c,bool blk_unit) {
+                            const float yb=float(r),xb=float(c);
+                            if(r<r0-3||r>r0+th+2||c<c0-3||c>c0+tw+2||r<band_y0-3||r>band_y0+band_h+2)return;
+                            const float gate = (blk_unit || !mw_n) ? 1.0f :
+                                detail::clamp01(detail::sample(mw_n, hh, wh, yb * 0.5f, xb * 0.5f));
+                            if (gate <= 0.0f) return;
+
+                            const int ly0=std::clamp(r-rgb_in_y0,0,rgb_in_h-1);
+                            const int ly1=std::clamp(std::min(h-1,r+1)-rgb_in_y0,0,rgb_in_h-1);
+                            const int c1=std::min(w-1,c+1);
+                            const float* a=rgb_band_in.data()+size_t(ly0)*row_floats+ch;
+                            const float* b=rgb_band_in.data()+size_t(ly1)*row_floats+ch;
+                            const float v0=a[3*c],v1=a[3*c1],v2=b[3*c],v3=b[3*c1];
+                            const float p_min=std::min(std::min(v0,v1),std::min(v2,v3)),p_max=std::max(std::max(v0,v1),std::max(v2,v3));
+                            const float proj=1.f*(1.f*v0+0.f*v1)+0.f*(1.f*v2+0.f*v3);
+                            float v_proj=0.f;
+                            if(eval_gls_mode){
+                                const float* ca=cand_delta.data()+size_t(std::clamp(r-band_y0,0,band_h-1))*row_floats+ch;
+                                const float* cb=cand_delta.data()+size_t(std::clamp(std::min(h-1,r+1)-band_y0,0,band_h-1))*row_floats+ch;
+                                v_proj=1.f*(1.f*ca[3*c]+0.f*ca[3*c1])+0.f*(1.f*cb[3*c]+0.f*cb[3*c1]);
+                            }
+                            const float p_pos = std::max(0.0f, proj);
+                            const float fvar = std::max(1e-12f, rv_n + p_pos * (sh_n + noise.quad * p_pos));
+                            const float raw_res = v - proj;
+                            float w_rob = 1.0f;
+                            if (n > 0) {
+                                const float cr2 = (scale == 1) ? 9.0f : 64.0f;
+                                const float st_tol = 0.35f * std::max(0.0f, p_max - p_min);
+                                const float zr = (raw_res * raw_res) / (cr2 * fvar + st_tol * st_tol);
+                                w_rob = 1.0f / (1.0f + zr * zr);
+                            }
+                            const float iw = (gate * w_rob) / fvar;
+                            const float z2 = iw * raw_res * raw_res;
+                            const uint32_t q_tile = uint32_t(std::clamp(z2 * 256.0f, 0.0f, 4.0e8f));
+                            const uint32_t q_sub = uint32_t(std::clamp(z2 * 16.0f, 0.0f, 65535.0f));
+
+                            heraw_m5a::add_u64_u32(tp + 0, q_tile);
+                            tp[2] += 1u;
+                            const int sy_c = std::clamp(((r - r0) * 8) / std::max(1, th), 0, 7);
+                            const int sx_c = std::clamp(((c - c0) * 8) / std::max(1, tw), 0, 7);
+                            const int sb = (sy_c << 3) | sx_c;
+                            tp[6 + sb] += q_sub;
+                            tp[70 + sb] += 1u;
+
+                            const int oy_i = r;
+                            const int ox_i = c;
+                            const int own_tr = (oy_i <= 0) ? 0 : std::min(nr - 1, oy_i / tile);
+                            const int own_tc = (ox_i <= 0) ? 0 : std::min(nc - 1, ox_i / tile);
+                            if (own_tr == tr && own_tc == tc) {
+                                if (is_it0) {
+                                    heraw_m5a::add_u64_u32(tp + 3, q_tile);
+                                    tp[5] += 1u;
+                                }
+                                if (eval_gls_mode && !zero_gm_only) {
+                                    const float iw_gls = gate / std::max(fvar, std::max(raw_res * raw_res, v_proj * v_proj) * (1.0f / 64.0f));
+                                    const float siw = std::sqrt(std::max(0.0f, iw_gls));
+                                    const float tv = std::clamp(siw * v_proj, -128.0f, 128.0f);
+                                    const float tr_w = std::clamp(siw * raw_res, -128.0f, 128.0f);
+                                    const uint32_t dq_vv = uint32_t(std::llround(double(tv * tv) * 65536.0));
+                                    const int32_t dq_vr = int32_t(std::llround(double(tv * tr_w) * 65536.0));
+                                    const int32_t dq_uv = int32_t(std::llround(double(tv) * 65536.0));
+                                    const int32_t dq_ur = int32_t(std::llround(double(tr_w) * 65536.0));
+                                    uint32_t* sb_acc = sp_tile + std::size_t(sb) * heraw_m5a::kM5aSubAccStride;
+                                    heraw_m5a::add_u64_u32(sb_acc + 0, dq_vv);
+                                    heraw_m5a::add_i64_u32(sb_acc + 2, dq_vr);
+                                    heraw_m5a::add_i64_u32(sb_acc + 4, dq_uv);
+                                    heraw_m5a::add_i64_u32(sb_acc + 6, dq_ur);
+                                    sb_acc[8] += 1u;
+                                }
+                            }
+
+                            if (zero_gm_only) return;
+                            float res = raw_res;
+                            if (half_tau2 > 0.0f) res *= (res * res) / (res * res + half_tau2);
+                            const float w_tilde = std::clamp(iw * v_scale, 0.0f, 64.0f);
+                            const float gs_clamped = std::clamp(w_tilde * res, -16.0f, 16.0f);
+                            if(r<r0||r>=r0+th||c<c0||c>=c0+tw)return;
+                            const size_t pi=(size_t(r-band_y0)*w_out+c)*6;
+                            gm_i32[pi+ch]+=int32_t(std::lround(gs_clamped*(262144.f*q_scale)));
+                            gm_i32[pi+3+ch]+=int32_t(std::lround(w_tilde*(16384.f*q_scale)));
+                        };
+
+                        const bool native=scale==1 && opts.lca_r_k1==0.f && opts.lca_r_k2==0.f && opts.lca_b_k1==0.f &&
+                            opts.lca_b_k2==0.f && ois_r[0]==0.f && ois_r[1]==0.f && ois_b[0]==0.f && ois_b[1]==0.f;
                         auto accum_span = [&](int r, int c_beg, int c_end_excl, const uint8_t* rcfa, bool blk_unit) {
                             if (c_beg >= c_end_excl) return;
                             local_stat.candidate_samples += std::size_t(c_end_excl - c_beg);
                             const float* rrow = rframe + std::size_t(r) * w;
                             int cm = c_beg % 6;
                             int c = c_beg;
+#if defined(__aarch64__)
+                            if(scale==1){
+                                using F=float32x4_t;using V=int32x4_t;using U=uint32x4_t;
+                                const F one=vdupq_n_f32(1.f),zero=vdupq_n_f32(0.f);
+                                auto max0=[&](F a){return vmaxq_f32(zero,a);};
+                                const F clip_gate=vdupq_n_f32(1.e-12f),raw_tol=vdupq_n_f32(1.f/64.f);
+                                const int d4[4]={0,1,2,3};
+                                for(;c+4<=c_end_excl;c+=4){
+                                    float yy[4],xx[4];
+                                    if(const_shift||!py||!px){for(int l=0;l<4;l++){yy[l]=float(r)-(const_shift?shift_y:0.f);xx[l]=float(c+l)-(const_shift?shift_x:0.f);}}
+                                    else detail::inverse_flow4(py,px,hh,wh,float(r),float(c),yy,xx);
+                                    int chan[4];for(int l=0;l<4;l++){chan[l]=rcfa[cm];if(++cm==6)cm=0;}
+                                    auto original=[&]{for(int l=0;l<4;l++){float v=rrow[c+l];
+                                        if(all_valid||(std::isfinite(v)&&v<sat_n))accum_sample(chan[l],v,yy[l],xx[l],blk_unit);}};
+                                    const F rv=vld1q_f32(rrow+c);
+                                    if(!all_valid && (!vminvq_u32(vcltq_f32(rv,vdupq_n_f32(sat_n)))||vmaxvq_f32(vabsq_f32(rv))>FLT_MAX)){
+                                        original();continue;}
+                                    F ry=vld1q_f32(yy),rx=vld1q_f32(xx);
+                                    U inside=vcgeq_f32(ry,zero)&vcgeq_f32(rx,zero)&vcleq_f32(ry,vdupq_n_f32(h-1))&vcleq_f32(rx,vdupq_n_f32(w-1));
+                                    if(!vminvq_u32(inside)){original();continue;}
+                                    float gates[4];for(int l=0;l<4;l++)gates[l]=(blk_unit||!mw_n)?1.f:detail::clamp01(detail::sample(mw_n,hh,wh,yy[l]*.5f,xx[l]*.5f));
+                                    F gate=vld1q_f32(gates);
+                                    if(!native){float ya[4],xa[4];for(int l=0;l<4;l++){
+                                        ya[l]=yy[l];xa[l]=xx[l];const int ch=chan[l];if(ch==1)continue;
+                                        const float dy=yy[l]-cy_opt,dx=xx[l]-cx_opt;
+                                        const float rn=(dx*inv_ropt)*(dx*inv_ropt)+(dy*inv_ropt)*(dy*inv_ropt);
+                                        const float lc=ch==0?opts.lca_r_k1+opts.lca_r_k2*rn:opts.lca_b_k1+opts.lca_b_k2*rn;
+                                        ya[l]-=lc*dy+(ch==0?ois_r[0]:ois_b[0]);xa[l]-=lc*dx+(ch==0?ois_r[1]:ois_b[1]);
+                                    }ry=vld1q_f32(ya);rx=vld1q_f32(xa);}
+                                    // Interior packets own all four tent corners and share one tile's diagnostics.
+                                    U core=vcgeq_f32(ry,vdupq_n_f32(r0))&vcltq_f32(ry,vdupq_n_f32(r0+th-1))&
+                                        vcgeq_f32(rx,vdupq_n_f32(c0))&vcltq_f32(rx,vdupq_n_f32(c0+tw-1))&vcgtq_f32(gate,zero);
+                                    if(!vminvq_u32(core)){original();continue;}
+                                    const V y=vcvtq_s32_f32(ry),x=vcvtq_s32_f32(rx);
+                                    const F ty=ry-vcvtq_f32_s32(y),tx=rx-vcvtq_f32_s32(x),wy=one-ty,wx=one-tx;
+                                    const size_t row=std::size_t(w_out)*3;size_t base[4],gidx[4];int sub[4];
+                                    for(int l=0;l<4;l++){base[l]=size_t(y[l]-band_y0)*row+size_t(x[l])*3+chan[l];
+                                        gidx[l]=(size_t(y[l]-band_y0)*w_out+x[l])*6+chan[l];
+                                        sub[l]=(((y[l]-r0)*8/th)<<3)|((x[l]-c0)*8/tw);}
+                                    const float *rp=rgb_band_in.data()+size_t(band_y0-rgb_in_y0)*row;
+                                    auto gather=[&](const float* p,int off){return F{p[base[0]+off],p[base[1]+off],p[base[2]+off],p[base[3]+off]};};
+                                    auto interp=[&](F a,F b,F d,F e){return vfmaq_f32(ty*vfmaq_f32(tx*e,wx,d),wy,vfmaq_f32(tx*b,wx,a));};
+                                    const F a=gather(rp,0),b=gather(rp,3),d=gather(rp,int(row)),e=gather(rp,int(row)+3);
+                                    const F proj=interp(a,b,d,e);
+                                    const F span=vmaxq_f32(vmaxq_f32(a,b),vmaxq_f32(d,e))-vminq_f32(vminq_f32(a,b),vminq_f32(d,e));
+                                    const F v=max0(proj),fvar=vmaxq_f32(clip_gate,vfmaq_f32(vdupq_n_f32(rv_n),v,vfmaq_n_f32(vdupq_n_f32(sh_n),v,noise.quad)));
+                                    const F rr=rv-proj,rr2=rr*rr,st=.35f*max0(span);
+                                    const F zr=rr2/vfmaq_n_f32(st*st,fvar,9.f);
+                                    const F weight=n?one/vfmaq_f32(one,zr,zr):one;
+                                    const F iw=(gate*weight)/fvar,zz=(iw*rr)*rr;
+                                    const U qt=vcvtq_u32_f32(vminq_f32(vdupq_n_f32(4.e8f),max0(zz*256.f)));
+                                    const U qs=vcvtq_u32_f32(vminq_f32(vdupq_n_f32(65535.f),max0(zz*16.f)));
+                                    for(int l:d4){heraw_m5a::add_u64_u32(tp,qt[l]);++tp[2];tp[6+sub[l]]+=qs[l];++tp[70+sub[l]];
+                                        if(is_it0){heraw_m5a::add_u64_u32(tp+3,qt[l]);++tp[5];}}
+                                    if(zero_gm_only)continue;
+                                    if(eval_gls_mode){
+                                        const float* cp=cand_delta.data();const F vp=interp(gather(cp,0),gather(cp,3),gather(cp,int(row)),gather(cp,int(row)+3));
+                                        const F siw=vsqrtq_f32(max0(gate/vmaxq_f32(fvar,vmaxq_f32(rr2,vp*vp)*raw_tol)));
+                                        auto lim=[](F z){return vmaxq_f32(vdupq_n_f32(-128.f),vminq_f32(vdupq_n_f32(128.f),z));};
+                                        const F tv=lim(siw*vp),tr=lim(siw*rr);const V vv=vcvtaq_s32_f32((tv*tv)*65536.f),vr=vcvtaq_s32_f32((tv*tr)*65536.f);
+                                        const V uv=vcvtaq_s32_f32(tv*65536.f),ur=vcvtaq_s32_f32(tr*65536.f);
+                                        for(int l:d4){uint32_t* ac=sp_tile+size_t(sub[l])*heraw_m5a::kM5aSubAccStride;
+                                            heraw_m5a::add_u64_u32(ac,vv[l]);heraw_m5a::add_i64_u32(ac+2,vr[l]);heraw_m5a::add_i64_u32(ac+4,uv[l]);
+                                            heraw_m5a::add_i64_u32(ac+6,ur[l]);++ac[8];}
+                                    }
+                                    const F wtil=vminq_f32(vdupq_n_f32(64.f),max0(iw*v_scale));
+                                    const F res=half_tau2>0.f?rr*(rr2/vfmaq_f32(vdupq_n_f32(half_tau2),rr,rr)):rr;
+                                    const F g=vminq_f32(vdupq_n_f32(16.f),vmaxq_f32(vdupq_n_f32(-16.f),wtil*res));
+                                    for(int k=0;k<4;k++){
+                                        const F wk=(k&2?ty:wy)*(k&1?tx:wx);
+                                        const V dg=vcvtaq_s32_f32((wk*g)*(262144.f*q_scale)),dm=vcvtaq_s32_f32((wk*wtil)*(16384.f*q_scale));
+                                        const size_t off=size_t((k&2)?w_out:0)*6+size_t(k&1)*6;
+                                        for(int l:d4){gm_i32[gidx[l]+off]+=dg[l];gm_i32[gidx[l]+off+3]+=dm[l];}
+                                    }
+                                }
+                            }
+
+#endif
+                            if(native){
+                                const int hy=std::min(r/2,hh-1),hy1=std::min(hy+1,hh-1);
+                                for(;c<c_end_excl;){
+                                    const int last=std::min(c+16,c_end_excl);bool stationary=const_shift && shift_y==0.f && shift_x==0.f;
+                                    if(!const_shift&&py&&px){
+                                        uint32_t bits=0;const int j1=std::min(wh-1,(last-1)/2+1);
+                                        for(int j=std::min(wh-1,c/2);j<=j1;++j)for(int y:{hy,hy1}){
+                                            size_t i=size_t(y)*wh+j;
+                                            bits|=std::bit_cast<uint32_t>(py[i])|std::bit_cast<uint32_t>(px[i]);
+                                        }
+                                        stationary=(bits<<1)==0;
+                                    }
+                                    if(stationary){
+                                        for(;c<last;++c){int ch=rcfa[cm];if(++cm==6)cm=0;float v=rrow[c];
+                                            if(all_valid||(std::isfinite(v)&&v<sat_n))native_sample(ch,v,r,c,blk_unit);}
+                                    }else break;
+                                }
+                                if(c==c_end_excl)return;
+                            }
                             if (const_shift) {
                                 const float ry = float(r) - shift_y;
                                 if (ry < 0.0f || ry > float(h - 1)) return;
@@ -6445,6 +6651,22 @@ inline StageStats unified_forward_gls(
             };
 
             const int b_tiles = nr_band * nc;
+            std::vector<float> chi_field,alpha_field;
+            if(!propose_only){
+                chi_field.resize(b_tiles);alpha_field.resize(b_tiles);bool active=false;
+                for(int k=0;k<b_tiles;++k){
+                    chi_field[k]=eval_tile_chi2(k/nc,k%nc);
+                    alpha_field[k]=chi_field[k]>0.5f*tau_morozov ? eval_tile_alpha(k/nc,k%nc) : 0.f;
+                    active|=alpha_field[k]!=0.f;
+                }
+                // All interpolation weights are nonnegative and all four original alphas are 0.
+                // Copy this band; the Jacobian and diagnostic pass still run normally.
+                if(!active){
+                    std::copy_n(rgb_band_in.data()+std::size_t(band_y0-rgb_in_y0)*row_floats,
+                                std::size_t(band_h)*row_floats,dst_buf);
+                    out_chg=0;out_rms_sq=0.;return;
+                }
+            }
             std::vector<double> t_rms(b_tiles, 0.0);
             std::vector<std::size_t> t_chg(b_tiles, 0);
             detail::run(b_tiles, execution, [&](int f, int l) {
@@ -6492,7 +6714,7 @@ inline StageStats unified_forward_gls(
                                 const int tc0 = std::clamp(int(std::floor(tfx)), 0, nc - 1);
                                 const int tc1 = std::clamp(tc0 + 1, 0, nc - 1);
                                 const float wx_t = detail::clamp01(tfx - float(tc0));
-                                const float c_ref = eval_tile_chi2(tr_loc, tc);
+                                const float c_ref = chi_field[tr_loc*nc+tc];
                                 const int trs[4] = {tr0, tr0, tr1, tr1};
                                 const int tcs[4] = {tc0, tc1, tc0, tc1};
                                 const float wbs[4] = {(1.0f - wy_t) * (1.0f - wx_t), (1.0f - wy_t) * wx_t,
@@ -6500,10 +6722,10 @@ inline StageStats unified_forward_gls(
                                 float num_a = 0.0f, den_a = 0.0f;
                                 for (int q = 0; q < 4; ++q) {
                                     if (wbs[q] <= 0.0f) continue;
-                                    const float c_q = eval_tile_chi2(trs[q], tcs[q]);
+                                    const float c_q = chi_field[trs[q]*nc+tcs[q]];
                                     const float dc_q = c_q - c_ref;
                                     const float w_compat = 1.0f / (1.0f + (dc_q * dc_q) / std::max(1.0f, c_ref * c_ref));
-                                    const float a_q = (c_q > 0.5f * tau_morozov) ? eval_tile_alpha(trs[q], tcs[q]) : 0.0f;
+                                    const float a_q = alpha_field[trs[q]*nc+tcs[q]];
                                     num_a += wbs[q] * w_compat * a_q;
                                     den_a += wbs[q] * w_compat;
                                 }
@@ -6847,7 +7069,7 @@ inline StageStats unified_forward_gls(
         std::vector<double> band_rms(n_bands, 0.0);
         std::vector<std::size_t> band_chg(n_bands, 0);
         detail::run(n_bands, execution, [&](int b0, int b1) {
-            std::vector<float> buf_m, buf_c, buf_p;
+            std::vector<float> buf_m, buf_c, buf_p,drs(w_out),dbs(w_out);
             buf_m.resize(std::size_t(w_out) * 3);
             buf_c.resize(std::size_t(w_out) * 3);
             buf_p.resize(std::size_t(w_out) * 3);
@@ -6866,7 +7088,47 @@ inline StageStats unified_forward_gls(
                     }
                     float* dst_row = rgb + std::size_t(r) * row_floats;
                     const float* fc_row = opts.fisher_comp ? (opts.fisher_comp + std::size_t(r) * w_out) : nullptr;
+                    std::fill_n(drs.data(),w_out,0.f);std::fill_n(dbs.data(),w_out,0.f);
                     for (int c = 0; c < w_out; ++c) {
+#if defined(__aarch64__)
+// Four independent neighbouring Jacobians. All 9 samples and colour components
+// are added in the reference order. The final double sums are scalar and ordered.
+if(c>=1&&c+4<w_out){
+    using V=float32x4_t;auto spl=[](float a){return vdupq_n_f32(a);};
+    auto vmax=[](V a,V b){return vbslq_f32(vcgtq_f32(b,a),b,a);};
+    auto vmin=[](V a,V b){return vbslq_f32(vcltq_f32(b,a),b,a);};
+    const V z{},one=spl(1.f);V fc=fc_row?vmin(one,vmax(z,vld1q_f32(fc_row+c))):spl(.5f);
+    uint32x4_t valid=vcgtq_f32(fc,spl(.02f));
+    if(vmaxvq_u32(valid)==0){c+=3;continue;}
+    const float* rw[]={buf_m.data(),buf_c.data(),buf_p.data()};float32x4x3_t pix[9];V mr{},mg{},mb{};
+    int id=0;for(int j=0;j<3;j++)for(int k=-1;k<=1;k++){
+        auto p=vld3q_f32(rw[j]+3*(c+k));pix[id++]=p;
+        mr+=p.val[0];mg+=p.val[1];mb+=p.val[2];
+    }
+    mr*=(1.f/9.f);mg*=(1.f/9.f);mb*=(1.f/9.f);
+    V vg{},vr_s{},vb_s{},crg{},cbg{};
+    for(int j=0;j<9;j++){V dr=pix[j].val[0]-mr,dg=pix[j].val[1]-mg,db=pix[j].val[2]-mb;
+        vg+=dg*dg;vr_s+=dr*dr;vb_s+=db*db;crg+=dr*dg;cbg+=db*dg;}
+    V xx{},xy{},yy{};for(int k=0;k<3;k++){V gx=.5f*(pix[5].val[k]-pix[3].val[k]),gy=.5f*(pix[7].val[k]-pix[1].val[k]);
+        xx+=gx*gx;xy+=gx*gy;yy+=gy*gy;}
+    V df=xx-yy,ds=vsqrtq_f32(vmax(z,df*df+4.f*xy*xy));
+    V sig=vmax(z,.5f*((xx+yy)-ds)),m=vmax(z,mg);
+    V nv=vmax(spl(1e-12f),noise.read_variance+noise.shot*m+noise.quad*m*m);
+    valid=vandq_u32(valid,vorrq_u32(vcgtq_f32(sig,spl(1e-18f)),vcgtq_f32(vg,spl(1e-18f))));
+    const V sr=crg/(vg+.5f*nv+1e-18f),sb=cbg/(vg+.5f*nv+1e-18f);
+    const V vr=vmax(z,(vr_s-sr*crg)*(1.f/8.f)),vb=vmax(z,(vb_s-sb*cbg)*(1.f/8.f));
+    const V iso=vbslq_f32(vcleq_f32(vg,3.f*nv),spl(1.5f),spl(3.f)),wnr=(iso*nv)/(vr+iso*nv+1e-20f),wnb=(iso*nv)/(vb+iso*nv+1e-20f);
+    const V dg0=pix[4].val[1]-mg,rr=pix[4].val[0]-(mr+sr*dg0),rb=pix[4].val[2]-(mb+sb*dg0);
+    const V ratio=sig/(sig+vmax(spl(1e-18f),2.f*nv)),t=vmin(one,vmax(z,(fc-.12f)*(1.f/.38f)));
+    const V eff=fc*t*t*(3.f-2.f*t),pull=eff*opts.jacobian_prox_strength*ratio;
+    const V dr=-(pull*wnr)*rr,db=-(pull*wnb)*rb;
+    float32x4x3_t out=pix[4];out.val[0]=vbslq_f32(valid,pix[4].val[0]+dr,out.val[0]);
+    out.val[2]=vbslq_f32(valid,pix[4].val[2]+db,out.val[2]);vst3q_f32(dst_row+3*c,out);
+    vst1q_f32(drs.data()+c,vbslq_f32(valid,dr,z));vst1q_f32(dbs.data()+c,vbslq_f32(valid,db,z));
+    c+=3;continue;
+}
+
+#endif
                         const float fc = fc_row ? detail::clamp01(fc_row[c]) : 0.5f;
                         if (fc <= 0.02f) continue;
                         const int xm = std::max(0, c - 1), xp = std::min(w_out - 1, c + 1);
@@ -6926,8 +7188,11 @@ inline StageStats unified_forward_gls(
                         const float db = -(pull * w_nb) * res_b;
                         dst_row[c * 3 + 0] = p0[0] + dr;
                         dst_row[c * 3 + 2] = p0[2] + db;
-                        l_rms += double(dr) * dr + double(db) * db;
-                        if (dr != 0.0f || db != 0.0f) ++l_chg;
+                        drs[c]=dr;dbs[c]=db;
+                    }
+                    for(int c=0;c<w_out;c++){
+                        const float dr=drs[c],db=dbs[c];l_rms+=double(dr)*dr+double(db)*db;
+                        l_chg+=dr!=0.f||db!=0.f;
                     }
                     std::swap(buf_m, buf_c);
                     std::swap(buf_c, buf_p);

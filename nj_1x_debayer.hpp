@@ -1412,6 +1412,67 @@ inline size_t confirm_integer_or_colour_burst(
     // Scale-free same-CFA exact integer lock helper: returns true & (out_ky, out_kx) when a single integer shift
     // reduces raw same-CFA MSE by >40x over runner-up AND exhibits pure Gaussian noise tail (q99/q50 <= 19.5).
     auto exact_same_cfa_shift = [&](const P& wa, const P& wb, int max_r, int& out_ky, int& out_kx) -> bool {
+// H4 accepts only MSE(best) < .025 * MSE(second). Two complete admissible
+// candidates upper-bound the second. A positive partial sum / maximum count
+// lower-bounds every possible winner, independent of the Gaussian-tail test.
+if (cfa_per==2 && max_r>=2) {
+    auto range = [&](int ky, int kx) {
+        return std::array<int,4>{std::max(6,6-ky),std::min(wh-6,wh-6-ky),
+                                 std::max(6,6-kx),std::min(ww-6,ww-6-kx)};
+    };
+    auto mse = [&](int kx) -> double {
+        const auto p=range(0,kx);
+        double sum=0.;int cnt=0;
+        for(int y=p[0];y<p[1];++y){
+            const float* a=wa.data()+size_t(y)*ww;const float* b=wb.data()+size_t(y)*ww+kx;
+            for(int x=p[2];x<p[3];++x){
+                const double a0=a[x],b0=b[x];
+                if(a0>-.05 && a0<.95 && b0>-.05 && b0<.95){
+                    const double e=a0-b0;sum+=e*e;++cnt;
+                }
+            }
+        }
+        return cnt>=128 ? sum/double(cnt) : -1.;
+    };
+    const double m0=mse(0),m1=mse(2);
+    if(m0>=0. && m1>=0.) {
+        // At most 256^2 binary64 additions of nonnegative squares, each < 1.
+        // The 1/32 cutoff leaves >20% slack around the frozen 1/40 decision.
+        const double cut=std::max(m0,m1)*(1./32.);
+        bool rejected=true;
+        for(int ky=-max_r;ky<=max_r && rejected;++ky)for(int kx=-max_r;kx<=max_r && rejected;++kx){
+            if(ky==0 && (kx==0 || kx==2)){
+                if(!((kx==0?m0:m1)>cut))rejected=false;
+                continue;
+            }
+            int bits[2]{};
+            for(int y=0;y<2;++y)for(int x=0;x<2;++x)
+                if(cfa6x6[y][x]==cfa6x6[(y+ky+16)&1][(x+kx+16)&1])bits[y]|=1<<x;
+            if((bits[0]|bits[1])==0)continue;
+            const auto p=range(ky,kx);
+            const int maxcnt=(p[1]-p[0])*(p[3]-p[2]);
+            const double limit=cut*maxcnt;
+            double sum=0.;int cnt=0;
+            for(int y=p[0];y<p[1] && sum<=limit;++y){
+                const int rowmask=bits[y&1];
+                if(!rowmask)continue;
+                const int begin=p[2]+(!(rowmask&(1<<(p[2]&1)))?1:0);
+                const int step=(rowmask==3)?1:2;
+                const float* a=wa.data()+size_t(y)*ww;
+                const float* b=wb.data()+ptrdiff_t(y+ky)*ww+kx;
+                for(int x=begin;x<p[3];x+=step){
+                    const double a0=a[x],b0=b[x];
+                    if(a0>-.05 && a0<.95 && b0>-.05 && b0<.95){
+                        const double e=a0-b0;sum+=e*e;++cnt;
+                    }
+                }
+            }
+            if(sum<=limit && cnt>=128)rejected=false;
+        }
+        if(rejected)return false;
+    }
+}
+
         struct Cand { double mse; double tail; int ky, kx; };
         std::vector<Cand> cs;
         std::vector<double> d2v;

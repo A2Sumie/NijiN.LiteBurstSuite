@@ -1,3 +1,5 @@
+#include <cfloat>
+#include <arm_neon.h>
 #pragma once
 #include <limits>
 #include "nj_native_colour.hpp"
@@ -146,7 +148,7 @@ inline void refine(float* rgb,int H,int W,const uint8_t (&cfa)[6][6],const std::
     const int eff_nt=std::min<int>(std::max(1,n_threads),int(tiles.size()));
     if(eff_nt<=1){worker();}
     else{
-        std::vector<std::thread> pool;pool.reserve(eff_nt-1);
+        std::vector<hqp::Thread> pool;pool.reserve(eff_nt-1);
         for(int t=1;t<eff_nt;++t)pool.emplace_back(worker);
         worker();
         for(auto& th:pool)th.join();
@@ -177,6 +179,11 @@ struct HalfFold {
     explicit HalfFold(size_t n) : q{P(n, 0.f), P(n, 0.f)}, g(n, 0.f), var(n, 0.f), vg(n, 0.f), mass(n, 0.f) {}
 };
 
+struct FoldPrepared{
+    P g,weight,sloc,ev,eg;std::array<P,5> den;std::array<P,4> den2,km;
+    bool present=false,any=false;
+};
+struct FoldBank { HalfFold a{0},b{0}; FoldPrepared ready; };
 inline Estimate measured(
     const P& src, int H, int W, double y, double x, int colour,
     const Taps& taps, const std::vector<float>& gauss, int rad,
@@ -230,17 +237,6 @@ inline Estimate measured(
     return {v, variance, true};
 }
 
-inline P wblur(const P& src, const P& w, const P& den, int h, int w_px, double sig, nj_col::WorkerWorkspace& ws) {
-    if (sig <= 1e-6) return src;
-    P prod(src.size());
-    for (size_t i = 0; i < src.size(); ++i) prod[i] = src[i] * w[i];
-    P out = nj_col::smooth(prod, h, w_px, sig, ws);
-    for (size_t i = 0; i < out.size(); ++i) {
-        out[i] = (den[i] > 1e-8f) ? (out[i] / den[i]) : 0.0f;
-    }
-    return out;
-}
-
 template <typename ParallelFn>
 inline void run_rows(int rows, int nt, ParallelFn&& fn) {
     if (rows <= 0) return;
@@ -249,16 +245,324 @@ inline void run_rows(int rows, int nt, ParallelFn&& fn) {
         fn(0, rows);
         return;
     }
-    std::vector<std::thread> pool;
-    pool.reserve(size_t(eff_nt - 1));
-    for (int t = 1; t < eff_nt; ++t) {
-        const int r0 = (rows * t) / eff_nt;
-        const int r1 = (rows * (t + 1)) / eff_nt;
-        pool.emplace_back([r0, r1, &fn]() { fn(r0, r1); });
-    }
-    fn(0, rows / eff_nt);
-    for (auto& th : pool) th.join();
+    const int block=std::max(1,rows/(eff_nt*12));
+    std::atomic<int> next{0};
+    auto worker=[&]{for(int r;(r=next.fetch_add(block,std::memory_order_relaxed))<rows;)fn(r,std::min(rows,r+block));};
+    std::vector<hqp::Joining> pool;pool.reserve(eff_nt-1);
+    for(int t=1;t<eff_nt;++t)pool.emplace_back(worker);
+    worker();
 }
+extern "C" bool resident_band_gauss(const float*,float*,int,int,const float*,int);
+inline void smooth_flat_into(const float* src,float* dst,int h,int w,double s,nj_col::WorkerWorkspace& ws,int nt) {
+    if(h<=0||w<=0)return;
+    const int r=int(std::ceil(3*s));
+    ws.kd.resize(size_t(2*r+1));double sum=0;
+    for(int j=-r;j<=r;++j)sum+=ws.kd[size_t(j+r)]=std::exp(-.5*j*j/(s*s));
+    ws.kf.resize(size_t(r+1));
+    for(int d=0;d<=r;++d)ws.kf[size_t(d)]=float(ws.kd[size_t(r+d)]/sum);
+    
+    if(nt>=4 && resident_band_gauss(src,dst,h,w,ws.kf.data(),r))return;
+    ws.tmp.resize(size_t(h)*size_t(w));
+    const float* __restrict kfp=ws.kf.data();
+    const float z0=kfp[0];
+    run_rows(h,nt,[&](int lo,int hi){
+    std::vector<float> row(size_t(w+2*r));
+    for(int y=lo;y<hi;y++){
+        const size_t base=size_t(y)*size_t(w);
+        const float* src_row=src+base;
+        float* rowp=row.data();
+        for(int i=0;i<r;i++)rowp[size_t(i)]=src_row[size_t(nj_col::mirror(i-r,w))];
+        std::copy_n(src_row,size_t(w),rowp+r);
+        for(int i=0;i<r;i++)rowp[size_t(r+w+i)]=src_row[size_t(nj_col::mirror(w+i,w))];
+        float* __restrict out_row=ws.tmp.data()+base;
+        int x=0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        for(;x+16<=w;x+=16){
+            const float* c0=rowp+(r+x);
+            float32x4_t a0=vmulq_n_f32(vld1q_f32(c0),z0);
+            float32x4_t a1=vmulq_n_f32(vld1q_f32(c0+4),z0);
+            float32x4_t a2=vmulq_n_f32(vld1q_f32(c0+8),z0);
+            float32x4_t a3=vmulq_n_f32(vld1q_f32(c0+12),z0);
+            for(int d=1;d<=r;d++){
+                const float zd=kfp[d];
+                const float* rm=c0-d;
+                const float* rp=c0+d;
+                a0=vfmaq_n_f32(a0,vaddq_f32(vld1q_f32(rm),vld1q_f32(rp)),zd);
+                a1=vfmaq_n_f32(a1,vaddq_f32(vld1q_f32(rm+4),vld1q_f32(rp+4)),zd);
+                a2=vfmaq_n_f32(a2,vaddq_f32(vld1q_f32(rm+8),vld1q_f32(rp+8)),zd);
+                a3=vfmaq_n_f32(a3,vaddq_f32(vld1q_f32(rm+12),vld1q_f32(rp+12)),zd);
+            }
+            vst1q_f32(out_row+x,a0);
+            vst1q_f32(out_row+x+4,a1);
+            vst1q_f32(out_row+x+8,a2);
+            vst1q_f32(out_row+x+12,a3);
+        }
+        for(;x+4<=w;x+=4){
+            const float* c0=rowp+(r+x);
+            float32x4_t a0=vmulq_n_f32(vld1q_f32(c0),z0);
+            for(int d=1;d<=r;d++){
+                a0=vfmaq_n_f32(a0,vaddq_f32(vld1q_f32(c0-d),vld1q_f32(c0+d)),kfp[d]);
+            }
+            vst1q_f32(out_row+x,a0);
+        }
+#else
+        for(;x+16<=w;x+=16){
+            const float* c0=rowp+(r+x);
+            float a[16];
+            for(int k=0;k<16;++k)a[k]=z0*c0[k];
+            for(int d=1;d<=r;++d){
+                const float zd=kfp[d];
+                const float* rm=c0-d;
+                const float* rp=c0+d;
+                for(int k=0;k<16;++k)a[k]+=zd*(rm[k]+rp[k]);
+            }
+            std::copy_n(a,16,out_row+x);
+        }
+#endif
+        for(;x<w;x++){
+            float acc=z0*rowp[r+x];
+            for(int d=1;d<=r;d++)acc+=kfp[d]*(rowp[r+x-d]+rowp[r+x+d]);
+            out_row[x]=acc;
+        }
+    }
+    });
+    const float* __restrict tmpp=ws.tmp.data();
+    run_rows(h,nt,[&](int lo,int hi){
+    std::vector<const float*> pm_rows(size_t(r+1)),pp_rows(size_t(r+1));
+    for(int y=lo;y<hi;y++){
+        const float* p0=tmpp+size_t(y)*size_t(w);
+        for(int d=1;d<=r;d++){
+            pm_rows[size_t(d)]=tmpp+size_t(nj_col::mirror(y-d,h))*size_t(w);
+            pp_rows[size_t(d)]=tmpp+size_t(nj_col::mirror(y+d,h))*size_t(w);
+        }
+        float* __restrict out_row=dst+size_t(y)*size_t(w);
+        int x=0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        for(;x+16<=w;x+=16){
+            float32x4_t a0=vmulq_n_f32(vld1q_f32(p0+x),z0);
+            float32x4_t a1=vmulq_n_f32(vld1q_f32(p0+x+4),z0);
+            float32x4_t a2=vmulq_n_f32(vld1q_f32(p0+x+8),z0);
+            float32x4_t a3=vmulq_n_f32(vld1q_f32(p0+x+12),z0);
+            for(int d=1;d<=r;d++){
+                const float zd=kfp[d];
+                const float* pm=pm_rows[size_t(d)]+x;
+                const float* pp=pp_rows[size_t(d)]+x;
+                a0=vfmaq_n_f32(a0,vaddq_f32(vld1q_f32(pm),vld1q_f32(pp)),zd);
+                a1=vfmaq_n_f32(a1,vaddq_f32(vld1q_f32(pm+4),vld1q_f32(pp+4)),zd);
+                a2=vfmaq_n_f32(a2,vaddq_f32(vld1q_f32(pm+8),vld1q_f32(pp+8)),zd);
+                a3=vfmaq_n_f32(a3,vaddq_f32(vld1q_f32(pm+12),vld1q_f32(pp+12)),zd);
+            }
+            vst1q_f32(out_row+x,a0);
+            vst1q_f32(out_row+x+4,a1);
+            vst1q_f32(out_row+x+8,a2);
+            vst1q_f32(out_row+x+12,a3);
+        }
+        for(;x+4<=w;x+=4){
+            float32x4_t a0=vmulq_n_f32(vld1q_f32(p0+x),z0);
+            for(int d=1;d<=r;d++){
+                a0=vfmaq_n_f32(a0,vaddq_f32(vld1q_f32(pm_rows[size_t(d)]+x),vld1q_f32(pp_rows[size_t(d)]+x)),kfp[d]);
+            }
+            vst1q_f32(out_row+x,a0);
+        }
+#else
+        for(;x+16<=w;x+=16){
+            float a[16];
+            for(int k=0;k<16;++k)a[k]=z0*p0[x+k];
+            for(int d=1;d<=r;++d){
+                const float zd=kfp[d];
+                const float* pm=pm_rows[size_t(d)]+x;
+                const float* pp=pp_rows[size_t(d)]+x;
+                for(int k=0;k<16;++k)a[k]+=zd*(pm[k]+pp[k]);
+            }
+            std::copy_n(a,16,out_row+x);
+        }
+#endif
+        for(;x<w;x++){
+            float acc=z0*p0[x];
+            for(int d=1;d<=r;d++)acc+=kfp[d]*(pm_rows[size_t(d)][x]+pp_rows[size_t(d)][x]);
+            out_row[x]=acc;
+        }
+    }
+    });
+}
+inline P flat_smooth(const P& in,int h,int w,double s,nj_col::WorkerWorkspace& ws,int nt) {
+    P out(in.size());smooth_flat_into(in.data(),out.data(),h,w,s,ws,nt);return out;
+}
+
+inline P wblur(const P& src, const P& w, const P& den, int h, int w_px, double sig, nj_col::WorkerWorkspace& ws,int nt) {
+    if (sig <= 1e-6) return src;
+    P prod(src.size());
+    for (size_t i = 0; i < src.size(); ++i) prod[i] = src[i] * w[i];
+    P out = flat_smooth(prod, h, w_px, sig, ws, nt);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = (den[i] > 1e-8f) ? (out[i] / den[i]) : 0.0f;
+    }
+    return out;
+}
+
+struct UnitMap{
+    static constexpr int X=32,Y=8;
+    int nr,nc;std::vector<int> pref;
+    UnitMap(const P& w,int h,int width):nr((h+Y-1)/Y),nc((width+X-1)/X),pref(size_t(nr+1)*(nc+1),0){
+        for(int y=0;y<nr;++y)for(int x=0;x<nc;++x){
+            uint32_t diff=0;for(int i=y*Y;i<std::min(h,(y+1)*Y);++i){
+                const auto* p=w.data()+size_t(i)*width;
+                for(int j=x*X;j<std::min(width,(x+1)*X);++j)diff|=std::bit_cast<uint32_t>(p[j])^0x3f800000u;
+            }
+            const size_t b=size_t(y)*(nc+1)+x;pref[b+nc+2]=(diff!=0)+pref[b+1]+pref[b+nc+1]-pref[b];
+        }
+    }
+    bool flat(int ya,int xa,int yb,int xb)const{
+        const int y=std::max(0,ya)/Y,x=std::max(0,xa)/X;
+        const int ey=std::min(nr,(yb+Y-1)/Y),ex=std::min(nc,(xb+X-1)/X);const int w=nc+1;
+        return pref[size_t(ey)*w+ex]+pref[size_t(y)*w+x]==pref[size_t(ey)*w+x]+pref[size_t(y)*w+ex];
+    }
+    P smooth(const P& w,int h,int width,double sigma,nj_col::WorkerWorkspace& ws,int nt){
+        const int r=int(std::ceil(3*sigma));
+        // The reference compiles the final 1–3 scalar columns separately from
+        // its explicit NEON FMA loop. Retain that entire path for mixed widths.
+        if((width&3)||h<2*r+1||width<2*r+1||2*pref.back()>nr*nc)return flat_smooth(w,h,width,sigma,ws,nt);
+        std::vector<double> raw(2*r+1);double sum=0.;
+        for(int k=-r;k<=r;k++)sum+=raw[r+k]=std::exp(-.5*k*k/(sigma*sigma));
+        P ker(r+1);for(int k=0;k<=r;k++)ker[k]=float(raw[r+k]/sum);
+        auto constant=[&](float in){float a=ker[0]*in;for(int d=1;d<=r;++d)a=std::fma(ker[d],in+in,a);return a;};
+        float a0=constant(1.f),b0=constant(a0);P out(w.size(),b0);
+        if(!pref.back())return out;
+        P mid(w.size(),a0);
+        run_rows(h,nt,[&](int lo,int hi){for(int y=lo;y<hi;y++){
+            const float* row=w.data()+size_t(y)*width;float* to=mid.data()+size_t(y)*width;
+            for(int l=0;l<width;l+=X){
+                const int end=std::min(width,l+X);if(flat(y,l-r,y+1,end+r))continue;
+                for(int x=l;x<end;++x){float a=ker[0]*row[x];
+                    if(x>=r&&x+r<width){for(int d=1;d<=r;d++)a=std::fma(ker[d],row[x-d]+row[x+d],a);}
+                    else for(int d=1;d<=r;d++)a=std::fma(ker[d],row[nj_col::mirror(x-d,width)]+row[nj_col::mirror(x+d,width)],a);
+                    to[x]=a;
+                }
+            }
+        }});
+        run_rows(h,nt,[&](int lo,int hi){
+            std::vector<const float*> left(r+1),right(r+1);
+            for(int y=lo;y<hi;y++){const float* row=mid.data()+size_t(y)*width;float* to=out.data()+size_t(y)*width;
+                for(int d=1;d<=r;d++){left[d]=mid.data()+size_t(nj_col::mirror(y-d,h))*width;right[d]=mid.data()+size_t(nj_col::mirror(y+d,h))*width;}
+                for(int l=0;l<width;l+=X){const int end=std::min(width,l+X);
+                    if(flat(y-r,l-r,y+r+1,end+r))continue;
+                    for(int x=l;x<end;x++){
+                        float a=ker[0]*row[x];for(int d=1;d<=r;d++)a=std::fma(ker[d],left[d][x]+right[d][x],a);
+                        to[x]=a;
+                    }
+                }
+            }
+        });return out;
+    }
+};
+
+struct RegressionGeometry {
+    struct Coef { int offset; double k,ku,kt; };
+    double sy=2.,sx=2.,sw=0.,mx=0.,my=0.,xx=0.,xy=0.,yy=0.,det=0.,lever=0.;
+    bool ready=false;
+    std::vector<Coef> coef;
+};
+inline Estimate measured_cached(const P& src,int H,int W,double y,double x,int colour,
+    const Taps& taps,const std::vector<float>& gauss,int rad,double readvar,double shot,double sat,
+    RegressionGeometry* cache) {
+    auto orig=[&]{return measured(src,H,W,y,x,colour,taps,gauss,rad,readvar,shot,sat);};
+    if(!(x>=double(rad+1) && y>=double(rad+1) && x<double(W-rad-1) && y<double(H-rad-1)))return orig();
+    const int cy=int(std::floor(y+.5)),cx=int(std::floor(x+.5)),ph=(cy%6)*6+cx%6;
+    const double sy=y-double(cy),sx=x-double(cx);
+    auto& p=cache[ph*3+colour];
+    if(sx!=p.sx || sy!=p.sy){p.sx=sx;p.sy=sy;p.ready=false;return orig();}
+    if(!p.ready){
+        const int nk=2*rad+1;
+        const float* ky=gauss.data()+std::clamp(int(std::lround((sy+.5)*64.)),0,64)*nk+rad;
+        const float* kx=gauss.data()+std::clamp(int(std::lround((sx+.5)*64.)),0,64)*nk+rad;
+        double sw=0.,xx=0.,xy=0.,yy=0.,mx=0.,my=0.;
+        p.coef.clear();p.coef.reserve(taps[ph][colour].size());
+        for(const auto& d:taps[ph][colour]){
+            const double k=double(ky[d.dy])*double(kx[d.dx]);
+            const double u=double(d.dx)-sx,t=double(d.dy)-sy;
+            p.coef.push_back({d.dy*W+d.dx,k,k*u,k*t});
+            sw+=k;mx+=k*u;my+=k*t;xx+=k*u*u;xy+=k*u*t;yy+=k*t*t;
+        }
+        if(!(sw>0.))return orig();
+        mx/=sw;my/=sw;xx=xx/sw-mx*mx;xy=xy/sw-mx*my;yy=yy/sw-my*my;
+        p.sw=sw;p.mx=mx;p.my=my;p.xx=xx;p.xy=xy;p.yy=yy;p.det=xx*yy-xy*xy;
+        if(!(p.det>double(std::numeric_limits<float>::epsilon())*(xx+yy)*(xx+yy)))return orig();
+        p.lever=(yy*mx*mx-2.*xy*mx*my+xx*my*my)/p.det;
+        p.ready=true;
+    }
+    const float* row=src.data()+size_t(cy)*W+cx;
+    double sv=0.,xv=0.,yv=0.;
+    for(const auto& tap:p.coef){
+        const double v=row[tap.offset];
+        if(!std::isfinite(v) || v>=sat)return orig();
+        sv+=tap.k*v;xv+=tap.ku*v;yv+=tap.kt*v;
+    }
+    sv/=p.sw;xv=xv/p.sw-p.mx*sv;yv=yv/p.sw-p.my*sv;
+    const double gx=(p.yy*xv-p.xy*yv)/p.det,gy=(p.xx*yv-p.xy*xv)/p.det;
+    const double value=sv-gx*p.mx-gy*p.my;
+    return {value,std::max(1e-18,readvar+shot*std::max(0.,sv))*(1.+p.lever)/p.sw,true};
+}
+
+// Eight distinct sensor positions in the same ordered CFA footprint. Accumulation
+// proceeds through the original taps; each FP64 lane represents one output site.
+inline void hq40_fold8(const float* src,int width,int cy,int cx,const RegressionGeometry& p,
+                       double rv,double shot,double sat,Estimate* output,uint8_t* enabled) {
+    float64x2_t sv[4]{},xv[4]{},yv[4]{};uint32x4_t ok0=vdupq_n_u32(~0u),ok1=ok0;
+    const float* center=src+size_t(cy)*width+cx;
+    for(const auto& t:p.coef){
+        const float* s=center+t.offset;
+        const float32x4_t v0=vld2q_f32(s).val[0],v1=vld2q_f32(s+8).val[0];
+        // The saturation bound used here originated as a float, and NaNs must
+        // return to the reference's per-tap finite check.
+        ok0=vandq_u32(ok0,vandq_u32(vcltq_f32(v0,vdupq_n_f32(float(sat))),vcgeq_f32(v0,vdupq_n_f32(-FLT_MAX))));
+        ok1=vandq_u32(ok1,vandq_u32(vcltq_f32(v1,vdupq_n_f32(float(sat))),vcgeq_f32(v1,vdupq_n_f32(-FLT_MAX))));
+        float64x2_t vs[]={vcvt_f64_f32(vget_low_f32(v0)),vcvt_high_f64_f32(v0),vcvt_f64_f32(vget_low_f32(v1)),vcvt_high_f64_f32(v1)};
+        for(int j=0;j<4;++j){sv[j]=vfmaq_n_f64(sv[j],vs[j],t.k);xv[j]=vfmaq_n_f64(xv[j],vs[j],t.ku);yv[j]=vfmaq_n_f64(yv[j],vs[j],t.kt);}
+    }
+    double sums[8],xs[8],ys[8];uint32_t ok[8];vst1q_u32(ok,ok0);vst1q_u32(ok+4,ok1);
+    for(int j=0;j<4;j++){vst1q_f64(sums+2*j,sv[j]);vst1q_f64(xs+2*j,xv[j]);vst1q_f64(ys+2*j,yv[j]);}
+    for(int j=0;j<8;j++){
+        enabled[j*3]=!!ok[j];if(!ok[j])continue;
+        double a=sums[j]/p.sw,xx=xs[j]/p.sw-p.mx*a,yy=ys[j]/p.sw-p.my*a;
+        const double gx=(p.yy*xx-p.xy*yy)/p.det,gy=(p.xx*yy-p.xy*xx)/p.det;
+        const double value=a-gx*p.mx-gy*p.my;
+        output[j*3]={value,std::max(1e-18,rv+shot*std::max(0.,a))*(1.+p.lever)/p.sw,true};
+    }
+}
+
+inline void quant_fold4(const P& src,int h,int w,const double* xx,const double* yy,const Taps& taps,int colour,const std::vector<double>& coeff,
+                        double rv,double shot,double sat,Estimate* out,uint8_t* enabled){
+    int cy=0,cx=0,id=-1;double sx[4],sy[4];
+    for(int i=0;i<4;i++){
+        if(!(xx[i]>=7.&&xx[i]<w-7.&&yy[i]>=7.&&yy[i]<h-7.))return;
+        int x=int(std::floor(xx[i]+.5)),y=int(std::floor(yy[i]+.5));sx[i]=xx[i]-x;sy[i]=yy[i]-y;
+        int qx=int(std::lround((sx[i]+.5)*64.)),qy=int(std::lround((sy[i]+.5)*64.));
+        if(i==0){cx=x;cy=y;id=qy*65+qx;}else if(x!=cx+2*i||y!=cy||id!=qy*65+qx)return;
+    }
+    const auto& plan=taps[(cy%6)*6+cx%6][colour];
+    const double* kernel=coeff.data()+size_t(id)*169;const float* p=src.data()+size_t(cy)*w+cx;
+    using V=float64x2_t;V dx[2]={vld1q_f64(sx),vld1q_f64(sx+2)},dy[2]={vld1q_f64(sy),vld1q_f64(sy+2)};
+    V mx[2]{},my[2]{},ax[2]{},xy[2]{},ay[2]{},sv[2]{},xv[2]{},yv[2]{};double mass=0.;
+    uint32x4_t valid=vdupq_n_u32(~0u);
+    for(const auto& d:plan){
+        const double k=kernel[(d.dy+6)*13+d.dx+6];
+        const float32x4_t input=vld2q_f32(p+d.dy*w+d.dx).val[0];
+        valid&=vcltq_f32(input,vdupq_n_f32(float(sat)))&vcgeq_f32(input,vdupq_n_f32(-FLT_MAX));
+        V values[2]={vcvt_f64_f32(vget_low_f32(input)),vcvt_high_f64_f32(input)};
+        for(int j=0;j<2;j++){const V u=vdupq_n_f64(d.dx)-dx[j],t=vdupq_n_f64(d.dy)-dy[j],ku=k*u,kt=k*t,obs=values[j];
+            mx[j]=vfmaq_n_f64(mx[j],u,k);my[j]=vfmaq_n_f64(my[j],t,k);ax[j]=vfmaq_f64(ax[j],ku,u);xy[j]=vfmaq_f64(xy[j],ku,t);ay[j]=vfmaq_f64(ay[j],kt,t);
+            sv[j]=vfmaq_n_f64(sv[j],obs,k);xv[j]=vfmaq_f64(xv[j],ku,obs);yv[j]=vfmaq_f64(yv[j],kt,obs);}
+        mass+=k;
+    }
+    for(int i=0;i<4;i++){if(!valid[i])continue;int j=i/2,l=i&1;double x=mx[j][l]/mass,y=my[j][l]/mass,v=sv[j][l]/mass;
+        double a=ax[j][l]/mass-x*x,b=xy[j][l]/mass-x*y,c=ay[j][l]/mass-y*y;
+        double px=xv[j][l]/mass-x*v,py=yv[j][l]/mass-y*v,det=a*c-b*b;
+        if(!(det>double(std::numeric_limits<float>::epsilon())*(a+c)*(a+c)))continue;
+        const double gx=(c*px-b*py)/det,gy=(a*py-b*px)/det,lv=(c*x*x-2.*b*x*y+a*y*y)/det;
+        out[3*i]={v-gx*x-gy*y,std::max(1e-18,rv+shot*std::max(0.,v))*(1.+lv)/mass,true};enabled[3*i]=1;
+    }
+}
+
 } // namespace detail_flow
 
 // Flow-aligned 3-scale debiased pair-conservative chroma exchange on native 1x bands.
@@ -277,12 +581,12 @@ inline void refine_flow(
     double rv, double shot,
     const float wb[3], const float lca[4], const std::vector<float>& ois,
     int band_y, double opt_y, double opt_x, double inv_rad,
-    int core0, int core1, int nt, float strength
+    int core0, int core1, int nt, float strength,detail_flow::FoldBank* make=nullptr,detail_flow::FoldBank* made=nullptr
 ) {
     using namespace detail_flow;
     const int h = H / 2, w = W / 2;
     const size_t n = size_t(h) * size_t(w);
-    if (!rgb || h < 4 || w < 4 || strength <= 0.0f) return;
+    if ((!rgb && !make) || h < 4 || w < 4 || strength <= 0.0f) return;
 
     std::vector<int> fs;
     fs.reserve(raw.size());
@@ -342,29 +646,70 @@ inline void refine_flow(
         lca ? double(lca[2]) : 0.0, lca ? double(lca[3]) : 0.0
     };
 
-    HalfFold A(n), B(n);
-    Pair base{P(n, 0.f), P(n, 0.f)};
-    P base_g(n, 0.f);
+    HalfFold A=made?std::move(made->a):HalfFold(n),B=made?std::move(made->b):HalfFold(n);
+    if(!made){
+    bool regular=std::all_of(lca_s,lca_s+4,[](double a){return a==0.;}) &&
+                 std::all_of(ois.begin(),ois.end(),[](float a){return a==0.;});
+    for(int iy=0;iy<6;iy++)for(int ix=0;ix<6;ix++)regular=regular && cf[iy][ix]==cf[iy&1][ix&1];
+    std::array<RegressionGeometry,108> fixed;
+    const int seed=(rad+3)&~1,phase=((seed+1)%6)*6+(seed+1)%6;
+    if(H<=seed+rad+3||W<=seed+rad+3)regular=false;
+    if(regular)for(int ch=0;ch<3;ch++){
+        for(int k=0;k<2;k++)(void)measured_cached(raw[fs[0]],H,W,seed+.5,seed+.5,ch,taps,gauss,rad,rv,shot,1.,fixed.data());
+        regular=regular && fixed[phase*3+ch].ready;
+    }
+    bool packet_bayer=(rad==6);
+    for(int y=0;y<6;y++)for(int x=0;x<6;x++)packet_bayer&=cf[y][x]==cf[y&1][x&1];
+    // Gaussian weights depend only on two 1/64-bin indices. Keep the
+    // continuous offsets as FP64 operands inside the original regression.
+    std::vector<double> qkernel;
+    if(packet_bayer && !regular){
+        qkernel.resize(size_t(65)*65*169);
+        for(int iy=0;iy<65;iy++)for(int ix=0;ix<65;ix++)for(int y=0;y<13;y++)for(int x=0;x<13;x++)
+            qkernel[((iy*65+ix)*13+y)*13+x]=double(gauss[iy*13+y])*double(gauss[ix*13+x]);
+    }
     run_rows(h, nt, [&](int y0, int y1) {
+        std::vector<RegressionGeometry> ge(fs.size()*108);
+        std::vector<Estimate> packet(fs.size()*24);std::vector<uint8_t> valid(fs.size()*24);
         for (int r = y0; r < y1; ++r) {
             for (int c = 0; c < w; ++c) {
                 const size_t i = size_t(r) * size_t(w) + size_t(c);
+                if(!(c&7)){
+                    std::fill(valid.begin(),valid.end(),0);
+                    if(regular&&2*r+1-rad>=0&&2*r+1+rad<H&&2*c+1-rad>=0&&2*c+16+rad<W){
+                        for(size_t k=0;k<fs.size();k++){
+                            const int f=fs[k];bool fixed_flow=true;
+                            if(f)for(int j=0;j<8;j++)if(fy[f][i+j]!=0.f||fx[f][i+j]!=0.f){fixed_flow=false;break;}
+                            if(!fixed_flow)continue;
+                            for(int ch=0;ch<3;ch++)hq40_fold8(raw[f].data(),W,2*r+1,2*c+1,
+                                fixed[phase*3+ch],rv,shot,sat?double(sat[f]):1.,packet.data()+k*24+ch,valid.data()+k*24+ch);
+                        }
+                    }
+                }
+                if(!qkernel.empty() && (c&3)==0 && c+4<=w){
+                    for(size_t k=0;k<fs.size();k++){
+                        const int f=fs[k];double dxs[3][4],dys[3][4];
+                        for(int l=0;l<4;l++){
+                            const double y=2.*double(r)+.5,x=2.*double(c+l)+.5,oy=y-opt_y,ox=x-opt_x;
+                            const double radius=(oy*oy+ox*ox)*inv_rad*inv_rad;
+                            const double dy=f?2.*double(fy[f][i+l]):0.,dx=f?2.*double(fx[f][i+l]):0.;
+                            for(int ch=0;ch<3;ch++){
+                                double yy=y+dy,xx=x+dx;
+                                if(ch!=1){int b=ch==2?1:0;double lca_v=lca_s[2*b]+lca_s[2*b+1]*radius;
+                                    yy+=lca_v*oy;xx+=lca_v*ox;
+                                    if(ois.size()>=size_t(f+1)*4){yy+=double(ois[4*f+2*b]);xx+=double(ois[4*f+2*b+1]);}}
+                                dxs[ch][l]=xx;dys[ch][l]=yy;
+                            }
+                        }
+                        for(int ch=0;ch<3;ch++)quant_fold4(raw[f],H,W,dxs[ch],dys[ch],taps,ch,qkernel,rv,shot,sat?double(sat[f]):1.,
+                            packet.data()+k*24+(c&7)*3+ch,valid.data()+k*24+(c&7)*3+ch);
+                    }
+                }
                 const double y = 2.0 * double(r) + 0.5;
                 const double x = 2.0 * double(c) + 0.5;
                 const double oy = y - opt_y;
                 const double ox = x - opt_x;
                 const double r2 = (oy * oy + ox * ox) * inv_rad * inv_rad;
-                double v0[3] = {};
-                for (int j = 0; j < 2; ++j) {
-                    for (int k = 0; k < 2; ++k) {
-                        const float* p = rgb + 3u * (size_t(2 * r + j) * size_t(W) + size_t(2 * c + k));
-                        for (int ch = 0; ch < 3; ++ch) v0[ch] += 0.25 * wb_s[ch] * double(p[ch]);
-                    }
-                }
-                base[0][i] = float(v0[0] - v0[1]);
-                base[1][i] = float(v0[2] - v0[1]);
-                base_g[i] = float(v0[1]);
-
                 double sw[2] = {}, s[2][3] = {}, sv[2] = {}, sg[2] = {}, mass[2] = {};
                 for (size_t k = 0; k < fs.size(); ++k) {
                     const int f = fs[k];
@@ -391,7 +736,8 @@ inline void refine_flow(
                                 sx += double(ois[size_t(f) * 4u + size_t(b * 2 + 1)]);
                             }
                         }
-                        const auto z = measured(raw[size_t(f)], H, W, sy, sx, ch, taps, gauss, rad, rv, shot, sat_f);
+                        const size_t ix=k*24+(c&7)*3+ch;
+                        const auto z = valid[ix]?packet[ix]:measured_cached(raw[size_t(f)], H, W, sy, sx, ch, taps, gauss, rad, rv, shot, sat_f,ge.data()+k*108);
                         if (!z.valid) {
                             good = false;
                             break;
@@ -425,10 +771,61 @@ inline void refine_flow(
         }
     });
 
+    }
+    if(make){
+        auto &p=make->ready;nj_col::WorkerWorkspace ws;
+        p.g.resize(n);p.weight.resize(n);P ev(n),eg(n);
+        for(size_t i=0;i<n;i++){
+            const double mass=std::min(double(A.mass[i]),double(B.mass[i]));
+            const double wi=p.weight[i]=float(std::clamp(mass,0.,1.));
+            p.g[i]=float(nj_col::ramp((mass-.15)/.85));p.any|=p.g[i]>0.f;
+            if(!(wi>0.))continue;
+            double dg=double(A.g[i])-double(B.g[i]);
+            ev[i]=float(.25*wi*(double(A.var[i])+double(B.var[i])));
+            eg[i]=float(wi*dg*dg/std::max(1e-18,double(A.vg[i])+double(B.vg[i])));
+        }
+        if(p.any){
+            UnitMap support(p.weight,h,w);
+            double local_sig=.5*std::sqrt(sig*15.);
+            p.sloc=support.smooth(p.weight,h,w,local_sig,ws,nt);
+            p.ev=flat_smooth(ev,h,w,local_sig,ws,nt);p.eg=flat_smooth(eg,h,w,local_sig,ws,nt);
+            constexpr std::array<double,5> radius={0.,1.5,3.5,7.5,16.};
+            for(int l=0;l<4;l++){
+                const double pre=radius[l],r=radius[l+1],ta=sig0_h2+pre*pre,tb=sig0_h2+r*r;
+                const double kap=sig0_h2*((tb-ta)*(tb-ta))/(ta*tb*(ta+tb));
+                p.den[l+1]=support.smooth(p.weight,h,w,r,ws,nt);
+                p.den2[l]=support.smooth(p.weight,h,w,2.*r,ws,nt);
+                for(size_t i=0;i<n;i++)ev[i]=float(.25*kap*(double(A.var[i])+double(B.var[i])));
+                p.km[l]=wblur(ev,p.weight,p.den2[l],h,w,2.*r,ws,nt);
+            }
+        }
+        p.present=true;make->a=std::move(A);make->b=std::move(B);return;
+    }
+    const bool pf=made&&made->ready.present;
+    Pair base{P(n, 0.f), P(n, 0.f)};
+    P base_g(n, 0.f);
+    run_rows(h, nt, [&](int y0, int y1) {
+        for (int r = y0; r < y1; ++r) {
+            for (int c = 0; c < w; ++c) {
+                const size_t i = size_t(r) * size_t(w) + size_t(c);
+                double v0[3] = {};
+                for (int j = 0; j < 2; ++j) {
+                    for (int k = 0; k < 2; ++k) {
+                        const float* p = rgb + 3u * (size_t(2 * r + j) * size_t(W) + size_t(2 * c + k));
+                        for (int ch = 0; ch < 3; ++ch) v0[ch] += 0.25 * wb_s[ch] * double(p[ch]);
+                    }
+                }
+                base[0][i] = float(v0[0] - v0[1]);
+                base[1][i] = float(v0[2] - v0[1]);
+                base_g[i] = float(v0[1]);
+
+            }
+        }
+    });
     nj_col::WorkerWorkspace ws;
-    P g_supp(n, 0.f), w_s(n, 0.f);
-    bool any_supp = false;
-    for (size_t i = 0; i < n; ++i) {
+    P g_supp=pf?std::move(made->ready.g):P(n),w_s=pf?std::move(made->ready.weight):P(n);
+    bool any_supp=pf && made->ready.any;
+    if(!pf)for(size_t i=0;i<n;++i){
         const double m_i = std::min(double(A.mass[i]), double(B.mass[i]));
         w_s[i] = float(std::clamp(m_i, 0.0, 1.0));
         const float gs = float(nj_col::ramp((m_i - 0.15) / 0.85));
@@ -476,19 +873,20 @@ inline void refine_flow(
 
         constexpr std::array<double, 5> kPreSig = {0.0, 1.5, 3.5, 7.5, 16.0};
         std::array<Pair, 5> LA, LB;
+        std::array<P, 5> den_pre;
         LA[0] = A.q;
         LB[0] = B.q;
         for (size_t lv = 1; lv < 5; ++lv) {
-            const P den_lv = nj_col::smooth(w_s, h, w, kPreSig[lv], ws);
+            const P& den_lv = den_pre[lv] = pf?std::move(made->ready.den[lv]):flat_smooth(w_s, h, w, kPreSig[lv], ws, nt);
             for (int c = 0; c < 2; ++c) {
-                LA[lv][size_t(c)] = wblur(A.q[size_t(c)], w_s, den_lv, h, w, kPreSig[lv], ws);
-                LB[lv][size_t(c)] = wblur(B.q[size_t(c)], w_s, den_lv, h, w, kPreSig[lv], ws);
+                LA[lv][size_t(c)] = wblur(A.q[size_t(c)], w_s, den_lv, h, w, kPreSig[lv], ws, nt);
+                LB[lv][size_t(c)] = wblur(B.q[size_t(c)], w_s, den_lv, h, w, kPreSig[lv], ws, nt);
             }
         }
 
         // Chi-square warp reliability C_i over high-passed [sig, 15px] opponent + green split residuals.
         const double local_sig = 0.5 * std::sqrt(sig * 15.0);
-        P e_d_opp(n, 0.f), e_v_opp(n, 0.f), e_chi_g(n, 0.f);
+        P e_d_opp(n,0.f),e_v_opp(pf?0:n),e_chi_g(pf?0:n);
         for (size_t i = 0; i < n; ++i) {
             const double wi = w_s[i];
             if (!(wi > 0.0)) continue;
@@ -500,13 +898,14 @@ inline void refine_flow(
             }
             const double dg = double(A.g[i]) - double(B.g[i]);
             e_d_opp[i] = float(0.25 * wi * diff_o);
+            if(pf)continue;
             e_v_opp[i] = float(0.25 * wi * (double(A.var[i]) + double(B.var[i])));
             e_chi_g[i] = float(wi * dg * dg / std::max(1e-18, double(A.vg[i]) + double(B.vg[i])));
         }
-        const P sloc = nj_col::smooth(w_s, h, w, local_sig, ws);
-        e_d_opp = nj_col::smooth(e_d_opp, h, w, local_sig, ws);
-        e_v_opp = nj_col::smooth(e_v_opp, h, w, local_sig, ws);
-        e_chi_g = nj_col::smooth(e_chi_g, h, w, local_sig, ws);
+        const P sloc = pf?std::move(made->ready.sloc):flat_smooth(w_s, h, w, local_sig, ws, nt);
+        e_d_opp = flat_smooth(e_d_opp, h, w, local_sig, ws, nt);
+        e_v_opp = pf?std::move(made->ready.ev):flat_smooth(e_v_opp, h, w, local_sig, ws, nt);
+        e_chi_g = pf?std::move(made->ready.eg):flat_smooth(e_chi_g, h, w, local_sig, ws, nt);
 
         P cred(n, 0.f);
         for (size_t i = 0; i < n; ++i) {
@@ -519,8 +918,8 @@ inline void refine_flow(
 
         const double gamma_max = 0.92 * nj_col::ramp(double(strength) / 0.70);
         const double near_h = 0.50;
-        const P fine0 = nj_col::smooth(base[0], h, w, near_h, ws);
-        const P fine1 = nj_col::smooth(base[1], h, w, near_h, ws);
+        const P fine0 = flat_smooth(base[0], h, w, near_h, ws, nt);
+        const P fine1 = flat_smooth(base[1], h, w, near_h, ws, nt);
         std::vector<double> cur0(n), cur1(n), nxt0(n), nxt1(n);
         for (size_t i = 0; i < n; ++i) {
             cur0[i] = double(fine0[i]);
@@ -537,7 +936,7 @@ inline void refine_flow(
             double v_scale = 0.0;
         };
 
-        P p_raw(n), d_raw(n), k_raw(n), gamma_l(n, 0.f), gamma_lv0(n, 0.f);
+        P p_raw(n), d_raw(n), k_raw(pf?0:n), gamma_l(n, 0.f), gamma_lv0(n, 0.f);
         for (int lv = 0; lv < 4; ++lv) {
             const double r_lv = kRadii[size_t(lv)];
             const double pre_lv = kPreSig[size_t(lv)];
@@ -552,15 +951,15 @@ inline void refine_flow(
                 const double db1 = double(LB[size_t(lv)][1][i]) - double(LB[size_t(lv + 1)][1][i]);
                 p_raw[i] = float(da0 * db0 + da1 * db1);
                 d_raw[i] = float(0.25 * ((da0 - db0) * (da0 - db0) + (da1 - db1) * (da1 - db1)));
-                k_raw[i] = float(0.25 * kappa_band * (double(A.var[i]) + double(B.var[i])));
+                if(!pf)k_raw[i] = float(0.25 * kappa_band * (double(A.var[i]) + double(B.var[i])));
             }
             const double win_sig_s = r_lv;
             const double win_sig_n = 2.0 * r_lv;
-            const P den_s = nj_col::smooth(w_s, h, w, win_sig_s, ws);
-            const P den_n = nj_col::smooth(w_s, h, w, win_sig_n, ws);
-            const P P_m = wblur(p_raw, w_s, den_s, h, w, win_sig_s, ws);
-            const P D_m = wblur(d_raw, w_s, den_n, h, w, win_sig_n, ws);
-            const P K_m = wblur(k_raw, w_s, den_n, h, w, win_sig_n, ws);
+            const P& den_s = den_pre[lv+1];
+            const P den_n = pf?std::move(made->ready.den2[lv]):flat_smooth(w_s, h, w, win_sig_n, ws, nt);
+            const P P_m = wblur(p_raw, w_s, den_s, h, w, win_sig_s, ws, nt);
+            const P D_m = wblur(d_raw, w_s, den_n, h, w, win_sig_n, ws, nt);
+            const P K_m = pf?std::move(made->ready.km[lv]):wblur(k_raw, w_s, den_n, h, w, win_sig_n, ws, nt);
 
             const double n_ind_base = 1.0 + (2.0 * win_sig_s * win_sig_s) / tau_a2;
             const double n_ind_cap = std::max(1.0, double(h) * double(w) / (6.283185307179586 * tau_a2));
@@ -619,6 +1018,40 @@ inline void refine_flow(
             run_rows(h, nt, [&](int y0, int y1) {
                 for (int y = y0; y < y1; ++y) {
                     for (int x = 0; x < w; ++x) {
+                        constexpr int batch=16;
+                        if(y>=3*stride && y+3*stride<h && x>=3*stride && x+batch+3*stride<=w){
+                            double dr[batch]{},db[batch]{},gi[batch],c0i[batch],c1i[batch];
+                            const size_t start=size_t(y)*w+x;
+                            for(int lane=0;lane<batch;++lane){
+                                gi[lane]=double(gm[start+lane]);c0i[lane]=cur0[start+lane];c1i[lane]=cur1[start+lane];
+                            }
+                            for(const auto& e:edges) {
+                                const size_t neighbor=size_t(y+e.dy)*w+x+e.dx;
+                                for(int lane=0;lane<batch;++lane){
+                                    const size_t i=start+lane,j=neighbor+lane;
+                                    const double gj=double(gm[j]);
+                                    if(!(gi[lane]>0.) || !(gj>0.))continue;
+                                    const double v_ij = e.v_scale * (double(va[i]) + double(va[j]) + double(vb[i]) + double(vb[j]));
+                            if (!(v_ij > 0.0)) continue;
+                            const double c_ij = double(ta0[i] - ta0[j]) * double(tb0[i] - tb0[j]) +
+                                                double(ta1[i] - ta1[j]) * double(tb1[i] - tb1[j]);
+                            const double vg_ij = e.v_scale * (double(vga[i]) + double(vga[j]) + double(vgb[i]) + double(vgb[j]));
+                            const double g_ij = double(ga[i] - ga[j]) * double(gb[i] - gb[j]);
+                            const double step_e = std::max(0.0, c_ij - 0.80 * v_ij) +
+                                                  0.50 * std::max(0.0, g_ij - 2.5 * vg_ij);
+                            const double s_ij = v_ij / (v_ij + step_e);
+                            const double mob = (2.0 * gi[lane] * gj) / (gi[lane] + gj);
+                            const double k_ij = e.w * mob * s_ij;
+                            dr[lane] += k_ij * (cur0[j] - c0i[lane]);
+                            db[lane] += k_ij * (cur1[j] - c1i[lane]);
+                                }
+                            }
+                            for(int lane=0;lane<batch;++lane){
+                                nxt0[start+lane]=(gi[lane]>0.)?c0i[lane]+dr[lane]:c0i[lane];
+                                nxt1[start+lane]=(gi[lane]>0.)?c1i[lane]+db[lane]:c1i[lane];
+                            }
+                            x+=batch-1;continue;
+                        }
                         const size_t i = size_t(y) * size_t(w) + size_t(x);
                         const double gi = double(gm[i]);
                         if (!(gi > 0.0)) {

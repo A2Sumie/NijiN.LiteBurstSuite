@@ -3,6 +3,13 @@
 //   - F-A / Cross-Section #3: 2 GiB Stripe-Tiled Zero-Temp-Disk Two-Pass Sufficient Statistics & Telemetry
 // Pure 7-bit ASCII C++20 header. Relies only on standard C++20 and already-linked zlib.
 #pragma once
+#include <thread>
+#include <condition_variable>
+#include <mutex>
+#include <exception>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -219,6 +226,17 @@ inline void exr_zip_reorder_and_predict(const std::vector<uint8_t>& raw, std::ve
     const size_t n = raw.size();
     tmp.resize(n);
     const size_t half = (n + 1) / 2;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    size_t i=0;
+    for(;i+32<=n;i+=32){const auto v=vld2q_u8(raw.data()+i);
+        vst1q_u8(tmp.data()+i/2,v.val[0]);vst1q_u8(tmp.data()+half+i/2,v.val[1]);}
+    for(;i<n;++i){if(i%2==0)tmp[i/2]=raw[i];else tmp[half+i/2]=raw[i];}
+    size_t end=n;const uint8x16_t bias=vdupq_n_u8(128);
+    while(end>16){end-=16;const auto cur=vld1q_u8(tmp.data()+end),prev=vld1q_u8(tmp.data()+end-1);
+        vst1q_u8(tmp.data()+end,vaddq_u8(vsubq_u8(cur,prev),bias));}
+    while(end>1){--end;tmp[end]=uint8_t(int(tmp[end])-int(tmp[end-1])+128);}
+    return;
+#endif
     size_t i1 = 0, i2 = half;
     for (size_t i = 0; i < n; ++i) {
         if ((i & 1u) == 0u) tmp[i1++] = raw[i];
@@ -255,7 +273,7 @@ inline void exr_zip_unpredict_and_reconstruct(std::vector<uint8_t>& buf, std::ve
 inline bool write_multipart_exr(
     const std::string& path,
     const std::vector<ExrPart>& parts_in,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr, int tile_workers = 1
 ) {
     if (parts_in.empty()) {
         if (err_out) *err_out = "Empty EXR part list";
@@ -387,28 +405,39 @@ inline bool write_multipart_exr(
 
     uint64_t cursor = tbl_start + zero_tbl.size();
     size_t global_chunk_idx = 0;
-    std::vector<uint8_t> raw_tile, pred_buf, comp_buf;
+
     bool write_ok = true;
-
-    for (size_t pi = 0; pi < parts.size() && write_ok; ++pi) {
-        const auto& pt = parts[pi];
-        const int ntx = part_ntx[pi], nty = part_nty[pi];
-        for (int ty = 0; ty < nty && write_ok; ++ty) {
-            const int y0 = ty * pt.tile_h;
-            const int th = std::min(pt.tile_h, pt.height - y0);
-            for (int tx = 0; tx < ntx && write_ok; ++tx) {
-                const int x0 = tx * pt.tile_w;
-                const int tw = std::min(pt.tile_w, pt.width - x0);
-
+    struct TileSlot { std::vector<uint8_t> raw, pred, comp; const uint8_t* bytes=nullptr; uint32_t n=0; };
+    for (size_t pi=0; pi<parts.size() && write_ok; ++pi) {
+        const auto& pt=parts[pi]; const int ntx=part_ntx[pi], count=part_chunks[pi];
+        const int workers=std::clamp(tile_workers,1,std::max(1,count));
+        const int window=std::min(count,4*workers);
+        std::vector<TileSlot> slots(size_t(window),TileSlot{});
+        auto pack=[&](int id,TileSlot& slot) {
+            const int tx=id%ntx, ty=id/ntx, x0=tx*pt.tile_w, y0=ty*pt.tile_h;
+            const int tw=std::min(pt.tile_w,pt.width-x0),th=std::min(pt.tile_h,pt.height-y0);
                 size_t row_bytes = 0;
                 for (const auto& ch : pt.channels) {
                     row_bytes += static_cast<size_t>(tw) * (ch.type == PixelType::HALF ? 2u : 4u);
                 }
-                raw_tile.resize(row_bytes * static_cast<size_t>(th));
+                slot.raw.resize(row_bytes * static_cast<size_t>(th));
                 size_t dst_pos = 0;
                 for (int r = 0; r < th; ++r) {
                     const int sr = y0 + r;
                     for (const auto& ch : pt.channels) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                        if(ch.data && ch.type==PixelType::FLOAT && ch.comp_stride==3 && unsigned(ch.comp_offset)<3u){
+                            const float* s=ch.data+(size_t(sr)*pt.width+x0)*3;
+                            uint8_t* out=slot.raw.data()+dst_pos;
+                            int i=0;
+                            for(;i+4<=tw;i+=4){
+                                const auto x=vld3q_f32(s);
+                                vst1q_u8(out,vreinterpretq_u8_f32(x.val[ch.comp_offset]));s+=12;out+=16;
+                            }
+                            for(;i<tw;++i,s+=3,out+=4)std::memcpy(out,s+ch.comp_offset,4);
+                            dst_pos+=size_t(tw)*4;continue;
+                        }
+#endif
                         for (int c = 0; c < tw; ++c) {
                             const int sc = x0 + c;
                             const float val = ch.data
@@ -416,43 +445,66 @@ inline bool write_multipart_exr(
                                 : (ch.sample_fn ? ch.sample_fn(sr, sc) : 0.0f);
                             if (ch.type == PixelType::HALF) {
                                 const uint16_t h16 = f32_to_f16_signed(val);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>(h16 & 0xFFu);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>((h16 >> 8) & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>(h16 & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>((h16 >> 8) & 0xFFu);
                             } else if (ch.type == PixelType::UINT) {
                                 const uint32_t u = (val > 0.0f && std::isfinite(val))
                                     ? static_cast<uint32_t>(std::llround(std::min(static_cast<double>(val), 4294967040.0)))
                                     : 0u;
-                                raw_tile[dst_pos++] = static_cast<uint8_t>(u & 0xFFu);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>((u >> 8) & 0xFFu);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>((u >> 16) & 0xFFu);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>(u & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>((u >> 24) & 0xFFu);
                             } else {
                                 uint32_t u = 0;
                                 std::memcpy(&u, &val, 4);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>(u & 0xFFu);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>((u >> 8) & 0xFFu);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>((u >> 16) & 0xFFu);
-                                raw_tile[dst_pos++] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>(u & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+                                slot.raw[dst_pos++] = static_cast<uint8_t>((u >> 24) & 0xFFu);
                             }
                         }
                     }
                 }
 
-                const uint8_t* payload_ptr = raw_tile.data();
-                uint32_t payload_sz = static_cast<uint32_t>(raw_tile.size());
-                if (pt.compression == CompressionType::ZIP && !raw_tile.empty()) {
-                    detail::exr_zip_reorder_and_predict(raw_tile, pred_buf);
-                    uLong bound = compressBound(static_cast<uLong>(pred_buf.size()));
-                    comp_buf.resize(static_cast<size_t>(bound));
-                    if (compress2(comp_buf.data(), &bound, pred_buf.data(),
-                                  static_cast<uLong>(pred_buf.size()), 6) == Z_OK &&
-                        bound < raw_tile.size()) {
-                        payload_ptr = comp_buf.data();
+                const uint8_t* payload_ptr = slot.raw.data();
+                uint32_t payload_sz = static_cast<uint32_t>(slot.raw.size());
+                if (pt.compression == CompressionType::ZIP && !slot.raw.empty()) {
+                    detail::exr_zip_reorder_and_predict(slot.raw, slot.pred);
+                    uLong bound = compressBound(static_cast<uLong>(slot.pred.size()));
+                    slot.comp.resize(static_cast<size_t>(bound));
+                    if (compress2(slot.comp.data(), &bound, slot.pred.data(),
+                                  static_cast<uLong>(slot.pred.size()), 6) == Z_OK &&
+                        bound < slot.raw.size()) {
+                        payload_ptr = slot.comp.data();
                         payload_sz = static_cast<uint32_t>(bound);
                     }
                 }
 
-                chunk_offs[global_chunk_idx++] = cursor;
+
+            slot.bytes=payload_ptr; slot.n=payload_sz;
+        };
+        std::mutex mutex;std::condition_variable cv;int next=0,written=0;
+        bool stopped=false;std::vector<uint8_t> ready(size_t(window),0u);
+        auto worker=[&]{
+            try{
+                for(;;){int id;
+                    {std::unique_lock<std::mutex> l(mutex);
+                     cv.wait(l,[&]{return stopped || next>=count || next<written+window;});
+                     if(stopped || next>=count)return;
+                     id=next++;}
+                    pack(id,slots[id%window]);
+                    {std::lock_guard<std::mutex> l(mutex);ready[id%window]=1u;}
+                    cv.notify_all();
+                }
+            }catch(...){std::lock_guard<std::mutex> l(mutex);stopped=true;cv.notify_all();}
+        };
+        if(workers<=1){
+            for(int id=0;id<count && write_ok;++id){
+                const int pos=id%window;pack(id,slots[pos]);
+                const int tx=id%ntx,ty=id/ntx;
+                const uint8_t* payload_ptr=slots[pos].bytes;const uint32_t payload_sz=slots[pos].n;
+                chunk_offs[global_chunk_idx++]=cursor;
                 std::vector<uint8_t> htmp;
                 htmp.reserve(24);
                 if (is_multipart) {
@@ -469,7 +521,43 @@ inline bool write_multipart_exr(
                     write_ok = false;
                     break;
                 }
-                cursor += static_cast<uint64_t>(htmp.size()) + static_cast<uint64_t>(payload_sz);
+                cursor+=uint64_t(htmp.size())+uint64_t(payload_sz);
+
+            }
+        }else{
+            std::vector<hqp::Joining> pool;
+            struct StopOnExit {
+                std::mutex& m;std::condition_variable& cv;bool& stopped;
+                ~StopOnExit(){{std::lock_guard<std::mutex> l(m);stopped=true;}cv.notify_all();}
+            } guard{mutex,cv,stopped};
+            for(int i=1;i<workers;++i)pool.emplace_back(worker);
+            for(int id=0;id<count && write_ok;++id){
+                const int pos=id%window;
+                {std::unique_lock<std::mutex> l(mutex);cv.wait(l,[&]{return stopped || ready[pos];});
+                 if(stopped){write_ok=false;break;}}
+                const int tx=id%ntx,ty=id/ntx;
+                const uint8_t* payload_ptr=slots[pos].bytes;const uint32_t payload_sz=slots[pos].n;
+                chunk_offs[global_chunk_idx++]=cursor;
+                std::vector<uint8_t> htmp;
+                htmp.reserve(24);
+                if (is_multipart) {
+                    // Multi-part chunk header: partNumber(i32) + tileX(i32) + tileY(i32) + levelX(i32) + levelY(i32) + dataSize(u32)
+                    detail::push_i32(htmp, static_cast<int32_t>(pi));
+                }
+                detail::push_i32(htmp, tx);
+                detail::push_i32(htmp, ty);
+                detail::push_i32(htmp, 0);
+                detail::push_i32(htmp, 0);
+                detail::push_u32(htmp, payload_sz);
+                if (std::fwrite(htmp.data(), 1, htmp.size(), fp) != htmp.size() ||
+                    std::fwrite(payload_ptr, 1, payload_sz, fp) != payload_sz) {
+                    write_ok = false;
+                    break;
+                }
+                cursor+=uint64_t(htmp.size())+uint64_t(payload_sz);
+
+                {std::lock_guard<std::mutex> l(mutex);ready[pos]=0u;written=id+1;}
+                cv.notify_all();
             }
         }
     }

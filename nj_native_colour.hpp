@@ -287,6 +287,7 @@ inline bool quiet_opponents(const P& anchor,int W,int h,int w,int top,int left,c
         size_t i=size_t(y+top)*W+x+left;
         double z=2.*anchor[i],dx=std::abs(z-anchor[i-per]-anchor[i+per]),dy=std::abs(z-anchor[i-size_t(per)*W]-anchor[i+size_t(per)*W]);
         cur.push_back(float(dx));cur.push_back(float(dy));peak=std::max({peak,dx,dy});
+        if(peak>.25*mean)return false;
     }
     if(cur.size()<100 || peak>.25*mean)return false;
     auto quant=[](P& a,double q){size_t i=size_t(q*(a.size()-1));std::nth_element(a.begin(),a.begin()+i,a.end());return double(a[i]);};
@@ -621,12 +622,16 @@ inline std::vector<Shift> colour_flow(const std::vector<Frame>& frames,const std
     const RGB ap=planes(frames[0].raw,ch,*norm,h,w,s_cf,ws);
     std::vector<Shift> shifts(frames.size(),{0.,0.});
     for(size_t f=1;f<frames.size();++f)shifts[f]=frames[f].init_shift;
-    RGB a{P(ch.size()),P(ch.size()),P(ch.size())},m{P(ch.size()),P(ch.size()),P(ch.size())},gx,gy;
+    RGB m{P(ch.size()),P(ch.size()),P(ch.size())},gx,gy;
+    std::array<RGB,3> ref;
+    int si=0;for(double s:{2.2,1.,.55}){
+        for(int c=0;c<3;c++)ref[si][c]=smooth(ap[c],h,w,s,ws);++si;
+    }
     for(size_t f=1;f<frames.size();++f){
         RGB mp=planes(frames[f].raw,ch,*norm,h,w,s_cf,ws);
         const bool has_mw=!frames[f].mw.empty();
-        for(double s:{2.2,1.,.55}){
-            for(int c=0;c<3;c++){smooth_into(ap[c].data(),a[c].data(),h,w,s,ws);smooth_into(mp[c].data(),m[c].data(),h,w,s,ws);gradients(m[c],h,w,gx[c],gy[c]);}
+        si=0;for(double s:{2.2,1.,.55}){
+            const auto& a=ref[si++];for(int c=0;c<3;c++){smooth_into(mp[c].data(),m[c].data(),h,w,s,ws);gradients(m[c],h,w,gx[c],gy[c]);}
             Shift& d=shifts[f];
             for(int it=0;it<6;it++){
                 double xx=0,xy=0,yy=0,ex=0,ey=0;
@@ -650,7 +655,7 @@ inline std::vector<Shift> colour_flow(const std::vector<Frame>& frames,const std
 }
 inline void filter_registered_frames(
     std::vector<Frame>& frames,const std::vector<uint8_t>& ch,int phy,int phx,int h,int w,
-    double mean,double var,WorkerWorkspace& ws,double cfa_sc=1.
+    double mean,double var,WorkerWorkspace& ws,double cfa_sc=1.,std::vector<Shift>* kept=nullptr
 ) {
     if(frames.size()<=1||h<=16||w<=16)return;
     const double s_w=4.5*cfa_sc;
@@ -659,6 +664,7 @@ inline void filter_registered_frames(
     const auto prelim=coarse_flow(frames,h,w,mean,ws);
     const int interior=std::max(1,(h-16)*(w-16));
     const double noise_sd=std::sqrt(std::max(0.,var));
+    if(kept){kept->clear();kept->push_back(prelim[0]);}
     size_t dst_f=1;
     for(size_t f=1;f<frames.size();++f){
         const RGB other_wide=planes(frames[f].raw,ch,*cmask,h,w,s_w,ws);
@@ -669,18 +675,23 @@ inline void filter_registered_frames(
             for(int x=8;x<w-8;++x){
                 if(has_mw && bil(frames[f].mw,h,w,x+dx,y+dy)<.50)continue;
                 ++tested;
-                const int i=y*w+x;double best=1e30;
-                for(int oy=-1;oy<=1;++oy)for(int ox=-1;ox<=1;++ox){
-                    const double u=x+dx+ox,v=y+dy+oy;double e=0.;
-                    for(int c=0;c<3;++c)e=std::max(e,std::abs(bil(other_wide[c],h,w,u,v)-double(anchor_wide[c][i])));
-                    best=std::min(best,e);
-                }
+                const int i=y*w+x;
                 const double tol=.065*std::max(.12*mean,std::abs(double(anchor_wide[1][i])))+2.5*noise_sd+1e-9;
+                auto err=[&](int ox,int oy){const double u=x+dx+ox,v=y+dy+oy;double e=0.;
+                    for(int c=0;c<3;c++)e=std::max(e,std::abs(bil(other_wide[c],h,w,u,v)-double(anchor_wide[c][i])));return e;};
+                double best=std::min(1e30,err(0,0));
+                if(best>tol)for(int oy=-1;oy<=1 && best>tol;++oy)for(int ox=-1;ox<=1 && best>tol;++ox){
+                    if(ox||oy)best=std::min(best,err(ox,oy));
+                }
                 if(best>tol)++bad;
             }
+            const int rest=(h-9-y)*(w-16);
+            if(tested>=interior/4 && double(bad+rest)/double(std::max(1,tested+rest))<=.35)break;
+            if(tested+rest<interior/4 || double(bad)/double(std::max(1,tested+rest))>.35)break;
         }
         if(tested>=interior/4 && double(bad)/double(std::max(1,tested))<=.35){
             if(dst_f!=f)frames[dst_f]=std::move(frames[f]);
+            if(kept)kept->push_back(prelim[f]);
             ++dst_f;
         }
     }
@@ -838,7 +849,8 @@ inline void patch_frames(
             frames.push_back(std::move(cf_m));
         }
     }
-    filter_registered_frames(frames,ch,phy,phx,h,w,mean,var,ws,cfa_sc);
+    std::vector<Shift> shifts;
+    filter_registered_frames(frames,ch,phy,phx,h,w,mean,var,ws,cfa_sc,&shifts);
     const int nf=static_cast<int>(frames.size());
     if(nf_init>1 && nf<2)return;
     // Broad, repeatable chromatic variance relative to the native high-pass distinguishes
@@ -860,7 +872,7 @@ inline void patch_frames(
     if(mass<.0025)return;
     // A broad coherent low-frequency landmark should anchor the latent-carrier fit. An
     // isoluminant boundary can have strong opponent structure but no intensity landmark.
-    auto shifts=coarse_flow(frames,h,w,mean,ws);auto cshift=colour_flow(frames,ch,phy,phx,h,w,mean,ws,cfa_sc);
+    if(shifts.empty())shifts=coarse_flow(frames,h,w,mean,ws);auto cshift=colour_flow(frames,ch,phy,phx,h,w,mean,ws,cfa_sc);
     if(midtot<.11*hptot)shifts=cshift;
     const auto density=coverage_cached(ch,phy,phx,h,w,s_den,ws);auto mu=planes(frames[0].raw,ch,*density,h,w,s_den,ws);
     // Distinguish a moving foreground from a translated static colour edge. Two or more
@@ -1211,7 +1223,7 @@ inline void refine_flow(
     const int eff_nt=std::min<int>(std::max(1,n_threads),int(tiles.size()));
     if(eff_nt<=1){worker();}
     else{
-        std::vector<std::thread> pool;pool.reserve(eff_nt-1);
+        std::vector<hqp::Thread> pool;pool.reserve(eff_nt-1);
         for(int t=1;t<eff_nt;++t)pool.emplace_back(worker);
         worker();
         for(auto& th:pool)th.join();
