@@ -2,6 +2,7 @@
 #pragma once
 
 #include "heraw_fs_utf8.hpp"
+#include "heraw_types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -118,6 +119,11 @@ struct PC_Size2D {
     int32_t H, W;
 };
 
+struct PC_GlintDesat {
+    int32_t H, W;
+    float inv_wbr, inv_wbb;
+};
+
 struct PC_Atrous1D {
     int32_t H, W, Hh, Wh, dir, step;
     float inv_sr2, inv_sb2, inv_sg2;
@@ -213,6 +219,7 @@ struct PC_V3Chroma {
     int32_t origin_y, origin_x, is_bayer, is_xtrans;
     int32_t is_virtual_nd, is_aeb, any_rob, is_astro;
     uint32_t cfa0, cfa1, cfa2;
+    int32_t emit_fold_pilots;
 };
 
 struct PC_V3VstFwd {
@@ -250,10 +257,17 @@ struct PC_V3Up2Lap {
     int32_t Hs, Ws, Hd, Wd, mode;
 };
 
-struct PC_V3OddHuber {
-    int32_t H, W;
-    float delta, inv_2eg, thr_z;
-};
+using PC_V3OddHuberV2 = heraw_stage5b::PC_V3OddHuberV2;
+static_assert(sizeof(PC_V3OddHuberV2) == 64, "PC_V3OddHuberV2 64B ABI");
+
+using PC_Gc2sFineInit = heraw_gc2s::PC_Gc2sFineInit;
+using PC_Gc2sRestrict = heraw_gc2s::PC_Gc2sRestrict;
+using PC_Gc2sDiffuse  = heraw_gc2s::PC_Gc2sDiffuse;
+using PC_Gc2sProlong  = heraw_gc2s::PC_Gc2sProlong;
+static_assert(sizeof(PC_Gc2sFineInit) <= 128, "Vulkan push constant limit");
+static_assert(sizeof(PC_Gc2sRestrict) <= 128, "Vulkan push constant limit");
+static_assert(sizeof(PC_Gc2sDiffuse)  <= 128, "Vulkan push constant limit");
+static_assert(sizeof(PC_Gc2sProlong)  <= 128, "Vulkan push constant limit");
 
 struct PC_V3Assemble {
     int32_t H1, W1, H_out, W_out;
@@ -271,7 +285,7 @@ static_assert(sizeof(PC_V3VstInv) <= 128, "Vulkan push constant limit");
 static_assert(sizeof(PC_V3ImpClamp) <= 128, "Vulkan push constant limit");
 static_assert(sizeof(PC_V3Down2) <= 128, "Vulkan push constant limit");
 static_assert(sizeof(PC_V3Up2Lap) <= 128, "Vulkan push constant limit");
-static_assert(sizeof(PC_V3OddHuber) <= 128, "Vulkan push constant limit");
+static_assert(sizeof(PC_V3OddHuberV2) <= 128, "Vulkan push constant limit");
 static_assert(sizeof(PC_V3Assemble) <= 128, "Vulkan push constant limit");
 
 struct PC_M5aScatter {
@@ -280,8 +294,8 @@ struct PC_M5aScatter {
     int32_t nr, nc, nr_band, tr_b0;
     int32_t band_y0, band_h, rgb_in_y0, rgb_in_h;
     int32_t sy0, sy_cnt, hy0, hy_cnt;
-    int32_t frame_n, is_it0, zero_gm_only, pad0;
-    float v_scale, quad, q_scale, pad2;
+    int32_t frame_n, is_it0, zero_gm_only, eval_gls_mode;
+    float v_scale, quad, q_scale, t_shared;
 };
 
 struct PC_M5aUpdate {
@@ -292,6 +306,8 @@ struct PC_M5aUpdate {
     float tau_morozov, v_scale, rv_base, sh_base;
     float quad, k_pi_g, k_pi_c_coarse, k_pi_c;
     float sat0, wb_r, wb_b;
+    int32_t mode;
+    float k_gls, t_shared, n_eff_mod;
 };
 
 struct PC_M5aJacobian {
@@ -311,6 +327,8 @@ struct PC_M5bFft {
     int32_t includes_pix_ap;
     int32_t tr_b0, n_fb_zones;
     float wb_r, wb_b;
+    int32_t parity_yx;
+    float m5a_alpha;
 };
 
 struct PC_M5bClamp {
@@ -319,6 +337,8 @@ struct PC_M5bClamp {
     int32_t focus_h, focus_w, has_focus, wg_x;
     float rv, sh, quad, wb_r;
     float wb_b, sat0;
+    float psf_sigma_tile, str;
+    int32_t out_scale, is_astro;
 };
 
 static_assert(sizeof(PC_M5aScatter) <= 128, "Vulkan push constant limit");
@@ -491,6 +511,14 @@ inline float quick_pct_gpu_helper(std::vector<float>& v, float q) {
     return v[idx];
 }
 
+inline bool is_periodic_bayer_cfa(const uint8_t (&p)[6][6]) noexcept {
+    const int a=p[0][0], b=p[0][1], c=p[1][0], d=p[1][1];
+    if (!((a==1 && d==1 && b+c==2 && b!=c) || (b==1 && c==1 && a+d==2 && a!=d))) return false;
+    for (int y=0;y<6;++y) for (int x=0;x<6;++x)
+        if (p[y][x]!=p[y&1][x&1]) return false;
+    return true;
+}
+
 struct Stage45GpuJob {
     int H1 = 0, W1 = 0, N = 0, n_threads = 1;
     bool is_clean_plate = false;
@@ -558,6 +586,10 @@ struct Stage45GpuJob {
     int tile_spec_w = 0;
     int tile_spec_px = 64;
     int highlight_mode = 0;               // 0=legacy, 1=oklab-stage, 2=hard-clip
+    int chroma_pyr_levels = 5;            // 5=GC2S 6-level dual-slot pyramid, 3=legacy Laplacian 4-level fallback
+    bool low_mem_arena = false;           // release persistent GPU frame/flow arena slots immediately after Stage 4B
+    size_t out_gc2s_logical_bytes = 0;
+    size_t out_gc2s_net_new_bytes = 0;
     float* fisher_comp_out = nullptr;
     bool is_1x_mode = false;
     bool disable_ha_fallback = false;
@@ -580,9 +612,18 @@ struct Stage45GpuJob {
 
     // Internal ROI/global statistics contract shared by the two backends.
     int full_H1 = 0, full_W1 = 0, origin_y = 0, origin_x = 0;
+    // Optional full-sensor optical frame for Stage 4 Chroma LCA (keeps Stage 5 RL psf_zones crop-local).
+    int opt_full_H1 = 0, opt_full_W1 = 0, opt_origin_y = 0, opt_origin_x = 0;
+    int eff_opt_full_H1() const noexcept { return opt_full_H1 > 0 ? opt_full_H1 : (full_H1 > 0 ? full_H1 : H1); }
+    int eff_opt_full_W1() const noexcept { return opt_full_W1 > 0 ? opt_full_W1 : (full_W1 > 0 ? full_W1 : W1); }
+    int eff_opt_origin_y() const noexcept { return opt_full_H1 > 0 ? opt_origin_y : origin_y; }
+    int eff_opt_origin_x() const noexcept { return opt_full_W1 > 0 ? opt_origin_x : origin_x; }
     int fcomp_origin_y = 0;
     double global_eta = -1.0, global_mean_g = -1.0;
     float global_edge_p80 = -1.0f;
+    float global_edge_p80_den = -1.0f;
+    float global_kr_neutral = 0.0f, global_kb_neutral = 0.0f;
+    bool has_global_neutral = false;
     bool eta_only = false;
     int core_y0 = 0, core_x0 = 0, core_y1 = 0, core_x1 = 0;
     double out_eta_sum = 0.0;
@@ -877,7 +918,10 @@ inline double compute_global_eta_direct(Stage45GpuJob& j) {
     return std::max(0.01, tot_sum / double(std::max<int64_t>(1, tot_cnt)));
 }
 
+inline void ensure_v3_global_chroma_stats(Stage45GpuJob& j);
+
 inline double compute_global_eta_direct_v3(Stage45GpuJob& j) {
+    ensure_v3_global_chroma_stats(j);
     const int H = j.H1, W = j.W1, Hh = H / 2, Wh = W / 2;
     const int Eh = (H + 3) / 4, Ew = (W + 3) / 4;
     const int out_scale = j.is_1x_mode ? 1 : 2;
@@ -986,7 +1030,10 @@ inline double compute_global_eta_direct_v3(Stage45GpuJob& j) {
                 const float v_loc = std::max(1e-10f, 2.0f * (sig0_ref + gain_ref * a_pos));
                 const float snr2 = (0.25f * (gx_g * gx_g + gy_g * gy_g)) / v_loc;
                 const float gamma = snr2 / (1.0f + snr2);
-                const float icx = j.inv_cov[hi * 3 + 0], icy = j.inv_cov[hi * 3 + 1], icz = j.inv_cov[hi * 3 + 2];
+                float icx = j.inv_cov[hi * 3 + 0], icy = j.inv_cov[hi * 3 + 1], icz = j.inv_cov[hi * 3 + 2];
+                if (j.tile_spec_map) {
+                    eval_tile_modulated_icov(j, r, c, icx, icy, icz);
+                }
                 const float iso = 0.5f * (icx + icz);
                 const float axx = scale_g * (iso + gamma * (icx - iso));
                 const float axy = scale_g * (gamma * icy);
@@ -1153,6 +1200,126 @@ inline double compute_global_eta_direct_v3(Stage45GpuJob& j) {
     return std::max(0.005, tot_sum / double(std::max<int64_t>(1, tot_cnt)));
 }
 
+inline void ensure_v3_global_chroma_stats(Stage45GpuJob& j) {
+    if (j.has_global_neutral && j.global_edge_p80_den >= 0.0f) return;
+    const int H = j.H1, W = j.W1;
+    double mean_g = j.global_mean_g;
+    if (mean_g < 0.0 && j.g0_ha_1x && H > 0 && W > 0) {
+        const size_t npx = size_t(H) * size_t(W);
+        double acc = 0.0;
+        for (size_t i = 0; i < npx; i += 16) acc += std::max(0.0f, j.g0_ha_1x[i]);
+        mean_g = acc / double((npx + 15) / 16);
+    }
+    if (mean_g < 0.0) mean_g = 0.01;
+
+    if (j.global_edge_p80_den < 0.0f && j.g0_ha_1x && H >= 7 && W >= 7) {
+        static constexpr float kw5[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+        auto box5_g = [&](int r, int c) noexcept -> float {
+            float acc = 0.0f;
+            for (int dy = -2; dy <= 2; ++dy) {
+                const float* row = j.g0_ha_1x + size_t(r + dy) * W;
+                float rsum = 0.0f;
+                for (int dx = -2; dx <= 2; ++dx) rsum += kw5[dx + 2] * row[c + dx];
+                acc += kw5[dy + 2] * rsum;
+            }
+            return acc;
+        };
+        // Mirrored 8-pixel grid: transposition/reflection swaps the two
+        // directional marginal distributions, including at the last partial tile.
+        auto positions = [](int extent) {
+            std::vector<int> p;
+            for (int i=3; i<=(extent-1)/2; i+=8) {
+                p.push_back(i);
+                if (extent-1-i != i) p.push_back(extent-1-i);
+            }
+            std::sort(p.begin(),p.end());
+            return p;
+        };
+        const auto ys=positions(H), xs=positions(W);
+        std::vector<float> den_edges;
+        den_edges.reserve(2*ys.size()*xs.size());
+        for (int r:ys) for (int c:xs) {
+            den_edges.push_back(std::fabs(box5_g(r,c+1)-box5_g(r,c-1)));
+            den_edges.push_back(std::fabs(box5_g(r+1,c)-box5_g(r-1,c)));
+        }
+        if (!den_edges.empty()) {
+            const float p80_raw = quick_pct_gpu_helper(den_edges, 0.80f);
+            const float g_ref = std::max(0.0f, float(mean_g));
+            const float nlt2 = gpu_eval_nlt_sq(j.q_nlt_s0, j.q_nlt_s1, j.q_nlt_s2, g_ref);
+            const float sig0_r = (j.frame_read_vars && j.N > 0) ? j.frame_read_vars[0] : float(j.pg_sig0_sq);
+            const float gain_r = (j.frame_shot_coeffs && j.N > 0) ? j.frame_shot_coeffs[0] : float(j.pg_gain);
+            const float sig_1f = std::sqrt(std::max(0.0f, sig0_r + gain_r * g_ref + j.q_luma_var * nlt2));
+            const float noise_p80 = 0.28f * sig_1f;
+            j.global_edge_p80_den = std::sqrt(std::max(0.0f, p80_raw * p80_raw - noise_p80 * noise_p80));
+        } else {
+            j.global_edge_p80_den = std::max(0.0f, j.global_edge_p80);
+        }
+    } else if (j.global_edge_p80_den < 0.0f) {
+        j.global_edge_p80_den = std::max(0.0f, j.global_edge_p80);
+    }
+
+    if (!j.has_global_neutral) {
+        float kr = 0.0f, kb = 0.0f;
+        if (!j.is_astro && j.frames_lin && !j.frames_lin->empty() &&
+            (*j.frames_lin)[0].size() >= size_t(H) * size_t(W) && H >= 8 && W >= 8) {
+            const float* raw0 = (*j.frames_lin)[0].data();
+            const float sat0 = (j.frame_sat_levels && j.N > 0) ? j.frame_sat_levels[0] : 0.985f;
+            const float raw_clip = 0.85f * sat0;
+            const float g_lo = std::max(1e-4f, 0.30f * float(mean_g));
+            std::vector<float> rat_r, rat_b;
+            rat_r.reserve(size_t(H / 8) * size_t(W / 8));
+            rat_b.reserve(size_t(H / 8) * size_t(W / 8));
+            for (int r0 = 0; r0 + 8 <= H; r0 += 8) {
+                for (int c0 = 0; c0 + 8 <= W; c0 += 8) {
+                    double s_c[3] = {0.0, 0.0, 0.0};
+                    int n_c[3] = {0, 0, 0};
+                    bool clipped = false;
+                    for (int dy = 0; dy < 8 && !clipped; ++dy) {
+                        const int rr = r0 + dy;
+                        const float* rptr = raw0 + size_t(rr) * W + c0;
+                        for (int dx = 0; dx < 8; ++dx) {
+                            const float v = rptr[dx];
+                            if (v >= raw_clip) { clipped = true; break; }
+                            const uint8_t ch = j.cfa6x6[rr % 6][(c0 + dx) % 6];
+                            if (ch < 3) { s_c[ch] += double(v); ++n_c[ch]; }
+                        }
+                    }
+                    if (clipped || n_c[0] < 4 || n_c[1] < 8 || n_c[2] < 4) continue;
+                    const float gm = float(s_c[1] / double(n_c[1]));
+                    if (gm < g_lo || gm > 0.75f) continue;
+                    const float rm = j.wb_r * float(s_c[0] / double(n_c[0]));
+                    const float bm = j.wb_b * float(s_c[2] / double(n_c[2]));
+                    rat_r.push_back((rm - gm) / gm);
+                    rat_b.push_back((bm - gm) / gm);
+                }
+            }
+            if (rat_r.size() >= 32) {
+                const float med_r = std::max(-0.35f, std::min(0.35f, quick_pct_gpu_helper(rat_r, 0.50f)));
+                const float med_b = std::max(-0.35f, std::min(0.35f, quick_pct_gpu_helper(rat_b, 0.50f)));
+                const uint32_t packed = heraw_gc2s::pack_f16x2(med_r, med_b);
+                heraw_gc2s::unpack_f16x2(packed, kr, kb);
+            }
+        }
+        j.global_kr_neutral = kr;
+        j.global_kb_neutral = kb;
+        j.has_global_neutral = true;
+    }
+}
+
+inline float compute_v3_gc2s_edge_base(const Stage45GpuJob& j, double mean_g, float sigma_c_base) noexcept {
+    if (j.chroma_pyr_levels >= 5) {
+        if (j.is_astro) return 0.14f;
+        const float g_floor = 0.012f * float(std::max(1e-7, mean_g));
+        if (j.global_edge_p80_den >= 0.0f) {
+            return std::max(g_floor, 2.2f * j.global_edge_p80_den + g_floor);
+        }
+    }
+    return (j.global_edge_p80 >= 0.0f)
+        ? std::max(j.is_astro ? 0.14f : 3.0f * std::max(1e-8f, 0.5f * sigma_c_base),
+                   2.2f * j.global_edge_p80 + 0.03f * float(std::max(1e-7, mean_g)))
+        : std::max(0.075f * float(std::max(1e-7, mean_g)), 4.0f * sigma_c_base);
+}
+
 template<class Run>
 bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = false) {
     const auto plan_start=std::chrono::steady_clock::now();
@@ -1250,10 +1417,7 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
     // Global statistics use the caller's full-resolution green anchor so that
     // signal/edge thresholds are identical for full and streamed execution.
     Stage45GpuJob global = job;
-    for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) {
-        const uint8_t canonical = (r & 1) ? ((c & 1) ? 2 : 1) : ((c & 1) ? 1 : 0);
-        if (job.cfa6x6[r][c] != canonical) global.is_xtrans = true;
-    }
+    global.is_xtrans = job.is_xtrans || !is_periodic_bayer_cfa(job.cfa6x6);
     const bool external_stripe = (job.full_H1 > 0 && job.full_W1 > 0);
     if (!external_stripe) {
         global.full_H1 = H; global.full_W1 = W;
@@ -1275,6 +1439,9 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
             edges.push_back(std::fabs(job.g0_ha_1x[size_t(r) * W + c + 2] -
                                       job.g0_ha_1x[size_t(r) * W + c]));
         global.global_edge_p80 = quick_pct_gpu_helper(edges, 0.80f);
+    }
+    if (job.math_v3_unified && (!external_stripe || !global.has_global_neutral || global.global_edge_p80_den < 0.0f)) {
+        ensure_v3_global_chroma_stats(global);
     }
     auto finish = [&]() {
         if (!job.keep_frames_lin)
@@ -1318,6 +1485,8 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
             job.out_device_label = global.out_device_label;
             job.out_peak_tile_pixels = pixels;
             job.out_tile_count = 1;
+            job.out_gc2s_logical_bytes = global.out_gc2s_logical_bytes;
+            job.out_gc2s_net_new_bytes = global.out_gc2s_net_new_bytes;
             job.out_wall_seconds=global.out_wall_seconds;
             job.out_wall_seconds[1] += direct_eta_dt;
             job.out_device_seconds=global.out_device_seconds;
@@ -1329,11 +1498,12 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
         // then six 5-tap a-trous levels (2 * sum(1,2,...,32)), median/glint;
         // finally two PSF convolutions per RL iteration at 2x resolution.
         const int psf_radius = make_olpf_psf_pc(1, 1, 0, job.psf_sigma, job.olpf_mode).radius;
+        const bool v3_gc2s = job.math_v3_unified && (job.chroma_pyr_levels >= 5);
         int halo = 12;
         if (job.math_v3_unified) {
             halo = 16;
             if (job.denoise_strength > 1e-4f) halo += 96;
-            if (job.chroma_denoise > 1e-4f) halo += 68;
+            if (job.chroma_denoise > 1e-4f) halo = v3_gc2s ? std::max(halo + 68, 192) : (halo + 68);
             if (!job.defer_optical_psf && job.psf_iters > 0) halo += job.psf_iters * psf_radius + 8;
         } else {
             if (job.denoise_strength > 1e-4f) halo += 7 * 2 * 16 / 2 + 32 + 48 + 4;
@@ -1348,9 +1518,10 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
         if (job.frame_ois_shifts) for (float f : *job.frame_ois_shifts) {
             ois = std::max(ois, std::fabs(f));
         }
-        // 80 input pixels align all five DCT 10-pixel workgroup lattices,
-        // half-grid guides, eta samples and pyramid downsampling.
-        const int core = std::max(80, (job.tile_size_1x / 80) * 80);
+        // 80 input pixels align legacy DCT 10-pixel workgroup lattices;
+        // 96 = lcm(24, 32) aligns X-Trans 6x6, 4x4 eta, 64x64 2x FFT, and GC2S L=5 32x32 dyadic cells.
+        const int tile_align = v3_gc2s ? 96 : 80;
+        const int core = std::max(tile_align, (job.tile_size_1x / tile_align) * tile_align);
         struct Tile { int y, x, h, w, y0, x0, y1, x1; };
         std::vector<Tile> tiles;
         int min_core = core, peak_w = 0, peak_h = 0, splits = 0;
@@ -1537,21 +1708,21 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
                     }
                 }
             }
-            t.y0 = int(std::max(0.0, lo_y)) / 80 * 80;
-            t.x0 = int(std::max(0.0, lo_x)) / 80 * 80;
-            t.y1 = std::min(H, (int(std::ceil(std::min(double(H), hi_y))) + 79) / 80 * 80);
-            t.x1 = std::min(W, (int(std::ceil(std::min(double(W), hi_x))) + 79) / 80 * 80);
+            t.y0 = int(std::max(0.0, lo_y)) / tile_align * tile_align;
+            t.x0 = int(std::max(0.0, lo_x)) / tile_align * tile_align;
+            t.y1 = std::min(H, (int(std::ceil(std::min(double(H), hi_y))) + (tile_align - 1)) / tile_align * tile_align);
+            t.x1 = std::min(W, (int(std::ceil(std::min(double(W), hi_x))) + (tile_align - 1)) / tile_align * tile_align);
         };
         std::function<bool(const Tile&)> plan_tile = [&](const Tile& requested) {
             Tile t=requested;
             bound_roi(t, halo);
             size_t area = size_t(t.y1 - t.y0) * (t.x1 - t.x0);
             if (area > job.max_tile_pixels || area > size_t(std::numeric_limits<int>::max() / 4)) {
-                const bool split_y = t.h > 80 && (t.h >= t.w || t.w <= 80);
-                if (split_y || t.w > 80) {
+                const bool split_y = t.h > tile_align && (t.h >= t.w || t.w <= tile_align);
+                if (split_y || t.w > tile_align) {
                     ++splits;
                     const int len = split_y ? t.h : t.w;
-                    const int split = std::max(80, (len / 2) / 80 * 80);
+                    const int split = std::max(tile_align, (len / 2) / tile_align * tile_align);
                     Tile a = t, b = t;
                     if (split_y) { a.h = split; b.y += split; b.h -= split; }
                     else { a.w = split; b.x += split; b.w -= split; }
@@ -1625,6 +1796,8 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
                 sub.arena_peak_1x_pixels = job.out_peak_tile_pixels;
                 sub.H1 = t.y1 - t.y0; sub.W1 = t.x1 - t.x0;
                 sub.origin_y = global.origin_y + t.y0; sub.origin_x = global.origin_x + t.x0;
+                sub.opt_origin_y = global.eff_opt_origin_y() + t.y0;
+                sub.opt_origin_x = global.eff_opt_origin_x() + t.x0;
                 sub.eta_only = pass == 0;
                 sub.core_y0 = t.y - t.y0; sub.core_x0 = t.x - t.x0;
                 sub.core_y1 = sub.core_y0 + t.h; sub.core_x1 = sub.core_x0 + t.w;
@@ -1665,6 +1838,8 @@ bool run_stage45_streamed(Stage45GpuJob& job, Run run, bool use_direct_eta = fal
                     job.out_wall_seconds[i]+=sub.out_wall_seconds[i];
                     job.out_device_seconds[i]+=sub.out_device_seconds[i];
                 }
+                job.out_gc2s_logical_bytes = std::max(job.out_gc2s_logical_bytes, sub.out_gc2s_logical_bytes);
+                job.out_gc2s_net_new_bytes = std::max(job.out_gc2s_net_new_bytes, sub.out_gc2s_net_new_bytes);
                 job.out_has_device_timing=job.out_has_device_timing||sub.out_has_device_timing;
                 const auto stitch_start=std::chrono::steady_clock::now();
                 job.out_device_label = sub.out_device_label;
@@ -1831,15 +2006,11 @@ inline void build_v3_guides_header(
 
         float unit_mw = 1.0f;
         if (!j.is_virtual_nd && n < int(motion.size()) && !motion[n].empty()) {
-            for (float m : motion[n]) {
-                if (m != 1.0f) { unit_mw = 0.0f; break; }
-            }
+            unit_mw = 0.0f;
         }
         float has_flow = 0.0f;
         if (n < int(fy.size()) && n < int(fx.size()) && !fy[n].empty() && !fx[n].empty()) {
-            for (size_t i = 0; i < fy[n].size(); ++i) {
-                if (fy[n][i] != 0.0f || fx[n][i] != 0.0f) { has_flow = 1.0f; break; }
-            }
+            has_flow = 1.0f;
         }
         float ois[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (j.frame_ois_shifts && j.frame_ois_shifts->size() >= size_t(n + 1) * 4) {
@@ -1852,6 +2023,35 @@ inline void build_v3_guides_header(
     }
 }
 
+inline constexpr size_t kStage5bCovTableFloats = 544;
+
+inline void build_v3_stage5b_cov_table(
+    const Stage45GpuJob& j, double eta_eff, float out_lut[kStage5bCovTableFloats]
+) {
+    for (int lv = 0; lv <= 3; ++lv) {
+        heraw_stage5b::pack_v3_cov_lut_level(lv, 3, j.wb_r, j.wb_b, 1.0f, 1.0f, 0, 0, out_lut + lv * 108);
+    }
+    const double cd = std::max(0.0, double(j.chroma_denoise));
+    const double cd2 = cd * cd;
+    const double eta_q = eta_eff + double(j.q_corr_gain) * std::max(0.0, 1.0 - eta_eff);
+    const double q_eff = 0.5 * (std::max(0.0, double(j.q_luma_var)) + std::max(0.0, double(j.q_chroma_var)));
+    out_lut[432] = float(cd2 * std::max(0.0, eta_eff));
+    out_lut[433] = float(cd2 * std::max(0.0, eta_q) * q_eff);
+    double w_a = 0.0, w_b = 0.0;
+    for (int n = 0; n < j.N; ++n) {
+        const double fw = std::max(0.0, double(gpu_frame_weight(j, n)));
+        if ((((n + 1) >> 1) & 1) == 0) w_a += fw;
+        else                           w_b += fw;
+    }
+    const double w_tot = w_a + w_b;
+    out_lut[434] = (j.N >= 2 && w_a > 0.05 * w_tot && w_b > 0.05 * w_tot && w_tot > 1e-12)
+        ? float(std::sqrt((w_a / w_tot) * (w_b / w_tot)))
+        : 0.0f;
+    out_lut[435] = 0.0f;
+    const float eta_rb_rel = j.is_xtrans ? 1.25f : 2.00f;
+    heraw_stage5b::pack_v3_cov_lut_level(0, 0, j.wb_r, j.wb_b, eta_rb_rel, eta_rb_rel, 0, 0, out_lut + 436);
+}
+
 inline void build_v3_stage5_lut_blob(
     const Stage45GpuJob& j, int out_scale, double eta_eff, float min_g, float max_g,
     double sig2_in, double gain_in, std::vector<float>& blob,
@@ -1861,9 +2061,13 @@ inline void build_v3_stage5_lut_blob(
     constexpr int LUT_N = 256;
     blob.assign(size_t(kLutSize), 0.0f);
 
-    const float sig0_total_mean = std::max(1e-12f, float(sig2_in));
-    out_u_min = std::min(min_g - 0.01f, -4.0f * std::sqrt(sig0_total_mean) - 1e-4f);
-    out_u_max = std::max(1.05f, max_g + 0.05f);
+    const float sig0_total_mean = std::max(1e-16f, float(sig2_in));
+    const float sig0_sd = std::sqrt(sig0_total_mean);
+    const float span_g_lut = std::max(1e-6f, max_g - min_g);
+    out_u_min = std::max(std::min(min_g, 0.0f), -6.0f * sig0_sd) - 4.0f * sig0_sd;
+    out_u_max = (j.q_luma_var > 0.0f)
+        ? std::max(1.05f, max_g + 0.05f)
+        : std::max(1e-5f, std::max(0.0f, max_g) + 0.10f * span_g_lut);
     const float du = (out_u_max - out_u_min) / float(LUT_N - 1);
     out_inv_du = 1.0f / du;
 
@@ -1898,7 +2102,7 @@ inline void build_v3_stage5_lut_blob(
             const float ns = eval_nlt_s(float(up));
             const double v = double(sig0_pg_scaled) + double(gain_pg_scaled) * up
                            + eta_q * double(q_row_val) * double(ns) * double(ns);
-            return std::max(1e-12, v);
+            return std::max(1e-18, v);
         };
 
         float* fwd = blob.data() + kOffVstFwd + b * LUT_N;
@@ -1924,7 +2128,7 @@ inline void build_v3_stage5_lut_blob(
             if (uk <= 0.0) {
                 ds2[k] = 0.0f;
             } else {
-                const double hh = 1e-4;
+                const double hh = std::max(1e-9, 1e-3 * double(du));
                 const double vm = var_u(std::max(0.0, uk - hh));
                 const double vp = var_u(uk + hh);
                 ds2[k] = float(std::max(0.0, (vp - vm) / (2.0 * hh + (uk < hh ? uk - hh : 0.0))));
@@ -2098,6 +2302,7 @@ bool run_sensor_residual_gpu(const SensorResidualJob& job);
 
 struct M5aGlsGpuJob {
     int H1 = 0, W1 = 0, N = 0, out_scale = 2, n_threads = 1, tile = 64;
+    int full_H1 = 0, full_W1 = 0, origin_y = 0, origin_x = 0;
     int iterations = 1;
     float morozov_target = 1.05f;
     float lca_r_k1 = 0.0f, lca_r_k2 = 0.0f;
@@ -2123,9 +2328,12 @@ struct M5aGlsGpuJob {
     const float* fisher_comp = nullptr;
     float* rgb = nullptr;
     int diagnostic_stride = 1;
+    bool retain_tile_stats = false;
     double out_before = 0.0, out_after = 0.0, out_rms_update = 0.0;
     size_t out_samples = 0, out_changed = 0;
+    size_t out_gls_active_tiles = 0, out_gls_total_tiles = 0;
     int out_iterations = 0;
+    std::vector<uint32_t> out_tile_stats_it0;
     std::string out_err;
 };
 bool run_m5a_gls_gpu(M5aGlsGpuJob& job);
@@ -2141,11 +2349,12 @@ struct M5bZoneParam {
 struct M5bDeconvGpuJob {
     float* rgb = nullptr;
     int H = 0, W = 0, n_threads = 1;
+    int full_H = 0, origin_y = 0;
     int olpf_mode = 0, out_scale = 2, psf_iters = 4;
     float psf_sigma_2x = 1.05f, strength = 1.0f;
     bool is_astro = false;
     bool includes_pix_ap = false;
-    float m5a_gamma = 1.0f, photo_shelf_k = 0.0f;
+    float m5a_gamma = 1.0f, m5a_alpha = 0.0f, photo_shelf_k = 0.0f;
     float n_eff_burst = -1.0f;
     float wb_r = 1.0f, wb_b = 1.0f, sat0 = 1.0e6f;
     float read_variance = 1e-6f, shot = 0.0f, quad = 0.0f;
@@ -2177,5 +2386,23 @@ struct SiliconCleanupGpuJob {
     std::string out_err;
 };
 bool run_silicon_cleanup_gpu(SiliconCleanupGpuJob& job);
+
+struct V3OddHuberDiagGpuJob {
+    PC_V3OddHuberV2 pc{};
+    const float* in_dRB_interleaved = nullptr; // [H * W * 2]
+    const float* in_G = nullptr;               // [H * W]
+    const float* guide_half_f4 = nullptr;      // [Hh * Wh * 4]
+    const float* cov_lut = nullptr;            // [cov_lut_floats]
+    size_t cov_lut_floats = 108;
+    float* out_dRB_interleaved = nullptr;      // [H * W * 2]
+    float* out_diag_f8 = nullptr;              // optional [H * W * 8]: {q_var, d_diff_r, d_diff_b, q_amp, sp_rr, sp_rb, sp_bb, base_bypass}
+    std::string out_device_label;
+    std::string out_kernel_name;
+    std::string out_err;
+};
+bool run_v3_odd_huber_v2_diag_gpu(V3OddHuberDiagGpuJob& job);
+void release_gpu_transient_arenas();
+void reset_gpu_peak_alloc_bytes();
+uint64_t query_gpu_peak_alloc_bytes();
 
 } // namespace heraw_gpu

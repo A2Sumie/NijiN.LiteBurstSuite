@@ -107,7 +107,7 @@ float anc_diff(int yi, int xi, uint tch, float wb, float fallback_g, float v_1px
         float mv = sv_c * inv_sw, mg = sg_c * inv_sw;
         float cov_vg = svg_c * inv_sw - mv * mg;
         float var_g_sig = max(0.0, (sgg_c * inv_sw - mg * mg) - v_1px);
-        float v_gate = max(8.0 * v_1px, 2.5e-4);
+        float v_gate = max(8.0 * v_1px, 1e-4 * mg * mg + 1e-10);
         if (var_g_sig > v_gate && cov_vg < 0.45 * var_g_sig) {
             float raw_b = clamp(max(0.0, cov_vg) / max(1e-12, var_g_sig), 0.0, 1.0);
             float g_str = clamp((var_g_sig - v_gate) / v_gate, 0.0, 1.0);
@@ -123,7 +123,7 @@ float anc_diff(int yi, int xi, uint tch, float wb, float fallback_g, float v_1px
         if (u_k < d_mn1) { d_mn2 = d_mn1; d_mn1 = u_k; } else if (u_k < d_mn2) { d_mn2 = u_k; }
         if (u_k > d_mx1) { d_mx2 = d_mx1; d_mx1 = u_k; } else if (u_k > d_mx2) { d_mx2 = u_k; }
     }
-    float n_floor = 3.5 * wb * sqrt(max(1e-12, v_1px));
+    float n_floor = 3.5 * wb * sqrt(max(1e-16, v_1px));
     out_span = (d_cnt >= 4 && d_mx2 > d_mn2) ? max(0.0, (d_mx2 - d_mn2) - n_floor) : 0.0;
     return (sum_w6 > 1e-12) ? ((sum_v6 - beta_c * sum_g6) / sum_w6 - (1.0 - beta_c) * g_bar_h) : 0.0;
 }
@@ -139,7 +139,7 @@ void main() {
     float gy = icov_guide[min(r + 1, pc.Hh - 1) * pc.Wh + c].w - icov_guide[max(r - 1, 0) * pc.Wh + c].w;
     float grad_sq = 0.25 * (gx * gx + gy * gy);
     float v_1px = pc.sig0_ref + pc.gain_ref * max(0.0, ic.w);
-    float v_loc = max(1e-10, 2.0 * v_1px);
+    float v_loc = max(1e-16, 2.0 * v_1px);
     float g_mn = 1e30, g_mx = -1e30;
     int g_cnt = 0;
     int y0_a = max(0, 2 * r - 1), y1_a = min(pc.H1 - 1, 2 * r + 2);

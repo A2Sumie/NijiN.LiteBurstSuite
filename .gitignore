@@ -1,9 +1,11 @@
 # Compiled binaries & build artifacts
 /build/
 /nijinLBS
+/nijinLBS_observer
 /nijinLBS_gui
 /nijinLBS_linux
 /nijinLBS_asan
+/optics_test_output/
 /*.exe
 /*.o
 /*.dSYM/

@@ -204,7 +204,7 @@ struct CacheProfile {
     }
 
     int ibp_tile() const {
-        return (l2_per_core_bytes >= 960u * 1024u) ? 96 : 64;
+        return 64;
     }
 
     int rl_band_rows(int W, int active_threads = 0) const {

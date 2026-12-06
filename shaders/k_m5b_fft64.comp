@@ -7,7 +7,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer B0 { float rgb_in[]; };
 layout(set = 0, binding = 1) readonly buffer B1 { float params[]; };
 layout(set = 0, binding = 2) readonly buffer B2 { float focus_half[]; };
-layout(set = 0, binding = 3) writeonly buffer B3 { float rgb_dec[]; };
+layout(set = 0, binding = 3) buffer B3 { float rgb_dec[]; };
 layout(set = 0, binding = 4) writeonly buffer B4 { float tile_act[]; };
 
 layout(push_constant) uniform PC {
@@ -20,6 +20,9 @@ layout(push_constant) uniform PC {
     float photo_shelf_k;
     int includes_pix_ap;
     int tr_b0, n_fb_zones;
+    float wb_r, wb_b;
+    int parity_yx;
+    float m5a_alpha;
 } pc;
 
 shared float s_re[64][33];
@@ -35,11 +38,30 @@ int reflect_clamp_i(int i, int n) {
     return i;
 }
 
+float pou_hann64(int idx) {
+    float s = sin(3.14159265359 * (float(idx) + 0.5) * (1.0 / 64.0));
+    return s * s;
+}
+
 float load_patch_ch(int tile_y0, int tile_x0, int r, int c, int ch) {
     int gy = reflect_clamp_i(tile_y0 + r, pc.H);
     int gx = reflect_clamp_i(tile_x0 + c, pc.W);
     int sy = clamp(gy - pc.in_y0, 0, pc.in_h - 1);
     return rgb_in[(sy * pc.W + gx) * 3 + ch];
+}
+
+void accum_pou_orig_ch(int tid, int tile_y0, int tile_x0, int ch) {
+    for (int it = 0; it < 16; ++it) {
+        int k = tid + it * 256;
+        int r = k >> 6, c = k & 63;
+        int gy = tile_y0 + r, gx = tile_x0 + c;
+        if (gy >= pc.band_y0 && gy < pc.band_y0 + pc.band_h && gx >= 0 && gx < pc.W) {
+            int sy = clamp(gy - pc.in_y0, 0, pc.in_h - 1);
+            float wgt = pou_hann64(r) * pou_hann64(c);
+            rgb_dec[((gy - pc.band_y0) * pc.W + gx) * 3 + ch] += wgt * rgb_in[(sy * pc.W + gx) * 3 + ch];
+        }
+    }
+    barrier();
 }
 
 float fft64_fwd(int tid, int tile_y0, int tile_x0, int ch) {
@@ -192,7 +214,7 @@ float fft64_fwd(int tid, int tile_y0, int tile_x0, int ch) {
     return mu;
 }
 
-void fft64_inv_store(int tid, float mu, int core_top, int core_left, int core_h, int core_w, int ch) {
+void fft64_inv_store(int tid, float mu, int tile_y0, int tile_x0, int ch) {
     if (tid < 64) {
         int ky = tid;
         float c0r = s_re[ky][0], c0i = s_im[ky][0];
@@ -319,16 +341,17 @@ void fft64_inv_store(int tid, float mu, int core_top, int core_left, int core_h,
         int k = tid + it * 256;
         int r = k >> 5;
         int c = k & 31;
-        int lr = r - 12;
-        if (lr >= 0 && lr < core_h) {
-            int by = (core_top - pc.band_y0) + lr;
-            int c0 = 2 * c - 12;
-            int c1 = c0 + 1;
-            if (c0 >= 0 && c0 < core_w) {
-                rgb_dec[(by * pc.W + core_left + c0) * 3 + ch] = inv_n * s_re[r][c] + mu;
+        int gy = tile_y0 + r;
+        if (gy >= pc.band_y0 && gy < pc.band_y0 + pc.band_h) {
+            int by = gy - pc.band_y0;
+            float wy = pou_hann64(r);
+            int c0 = 2 * c, c1 = c0 + 1;
+            int gx0 = tile_x0 + c0, gx1 = tile_x0 + c1;
+            if (gx0 >= 0 && gx0 < pc.W) {
+                rgb_dec[(by * pc.W + gx0) * 3 + ch] += (wy * pou_hann64(c0)) * (inv_n * s_re[r][c] + mu);
             }
-            if (c1 >= 0 && c1 < core_w) {
-                rgb_dec[(by * pc.W + core_left + c1) * 3 + ch] = inv_n * s_im[r][c] + mu;
+            if (gx1 >= 0 && gx1 < pc.W) {
+                rgb_dec[(by * pc.W + gx1) * 3 + ch] += (wy * pou_hann64(c1)) * (inv_n * s_im[r][c] + mu);
             }
         }
     }
@@ -350,10 +373,13 @@ float eval_lam(int r2, float lam_b[3]) {
     return lam_b[1] + (tl * tl * (3.0 - 2.0 * tl)) * (lam_b[2] - lam_b[1]);
 }
 
-void eval_a9_w(float a_ch, float r_dsk, float h_re, float h_im, float lam, float t_sh, out float out_wr, out float out_wi) {
+void eval_a9_w(float a_ch, float r_dsk, float h_re, float h_im, float lam, float biharm, float t_sh, out float out_wr, out float out_wi) {
     float h2 = h_re * h_re + h_im * h_im;
-    float denom = max(1e-12, h2 + lam);
-    float w_raw_re = (h_re * t_sh + lam) / denom;
+    float l0 = max(0.0, lam);
+    float l2 = 0.02 * l0;
+    float h2_comp = max(0.0, 1.0 - h2);
+    float denom = max(h2 + l0 * h2_comp + l2 * max(0.0, biharm), 1.0e-6);
+    float w_raw_re = (h_re * t_sh + l0 * h2_comp) / denom;
     float w_raw_im = (-h_im * t_sh) / denom;
     float dw_re = a_ch * (w_raw_re - 1.0);
     float dw_im = a_ch * w_raw_im;
@@ -363,11 +389,18 @@ void eval_a9_w(float a_ch, float r_dsk, float h_re, float h_im, float lam, float
         dw_re *= sc;
         dw_im *= sc;
     }
-    out_wr = 1.0 + dw_re;
-    out_wi = dw_im;
+    float wr = 1.0 + dw_re, wi = dw_im;
+    float w_mag = sqrt(wr * wr + wi * wi);
+    if (w_mag > 4.0) {
+        float sc = 4.0 / w_mag;
+        wr *= sc;
+        wi *= sc;
+    }
+    out_wr = wr;
+    out_wi = wi;
 }
 
-void eval_ch_snr(int tid, float mu_c, float reg_mul, out float out_alpha, out float lam_b[3]) {
+void eval_ch_snr(int tid, float mu_c, float wb_c, float focus_gate_max, float reg_mul, out float out_alpha, out float lam_b[3]) {
     float l_hf = 0.0, l_hc = 0.0;
     float l_b0 = 0.0, l_c0 = 0.0, l_b1 = 0.0, l_c1 = 0.0, l_b2 = 0.0, l_c2 = 0.0;
     for (int kh = tid; kh < 64 * 33; kh += 256) {
@@ -397,24 +430,26 @@ void eval_ch_snr(int tid, float mu_c, float reg_mul, out float out_alpha, out fl
         sums[q] = s_tmp[0];
         barrier();
     }
-    float m_pos = max(0.0, mu_c);
+    float wb2 = wb_c * wb_c;
+    float m_pos = max(0.0, mu_c * wb_c);
     float var_c = max(1e-12, pc.rv + m_pos * (pc.sh + pc.quad * m_pos));
-    float p_hf = (sums[1] > 0.0) ? (sums[0] / sums[1]) : 0.0;
+    float p_hf = (sums[1] > 0.0) ? (wb2 * sums[0] / sums[1]) : 0.0;
     float p_nse = 4096.0 * var_c;
     float bok = (pc.is_astro != 0) ? 1.0 : clamp((p_hf - 2.0 * p_nse) / (2.0 * p_nse + 1e-12), 0.0, 1.0);
     out_alpha = pc.str * bok;
+    if (out_alpha * focus_gate_max <= 1e-4) out_alpha = 0.0;
     for (int b = 0; b < 3; ++b) {
         float bs = (b == 0) ? sums[2] : ((b == 1) ? sums[4] : sums[6]);
         float bc = (b == 0) ? sums[3] : ((b == 1) ? sums[5] : sums[7]);
-        float pb = (bc > 0.0) ? (bs / bc) : p_hf;
-        float snr_b = clamp((pb - p_nse) / (10.0 * p_nse + 10.0 * 0.0 + 1e-12), 0.0, 1.0);
+        float pb = (bc > 0.0) ? (wb2 * bs / bc) : p_hf;
+        float snr_b = clamp((pb - p_nse) / (10.0 * p_nse + 1e-12), 0.0, 1.0);
         lam_b[b] = (0.045 + (0.065 + 0.025 * float(b)) * (1.0 - snr_b)) * reg_mul;
     }
 }
 
 void apply_ch_spectrum(
     int tid, int ch, float s_maj_c, float s_min_c, float cs, float sn,
-    float olpf_c0, float olpf_d, bool apply_pix_sinc, float pix_scale,
+    float olpf_c0, float olpf_d, bool eff_inc_pix_ap, bool apply_pix_sinc, float pix_scale, float a_m5a,
     float alpha, float norm_cx, float norm_cy,
     int otf_base, int act_zb0, int act_nz, bool use_complex_otf,
     float eff_shelf_k, float inv_sw_zones, float lam_b[3]
@@ -429,7 +464,9 @@ void apply_ch_spectrum(
         int r2 = sy * sy + sx * sx;
         float lam = eval_lam(r2, lam_b);
         float u = float(sy) * two_pi_64, v = float(sx) * two_pi_64;
-        float w_rad = sqrt(u * u + v * v);
+        float w2_rad = u * u + v * v;
+        float w_rad = sqrt(w2_rad);
+        float biharm = w2_rad * w2_rad * (1.0 / 64.0);
         float t_shelf = 1.0;
         if (eff_shelf_k > 0.0) {
             float dir_g = 1.0;
@@ -444,7 +481,8 @@ void apply_ch_spectrum(
             t_shelf = 1.0 + (eff_shelf_k * dir_g) * sb * sb;
         }
         float h_olpf = (pc.olpf_mode == 0) ? 1.0 : (olpf_c0 + (1.0 - olpf_c0) * 0.5 * (cos(u * olpf_d) + cos(v * olpf_d)));
-        float h_pix = apply_pix_sinc ? max(0.0, sinc_1(u * pix_scale) * sinc_1(v * pix_scale)) : 1.0;
+        float h_pix_raw = max(0.0, sinc_1(u * pix_scale) * sinc_1(v * pix_scale));
+        float h_pix = apply_pix_sinc ? ((1.0 - a_m5a) * h_pix_raw + a_m5a) : 1.0;
         float mod_ap = h_olpf * h_pix;
         float h_re = 0.0, h_im = 0.0;
         if (use_complex_otf) {
@@ -457,9 +495,15 @@ void apply_ch_spectrum(
                 h_im += zw * params[didx + 1];
             }
             if ((ky == 0 || ky == 32) && (kx == 0 || kx == 32)) h_im = 0.0;
+            if (eff_inc_pix_ap && a_m5a > 0.0) {
+                float hp_emp = max(0.0, sinc_1(u * 0.50 * float(pc.out_scale)) * sinc_1(v * 0.50 * float(pc.out_scale)));
+                float g_a = min(4.0, 1.0 / max(0.25, hp_emp));
+                float mult = (1.0 - a_m5a) + a_m5a * g_a;
+                h_re *= mult; h_im *= mult;
+            }
             h_re *= mod_ap; h_im *= mod_ap;
             float mag = sqrt(h_re * h_re + h_im * h_im);
-            float tgt_inv = exp(0.5 * (u * u + v * v) * pc.sig_tgt * pc.sig_tgt);
+            float tgt_inv = exp(0.5 * w2_rad * pc.sig_tgt * pc.sig_tgt);
             float s_rel = (mag > 1e-5) ? min(tgt_inv, 1.0 / mag) : tgt_inv;
             h_re *= s_rel; h_im *= s_rel;
         } else {
@@ -468,10 +512,10 @@ void apply_ch_spectrum(
             h_re = exp(-0.5 * s2_c) * mod_ap;
         }
         float wr = 1.0, wi = 0.0;
-        eval_a9_w(alpha, r_disk, h_re, h_im, lam, 1.0, wr, wi);
+        eval_a9_w(alpha, r_disk, h_re, h_im, lam, biharm, 1.0, wr, wi);
         if (t_shelf > 1.00001) {
             float w1_r = 1.0, w1_i = 0.0;
-            eval_a9_w(alpha, r_disk, h_re, h_im, lam, t_shelf, w1_r, w1_i);
+            eval_a9_w(alpha, r_disk, h_re, h_im, lam, biharm, t_shelf, w1_r, w1_i);
             float dr = w1_r - wr, di = w1_i - wi;
             float w0_sq = max(1e-12, wr * wr + wi * wi);
             float rel_r = (dr * wr + di * wi) / w0_sq;
@@ -484,6 +528,12 @@ void apply_ch_spectrum(
             }
             wr += g_step * dr;
             wi += g_step * di;
+            float w_mag = sqrt(wr * wr + wi * wi);
+            if (w_mag > 4.0) {
+                float sc = 4.0 / w_mag;
+                wr *= sc;
+                wi *= sc;
+            }
         }
         float fre = s_re[ky][kx], fim = s_im[ky][kx];
         s_re[ky][kx] = fre * wr - fim * wi;
@@ -494,18 +544,21 @@ void apply_ch_spectrum(
 void main() {
     int tid = int(gl_LocalInvocationIndex);
     int ti = int(gl_WorkGroupID.x);
-    int tr = ti / pc.nc;
-    int tc = ti % pc.nc;
-    if (tr >= pc.nr_band) return;
+    int py = (pc.parity_yx >> 1) & 1, px = pc.parity_yx & 1;
+    int pc_cnt = (pc.nc - px + 1) / 2;
+    if (pc_cnt <= 0) return;
+    int tr = py + 2 * (ti / pc_cnt);
+    int tc = px + 2 * (ti % pc_cnt);
+    if (tr >= pc.nr_band || tc >= pc.nc) return;
+    int tile_idx = tr * pc.nc + tc;
 
-    int core_top = pc.band_y0 + tr * 40;
-    int core_bot = min(pc.band_y0 + pc.band_h, core_top + 40);
-    int core_left = tc * 40;
-    int core_right = min(pc.W, core_left + 40);
-    int core_h = core_bot - core_top;
-    int core_w = core_right - core_left;
-    int tile_y0 = core_top - 12;
-    int tile_x0 = core_left - 12;
+    int g_tr = pc.tr_b0 + tr;
+    int tile_y0 = g_tr * 32 - 32;
+    int tile_x0 = tc * 32 - 32;
+    int core_top = clamp(tile_y0 + 12, 0, pc.H - 1);
+    int core_bot = clamp(tile_y0 + 52, core_top + 1, pc.H);
+    int core_left = clamp(tile_x0 + 12, 0, pc.W - 1);
+    int core_right = clamp(tile_x0 + 52, core_left + 1, pc.W);
 
     float focus_gate_max = 1.0;
     if (pc.focus_h > 0 && pc.focus_w > 0 && pc.is_astro == 0) {
@@ -532,25 +585,27 @@ void main() {
     }
 
     if (pc.str * focus_gate_max <= 1e-4) {
-        if (tid == 0) tile_act[ti] = 0.0;
+        if (tid == 0) tile_act[tile_idx] = 0.0;
+        for (int ch = 0; ch < 3; ++ch) accum_pou_orig_ch(tid, tile_y0, tile_x0, ch);
         return;
     }
 
-    int otf_base = 132 + pc.n_zones * 8;
+    int otf_base = 134 + pc.n_zones * 8;
     int fb_zone_base = otf_base + ((pc.has_complex_otf != 0) ? (pc.n_zones * (3 * 64 * 33 * 2)) : 0);
     int tile_meta_base = fb_zone_base + pc.n_fb_zones * 8;
-    int g_ti = (pc.tr_b0 + tr) * pc.nc + tc;
+    int g_ti = g_tr * pc.nc + tc;
     float eff_shelf_k = params[tile_meta_base + 2 * g_ti + 0];
     bool tile_use_primary = (params[tile_meta_base + 2 * g_ti + 1] > 0.5);
     int act_nz = tile_use_primary ? pc.n_zones : pc.n_fb_zones;
-    int act_zb0 = tile_use_primary ? 132 : fb_zone_base;
+    int act_zb0 = tile_use_primary ? 134 : fb_zone_base;
     bool use_complex_otf = tile_use_primary && (pc.has_complex_otf != 0) && (act_nz > 0);
     if (!tile_use_primary && act_nz == 0 && pc.olpf_mode == 0 && pc.psf_sigma_tile <= 0.0) {
-        if (tid == 0) tile_act[ti] = 0.0;
+        if (tid == 0) tile_act[tile_idx] = 0.0;
+        for (int ch = 0; ch < 3; ++ch) accum_pou_orig_ch(tid, tile_y0, tile_x0, ch);
         return;
     }
 
-    float norm_cy = float(core_top + core_bot) * 0.5 / float(pc.H);
+    float norm_cy = (params[133] + float(core_top + core_bot) * 0.5) / max(1.0, params[132]);
     float norm_cx = float(core_left + core_right) * 0.5 / float(pc.W);
     float sig_maj = pc.psf_sigma_tile;
     float sig_min = sig_maj, ang = 0.0;
@@ -584,8 +639,17 @@ void main() {
     float olpf_d = ((pc.olpf_mode == 1) ? 0.48 : 0.55) * float(pc.out_scale);
     float ratio_ch[3] = float[3](sig_rgb[0] / s_g_ref, 1.0, sig_rgb[2] / s_g_ref);
     bool eff_inc_pix_ap = tile_use_primary && (pc.includes_pix_ap != 0);
-    bool apply_pix_sinc = !eff_inc_pix_ap && (use_complex_otf || act_nz == 0);
+    bool apply_pix_sinc = !eff_inc_pix_ap && (use_complex_otf || (act_nz == 0 && (pc.photo_shelf_k > 0.0 || pc.m5a_alpha > 0.0)));
+    float vr_maj2 = max(0.0, (sig_maj * ratio_ch[0]) * (sig_maj * ratio_ch[0]) - pc.sig_tgt * pc.sig_tgt);
+    float vb_maj2 = max(0.0, (sig_maj * ratio_ch[2]) * (sig_maj * ratio_ch[2]) - pc.sig_tgt * pc.sig_tgt);
+    if (!use_complex_otf && !apply_pix_sinc && eff_shelf_k <= 1e-5 && pc.olpf_mode == 0 &&
+        s_maj_eff * s_maj_eff <= 1e-6 && vr_maj2 <= 1e-6 && vb_maj2 <= 1e-6) {
+        if (tid == 0) tile_act[tile_idx] = 0.0;
+        for (int ch = 0; ch < 3; ++ch) accum_pou_orig_ch(tid, tile_y0, tile_x0, ch);
+        return;
+    }
     float pix_scale = (use_complex_otf ? 0.50 : 0.41) * float(pc.out_scale);
+    float a_m5a = clamp(pc.m5a_alpha, 0.0, 1.0);
     float inv_sw_zones = 0.0;
     if (use_complex_otf) {
         float swz = 0.0;
@@ -599,27 +663,36 @@ void main() {
 
     float g_mean = fft64_fwd(tid, tile_y0, tile_x0, 1);
     float alpha_g = 0.0, lam_bg[3];
-    eval_ch_snr(tid, g_mean, reg_mul, alpha_g, lam_bg);
-    apply_ch_spectrum(tid, 1, s_maj_eff, s_min_eff, cs, sn, olpf_c0, olpf_d, apply_pix_sinc, pix_scale,
-                      alpha_g, norm_cx, norm_cy, otf_base, act_zb0, act_nz, use_complex_otf, eff_shelf_k, inv_sw_zones, lam_bg);
-    barrier();
-    fft64_inv_store(tid, g_mean, core_top, core_left, core_h, core_w, 1);
+    eval_ch_snr(tid, g_mean, 1.0, focus_gate_max, reg_mul, alpha_g, lam_bg);
+    if (alpha_g <= 1e-5) {
+        accum_pou_orig_ch(tid, tile_y0, tile_x0, 1);
+    } else {
+        apply_ch_spectrum(tid, 1, s_maj_eff, s_min_eff, cs, sn, olpf_c0, olpf_d, eff_inc_pix_ap, apply_pix_sinc, pix_scale, a_m5a,
+                          alpha_g, norm_cx, norm_cy, otf_base, act_zb0, act_nz, use_complex_otf, eff_shelf_k, inv_sw_zones, lam_bg);
+        barrier();
+        fft64_inv_store(tid, g_mean, tile_y0, tile_x0, 1);
+    }
 
     float alpha_max = alpha_g;
     int rbs[2] = int[2](0, 2);
+    float wbs_rb[2] = float[2](max(0.25, pc.wb_r), max(0.25, pc.wb_b));
     for (int ci = 0; ci < 2; ++ci) {
         int ch = rbs[ci];
         float mu_c = fft64_fwd(tid, tile_y0, tile_x0, ch);
         float alpha_c = 0.0, lam_bc[3];
-        eval_ch_snr(tid, mu_c, reg_mul, alpha_c, lam_bc);
+        eval_ch_snr(tid, mu_c, wbs_rb[ci], focus_gate_max, reg_mul, alpha_c, lam_bc);
         alpha_max = max(alpha_max, alpha_c);
-        float rc = ratio_ch[ch];
-        float s_maj_c = sqrt(max(0.0, (sig_maj * rc) * (sig_maj * rc) - pc.sig_tgt * pc.sig_tgt));
-        float s_min_c = sqrt(max(0.0, (sig_min * rc) * (sig_min * rc) - pc.sig_tgt * pc.sig_tgt));
-        apply_ch_spectrum(tid, ch, s_maj_c, s_min_c, cs, sn, olpf_c0, olpf_d, apply_pix_sinc, pix_scale,
-                          alpha_c, norm_cx, norm_cy, otf_base, act_zb0, act_nz, use_complex_otf, eff_shelf_k, inv_sw_zones, lam_bc);
-        barrier();
-        fft64_inv_store(tid, mu_c, core_top, core_left, core_h, core_w, ch);
+        if (alpha_c <= 1e-5) {
+            accum_pou_orig_ch(tid, tile_y0, tile_x0, ch);
+        } else {
+            float rc = ratio_ch[ch];
+            float s_maj_c = sqrt(max(0.0, (sig_maj * rc) * (sig_maj * rc) - pc.sig_tgt * pc.sig_tgt));
+            float s_min_c = sqrt(max(0.0, (sig_min * rc) * (sig_min * rc) - pc.sig_tgt * pc.sig_tgt));
+            apply_ch_spectrum(tid, ch, s_maj_c, s_min_c, cs, sn, olpf_c0, olpf_d, eff_inc_pix_ap, apply_pix_sinc, pix_scale, a_m5a,
+                              alpha_c, norm_cx, norm_cy, otf_base, act_zb0, act_nz, use_complex_otf, eff_shelf_k, inv_sw_zones, lam_bc);
+            barrier();
+            fft64_inv_store(tid, mu_c, tile_y0, tile_x0, ch);
+        }
     }
-    if (tid == 0) tile_act[ti] = (alpha_max * focus_gate_max > 1e-4) ? alpha_max : 0.0;
+    if (tid == 0) tile_act[tile_idx] = (alpha_max * focus_gate_max > 1e-4) ? alpha_max : 0.0;
 }

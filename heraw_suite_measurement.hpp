@@ -570,9 +570,20 @@ inline bool probe_dxo_container(const std::string& path, DxoSharedMeta& out) {
                     auto v = detail::read_tag_numbers(fp, fsz, *t, be);
                     if (!v.empty()) out.aperture = static_cast<float>(v[0]);
                 }
-                if (const auto* t = detail::find_tag(exif, 34855)) {
-                    auto v = detail::read_tag_numbers(fp, fsz, *t, be);
-                    if (!v.empty()) out.iso = static_cast<float>(v[0]);
+                {
+                    auto rd_iso_u32 = [&](uint16_t tid) -> uint32_t {
+                        if (const auto* t = detail::find_tag(exif, tid)) {
+                            auto v = detail::read_tag_numbers(fp, fsz, *t, be);
+                            if (!v.empty() && v[0] > 0.0 && v[0] <= 4294967295.0) {
+                                return static_cast<uint32_t>(std::llround(v[0]));
+                            }
+                        }
+                        return 0u;
+                    };
+                    const uint32_t resolved_iso = heraw_io::resolve_exif_iso_u32(
+                        rd_iso_u32(34855), rd_iso_u32(34864),
+                        rd_iso_u32(34865), rd_iso_u32(34866), rd_iso_u32(34867));
+                    if (resolved_iso > 0u) out.iso = static_cast<float>(resolved_iso);
                 }
                 if (const auto* t = detail::find_tag(exif, 37386)) {
                     auto v = detail::read_tag_numbers(fp, fsz, *t, be);

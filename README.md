@@ -6,11 +6,11 @@
 
 **[English](#nijinliteburstsuite-nijinlbs) · [简体中文](#nijinliteburstsuite-nijinlbs-简体中文)**
 
-**Download / 下载：[`NijiN.LiteBurstSuite v3.0.0-preview2` (macOS · Windows · Linux)](https://github.com/A2Sumie/NijiN.LiteBurstSuite/releases/tag/v3.0.0-preview2)**
+**Download / 下载：[`NijiN.LiteBurstSuite v3.0.0-preview3` (macOS · Windows · Linux)](https://github.com/A2Sumie/NijiN.LiteBurstSuite/releases/tag/v3.0.0-preview3)**
 
 **Multi-Frame RAW Imaging Suite** (`Metal` · `Vulkan` · `ARM64 NEON` · `x86_64 AVX2`)
 
-> **Current Release: `v3.0.0-preview2` — Unified V3, `nijinWVDC` (`.NEV` / `HE` / `ARW6` / `.DXO`), Open `.nlens` v1 Optical Calibration, Split-Half FRC Suitability, 17 RGB & 27 Field Formats**
+> **Current Release: `v3.0.0-preview3` — Native `1×` Doubly-Stochastic Chromatic Exchange, Photon-Conserving Flux Sharpening (`--m5b-mode`), HQ Camera-Colour Manifold, Passband-Locked `paired_raw.v3`, `nijinWVDC` (`.NEV` / `HE` / `ARW6` / `.DXO`), `.nlens` v1 & 17 RGB / 27 Field Formats**
 
 `NijiN.LiteBurstSuite` (**`nijinLBS`**) provides multi-frame **`2×` RAW/RGB super-resolution, native `1×` 16-bit True-Sampled RGB enhancement, temporal synthesis, 27 physical fields, `8×` linear RAW optics metrology, multi-regime physical refocusing, `OP-O1..O3` handheld single-focus optical operators, `O1–O10` scientific observer telemetry, `NOPB/1` native sidecar bus, and paired training dataset generation**. Native desktop applications are built with `AppKit` (macOS) and `Win32 GDI+` (Windows), sharing a 3-column × 3-workspace studio (`1 Develop & Time`, `2 Optics & Bokeh`, `3 Metrology & Lab`) with full engine parameter coverage, a persistent Burst Queue / Intake Tuner & Frame AF Inspector, group-isolated `NOPB/1` sidecar docking, external `.lng` live language switching (`en-US` / `zh-CN`), one-click session diagnostic log export, and `--no-tool-exif` privacy control. Built-in first-party **`nijinWVDC`** + **`LibRaw 0.23-HE*`** natively supports Bayer, Fujifilm `6×6` X-Trans, Nikon `.NEV` video RAW containers (`#frame=K`), `.jxs`, Nikon Z8/Z9 HE/HE\*, Sony ARW6, and `.DXO` SuperRAW.
 
@@ -30,15 +30,26 @@
 | Zone / Workspace | Key Capabilities |
 |---|---|
 | **Left Queue, Intake & Frame Dock** | EXIF cadence burst clustering, `Intake...` tuner (decoder route, `.NEV` frame slice, burst gap, min rel sharpness, max shift, lucky imaging, max cluster frames), per-frame AF score & pose lock |
-| **1 Develop & Time** | `Photo / Astro / Sci / Archive` presets, open `.nlens` v1 optical profiles (`--lens-profile auto\|off\|path.nlens`), `Pose Freeze / Clean Plate / Virtual ND / Strobe / Focus Stack`, computational shutter, transient/de-glint layers, `2×` SR / `1×` `fast\|sinc\|joint` / `OLPF`, IBP `0..2`, `Q4/Q5` Probit & zero-temp-disk stripe budget |
+| **1 Develop & Time** | `Photo / Astro / Sci / Archive` presets, open `.nlens` v1 optical profiles (`--lens-profile auto\|off\|path.nlens`), `Pose Freeze / Clean Plate / Virtual ND / Strobe / Focus Stack`, computational shutter, transient/de-glint layers, `2×` SR / `1×` `fast\|sinc\|joint`, photon-conserving `--m5b-mode auto\|flux\|fft\|off`, IBP `0..2`, `Q4/Q5` Probit & zero-temp-disk `zstore` stripe budget |
 | **2 Optics & Bokeh** | Linear optical glass diffusion (`HDF / Black Mist / Ultra Contrast / Halation`, neutral/warm), `OP-O1` Sellmeier continuous spectral CA, `OP-O3` chiral swirl/de-nisen/aspect/onion bokeh shaping, 2.5D HTML viewer & `OP-O2` 3-disc positive STF physical refocusing |
-| **3 Metrology & Lab** | Subpixel trajectory, $4\times 4$ Brillouin Schur completeness ($\Phi_L$) & Split-Half `FRC` suitability scorecard (`[Metrics]`), `8×` linear RAW stellar ePSF / slanted-edge MTF50 radar, `.lcp` / passport PNG / telemetry JSON, 27 selectable `--fields` (`native\|1x\|2x`, `png\|tiff\|jxl\|exr\|webp\|nib`, `u8\|u16\|f16\|f32\|log16\|oct32`), `O1–O10` scientific observers & dataset tiles |
+| **3 Metrology & Lab** | Subpixel trajectory, $4\times 4$ Brillouin Schur completeness ($\Phi_L$) & Split-Half `FRC` suitability scorecard (`[Metrics]`), `8×` linear RAW stellar ePSF / slanted-edge MTF50 radar, `.lcp` / passport PNG / telemetry JSON, 27 selectable `--fields` (`native\|1x\|2x`, `png\|tiff\|jxl\|exr\|webp\|nib`, `u8\|u16\|f16\|f32\|log16\|oct32`), `O1–O10` scientific observers & passband-locked `org.nijin.paired_raw.v3` dataset tiles |
 | **Right Gate, `NOPB/1` & Delivery Dock** | Live SR suitability (`STRONG_2X / MARGINAL_2X / RECOMMEND_1X`) & parallax gates, group-isolated `.nib` sidecar input/export, `SOF3` DNG / `LinearRaw` & **17 streaming RGB formats** (`TIFF Deflate/HQ/LZW/8/Raw`, `PSD/PSB`, `JPEG XL`, `JPEG 2000`, `PNG 16/8`, `JPEG 4:4:4`, `WebP`, `EXR`, `JPEG XS`) |
 
-## Visual Showcase & Measured Metrics (`v3.0.0-preview2`)
+## Visual Showcase & Measured Metrics (`v3.0.0-preview3`)
 
-> **Color-Coded Ground-Truth Benchmark Key (`原图 → ★ 本项目 → 原生大图 → 外部对比`)**: On the four optical-zoom & photon-fusion benchmark plates below, card backgrounds distinguish **Slate (`#1e2533`) = Single-Frame RAW Input**, **★ Emerald (`#093a2b`) = `NijiN.LiteBurstSuite` Output (with explicit frame count & preset)**, **Amber (`#3a280c`) = Same-Viewpoint `150mm` Optical / Low-ISO Ground Truth**, and **Burgundy (`#361426`) = External Baselines (`Lanczos-3`, `Commercial Demosaic`, `Real-ESRGAN x2plus`, `SCUNet-GAN`)**.
+> **Visual Benchmark Key**: On the `v3.0.0-preview3` analytical & camera plates (`v3p3_*`, `v3_*`), **`★ Emerald (#34D399 / #0A261E)`** highlights the sole `v3.0.0-preview3` output card per row against restrained dark-slate (`#111827`) baselines and steel-blue (`#1E3A5F`) physical field maps. On the four optical-zoom & photon-fusion ground-truth plates (`v3p2_2x_*`, `v3p2_1x_*`), card backgrounds distinguish **Slate (`#1e2533`) = Single-Frame RAW Input**, **★ Emerald (`#093a2b`) = `NijiN.LiteBurstSuite` Output**, **Amber (`#3a280c`) = Same-Viewpoint `150mm` Optical / Low-ISO Ground Truth**, and **Burgundy (`#361426`) = External Baselines (`Lanczos-3`, `Commercial Demosaic`, `Real-ESRGAN x2plus`, `SCUNet-GAN`)**.
 
+<p align="center">
+  <img src="assets/showcase/v3p3_vs_v3p2_1x_chroma_and_step.jpg" width="68%" alt="v3.0.0-preview3 vs v3p2 & Commercial Demosaic (1x): 162-Case Physical Oracle Suite (+7.59 dB Mean / +30.66 dB Peak) & Quantitative Scorecard" />
+</p>
+<p align="center">
+  <img src="assets/showcase/v3p3_vs_v3p2_real_raw_and_contracts.jpg" width="49%" alt="Real Bayer Camera 1x True-RGB Enhancement I: Nikon Z8 '22/7' Tie Embroidery, Sony A9 III Focal Kanji, 1-Inch Bayer Stone Relief & Z8 ISO 51200 Dial" />
+  <img src="assets/showcase/v3p3_vs_v3p2_real_raw_focus_and_oof.jpg" width="49%" alt="Real Bayer Camera 1x True-RGB Enhancement II: 14-bit .NEV, W12 High-ISO/Motion Tracking & OOF Smooth Bokeh Zero-False-Sharpening Control" />
+</p>
+<p align="center">
+  <img src="assets/showcase/v3p3_sci_reference_charts_and_fields.jpg" width="49%" alt="Pure Unsharpened Reference Mode (--preset sci / --m5b-mode off): Step Monotonicity, Opponent-Chroma Manifold & paired_raw.v3 Uncertainty Calibration" />
+  <img src="assets/showcase/v3p3_extreme_dealiasing_and_fields.jpg" width="49%" alt="Extreme Super-Nyquist 2x Passband-Locked De-Aliasing (0.50 -> 0.80 cy/px_1x), Observability Fields & W12 Periodicity Gate" />
+</p>
 <p align="center">
   <img src="assets/showcase/v3p2_2x_zoom_gt_signage_and_script.jpg" width="49%" alt="2x Optical-Zoom Ground-Truth Benchmark I: 50mm Burst vs 150mm Native Optical GT, Lanczos-3, Commercial Demosaic & Real-ESRGAN x2plus (Handwritten Kanji, Shibuya Micro-Print & MODI Trellis)" />
   <img src="assets/showcase/v3p2_2x_zoom_gt_materials_and_weave.jpg" width="49%" alt="2x Optical-Zoom Ground-Truth Benchmark II: Embroidery Satin-Stitch, Glazed Ceramic Mosaic & Periodic Yarn Weave vs 150mm Optical GT" />
@@ -48,12 +59,12 @@
   <img src="assets/showcase/v3p2_1x_highiso_photon_fusion.jpg" width="49%" alt="1x Extreme High-ISO (ISO 20,000 - 65,535) Multi-Frame Photon Fusion vs Commercial Demosaic & SCUNet-GAN" />
 </p>
 <p align="center">
-  <img src="assets/showcase/v3p2_sr_sharpen_and_crop_metrics.jpg" width="49%" alt="Nikon Z8 HE* 8f 1x Joint True-RGB vs 2x 182.8 MP SR, --crop-box & Live Split-Half FRC Metrics" />
-  <img src="assets/showcase/v3p2_multi_vendor_highiso_xtrans.jpg" width="49%" alt="Multi-Vendor RAW Engine: Z8 ISO 51200, Fujifilm X-H2 40 MP X-Trans, Sony A9 III Global Shutter & DxO 4-IFD" />
+  <img src="assets/showcase/v3p3_sr_sharpen_and_crop_metrics.jpg" width="49%" alt="Nikon Z8 HE* 8f 1x Joint True-RGB vs 2x 182.8 MP SR, --crop-box '22/7' Tie Weave & Live Split-Half FRC Metrics" />
+  <img src="assets/showcase/v3p3_multi_vendor_bayer_highiso.jpg" width="49%" alt="Multi-Vendor Bayer RAW Engine: Nikon Z8 HE* ISO 51200, 14-bit .NEV, Sony A9 III Global Shutter & 1-Inch 4-IFD Bayer" />
 </p>
 <p align="center">
-  <img src="assets/showcase/v3p2_astro_and_nev_true14b.jpg" width="49%" alt="Untracked Handheld ISO 25600 Astrophotography & Nikon .NEV True 14-bit Linear DNG Parity" />
-  <img src="assets/showcase/v3p2_optics_diffusion_temporal.jpg" width="49%" alt="Linear Glass Diffusion, OP-O1..O3 Handheld Optical Operators, Temporal Strobe & 8x RAW Lens Passport" />
+  <img src="assets/showcase/v3p3_astro_and_nev_true14b.jpg" width="49%" alt="Untracked Handheld ISO 25600 Astrophotography & Nikon .NEV True 14-bit Linear DNG Parity" />
+  <img src="assets/showcase/v3p3_optics_diffusion_temporal.jpg" width="49%" alt="Linear Glass Diffusion, OP-O1..O3 Handheld Optical Operators, Temporal Strobe & 8x RAW Lens Passport" />
 </p>
 <p align="center">
   <img src="assets/showcase/v3_z8_182mp_sr2x.jpg" width="49%" alt="Nikon Z8 181.8 MP 2x Super-Resolution & C4 Boundary Alignment" />
@@ -66,9 +77,11 @@
 
 | Verification / Benchmark Item | Real Corpus / Configuration | Measured Objective Metrics |
 |---|---|---|
+| **`v3.0.0-preview3` Unified Engine, Flux Sharpening & `162`-Case Delta** | `18` physical families (`dev`/`transfer`/`reserve`), CPU vs `Metal`, `--m5b-mode auto` (`heraw_photo_flux`), Z8 `45.7 MP` (`--mem-budget-gb 0.35–0.5`) | **`+7.59 dB`** mean / **`+30.66 dB`** peak vs `v3p2` (`18/18` families positive, `2×` `18/18 PASS`, **`+9.33–20.30 dB`** vs single-frame `Commercial Demosaic 1×`); CPU/Metal **`18/18 PASS`** (`min 102.74 dB`, `mean 120.31 dB`); step overshoot **`0.0000`**, noisy colour-edge orthogonal error **`0.41%–0.74%`**, high-ISO neutral chromaticity gauge + Rayleigh micro-island chroma cleanup, OOF bokeh `Laplacian RMS` `0.1149 -> 0.0097`; Z8 `45.7 MP` `1×` **`6.89–19.24 s`** |
+| **Passband-Locked `paired_raw.v3`, `G2` Seal & Radiometry** | `org.nijin.paired_raw.v3` (`W12`), `aircraft`/`seat`/`wiper` motion, `--crop-photometry full`, `ISO > 65535` EXIF/`nijinWVDC` | `G2`-only **`0.0`-bit** anchor leak; `2×` DCT-II passband leak **`2.84e-9–4.35e-9`** (`< 1e-8`); full-frame ROI photometry **`0.00030` RMSE**; `ISO 72000/80000/102400` exact 32-bit roundtrip |
 | **`50mm -> 2×` & `1×` Optical-Zoom GT Benchmark** | Nikon Z8 + `FE 50-150mm F2 GM` (`5–20f` handheld `50mm` vs `150mm` native optical GT; `ISO 20,000–65,535` `1×` photon fusion) | **`2×` SR**: **`PSNR 28.8–42.6 dB`**, **`Grad-NCC 0.587–0.808`** (vs `0.311–0.461` `Lanczos-3`, `0.470–0.595` `Commercial Demosaic`, `0.204–0.509` `Real-ESRGAN x2plus`); **`1×` True-RGB**: `Grad-NCC 0.792–0.885` |
 | **Nikon Z8 `45.7 MP -> 182.8 MP` (`16512×11008`)** | 5-frame `.NEF` (`50mm f/2.0`, `ISO 640`) & 8-frame `.NEV` (`ISO 4000`), Apple M1 Max `Metal` | **5f `.NEF`**: **`8.45 s`** (`1×`) / **`13.30 s`** (`2×`); **8f `.NEV`**: **`15.87 s`** (`1×`) / **`41.75 s`** (`2×`, `2.38×` speedup); `LOO χ² = 1.0015–1.0212` |
-| **Desktop GPU `Vulkan 1.0` (`49` SPIR-V)** | `NVIDIA RTX 4080 SUPER` + `Ryzen 7 5800X3D`, Z8 `HE*` (`182.8 MP`, 6f), Sony A9 III (8f `2×`) & AEB HDR | **`16.97 s`** (`182.8 MP` end-to-end); Vulkan vs CPU `2×` EXR **`RMS = 0.000215–0.00109`** (**`0`** pixels `> 0.10`) |
+| **Desktop GPU `Vulkan 1.0` (`53` SPIR-V)** | `NVIDIA RTX 4080 SUPER` + `Ryzen 7 5800X3D`, Z8 `HE*` (`182.8 MP`, 6f), Sony A9 III (8f `2×`) & AEB HDR | **`16.97 s`** (`182.8 MP` end-to-end); Vulkan vs CPU `2×` EXR **`RMS = 0.000215–0.00109`** (**`0`** pixels `> 0.10`) |
 | **`.NEV` True `14-bit` DNG & Multi-Card `--from-picks`** | Nikon Z8 `.NEV` (`--export-topk` / `nijinWVDC`), dual-body serial-isolated `.dop`/`.xmp` shoots | `WhiteLevel = 16383`, `BlackLevel = 1008` (**`99.48%–99.68%`** re-import linear parity); `0` cross-body mixups, negative XMP veto |
 | **Cross-Backend, `--crop-box` & Stripe Parity** | CPU `AVX2/NEON` vs `Metal`/`Vulkan`; EXIF orientations `1..8` ROI crop; `DXO_0820.DXO` (31 stripes) | `1×` linear CPU/Metal **`80.57 dB`**, 16-bit RGB **`PSNR > 82–103 dB`**; DNG/TIFF/EXR crop `extra_px = 0`; 31-stripe **`0 B`** temp disk |
 | **Handheld Optics (`OP-O1..O3`) & `.nlens` v1** | 3-disc positive STF (`R=32`), Sellmeier CA (`Q=38`), `2 px` bokeh erosion, convex-hull `.nlens` profiles | STF `min OTF >= -1e-6` up to `Rω = 16 rad`; Bokeh `fg_delta = 0.0`, `bg_halo = 0.0`; `.nlens` out-of-hull drift **`0` ch** |
@@ -84,9 +97,9 @@ See [Implementation Mapping](docs/IMPLEMENTATION.md) for source entry points and
 
 Baseline convergence and compression ratios below reference fixed Nikon Z8 samples from `v1.6.4`; Suite stages are verified with independent boundary tests and real full-resolution RAW regressions (`docs/VALIDATION.md`).
 
-- **Zero-Dependency Cross-Platform GPU + SIMD Acceleration (`--backend auto|gpu|cpu`)**
+- **Zero-Dependency Cross-Platform GPU + SIMD Acceleration (`--backend auto|gpu|metal|vulkan|cpu`)**
   - **macOS (`Metal`)**: Native `Metal.framework` unified zero-copy compute (`MTLResourceStorageModeShared`).
-  - **Windows / Linux (`Vulkan`)**: Embeds 49 precompiled Vulkan 1.0 `SPIR-V` compute shaders using the GPU driver's native `vulkan-1.dll` / `libvulkan.so.1` (NVIDIA / AMD / Intel, zero external SDKs). Unified V3 executes end-to-end across CPU / Metal / Vulkan (`8.45s` `1×` / `13.30s` `2×` on 45.7 MP Nikon Z8 5-frame bursts on Apple M1 Max Metal; `v2.1` baseline measured `16.97 s` for 6-frame Z8 HE\* `182.8 MP` on `RTX 4080 SUPER` + `5800X3D`). Desktop discrete GPUs outrank integrated GPUs automatically; mobile APUs and pre-Xe2 Intel iGPUs default to optimized CPU execution unless GPU is selected.
+  - **Windows / Linux (`Vulkan`)**: Embeds 53 precompiled Vulkan 1.0 `SPIR-V` compute shaders using the GPU driver's native `vulkan-1.dll` / `libvulkan.so.1` (NVIDIA / AMD / Intel, zero external SDKs). Unified V3 executes end-to-end across CPU / Metal / Vulkan (`8.45s` `1×` / `13.30s` `2×` on 45.7 MP Nikon Z8 5-frame bursts on Apple M1 Max Metal; `v2.1` baseline measured `16.97 s` for 6-frame Z8 HE\* `182.8 MP` on `RTX 4080 SUPER` + `5800X3D`). Desktop discrete GPUs outrank integrated GPUs automatically; mobile APUs and pre-Xe2 Intel iGPUs default to optimized CPU execution unless GPU is selected.
   - **CPU fallback (`ARM64 NEON` / `x86_64 AVX2`)**: Cache-topology-aware streaming (`heraw_cpu_cache.hpp`), AC/DC battery detection (disabling SMT by default on battery), and cross-backend 16-bit parity exceeding **`PSNR > 82 dB`**.
 - **Lossless-First Encoding & Visually-Lossless Lossy Modes (Full EXIF/GPS Retention)**
   - **`2×` RGGB Linear DNG 1.4**: Defaults to **`DNG 16-bit Lossless`** (`SOF3` 2D predictor, `0.39×` / `~135 MiB`), plus advanced lossy `dng-hq` (`0.09×` / `~30 MiB`), 16-bit half-float HDR `dng-fp16` (`0.29×`), 3-component `dng-linear`, and uncompressed `dng-raw` (`1.00×`).
@@ -110,7 +123,7 @@ Baseline convergence and compression ratios below reference fixed Nikon Z8 sampl
 2. **Stage 1 — Dark-Frame-Free `G1/G2` Bias Calibration & Cross-CFA Anti-Star-Eater Gate**: Symmetrically cancels `G1/G2` electronic offset using patch medians without separate dark frames; separates single-diode hot pixels from true optical point sources using orthogonal opposite-color neighbor leakage on the `1×` Bayer mosaic.
 3. **Stage 2 — Blind Poisson-Gaussian Noise Calibration**: Regresses readout variance $\sigma_0^2$ and shot gain $g$ across log-luminance bins and refines via temporal frame differences (immune to lossy compressed RAW spatial smoothing).
 4. **Stage 3 — Pyramid Subpixel Flow, Astro Dual-Domain Alignment & Anti-Hollow Deghosting**: Coarse-to-fine ZNCC parabolic optical flow (or 6-term stellar quadratic + horizon alignment in `Astro`), dual-scale Poisson-Gaussian Z-score rejection + morphological closing to prevent translucent moving-subject hollows, and 3-gate rigid micro-patch SR recovery.
-5. **Stage 4 — Unified V3 Anisotropic Dual-Green + `1×` Chroma Huber Pyramid & Native-Variance AEB GLS**: Computes structure tensors to aggregate `N` frames of `G1/G2` samples into aligned green geometry, optimizes subpixel `1×` Huber color differences ($\Delta R, \Delta B$), and seamlessly switches `±4 EV` AEB sequences to native-variance GLS (`2×` SR or native `1×` True-Sampled RGB).
+5. **Stage 4 — Unified V3 Anisotropic Dual-Green + `1×` Chroma Huber Pyramid & Native-Variance AEB GLS**: Computes structure tensors to aggregate `N` frames of `G1/G2` samples into aligned green geometry, optimizes subpixel `1×` Huber color differences ($\Delta R, \Delta B$), and switches `±4 EV` AEB sequences to native-variance GLS (`2×` SR or native `1×` True-Sampled RGB).
 6. **Stage 5 & Stage 6 — Unified V3 16 KB NLT-VST, `64×64` COLA FFT 4-Octave SURE, `M5-A`/`M5-B` & Lossless Encoding**: Normalizes Poisson-Gaussian + wavelet quantization variance with 4-point Gauss-Legendre NLT-VST, shrinks across a `64×64` COLA 2D FFT 4-Octave SURE Wiener pyramid modulated by temporal coherence, applies Morozov-gated `M5-A` Schur GLS + `3×3` Color-Jacobian $\sigma_2$ pull and `M5-B` R2C FFT optical-PSF/OLPF deconvolution (`math_v3_unified == false` retains `8×8` GAT-DCT / 6-level À-Trous parity), and writes `SOF3` DNG / `Predictor=2` Deflate TIFF (`--depth-gate`, `--observer-gate`).
 
 ---
@@ -178,7 +191,7 @@ See [**`CLI.md`**](CLI.md) for all options and [**`ALGORITHM.md`**](ALGORITHM.md
 Requires a **C++20** compiler (AppleClang 21+, GCC 15+, or MinGW-w64 GCC 16+).
 
 ```bash
-# Recompile 49 Vulkan SPIR-V shaders (requires glslc when modifying shaders/build_shaders.py)
+# Recompile 53 Vulkan SPIR-V shaders (requires glslc when modifying shaders/build_shaders.py)
 python3 shaders/build_shaders.py
 
 # Build macOS native Metal CLI + AppKit GUI
@@ -225,7 +238,7 @@ The **NijiN** project also benefited from:
 
 **Multi-Frame RAW Imaging Suite**（`Metal` · `Vulkan` · `ARM64 NEON` · `x86_64 AVX2`）
 
-> **当前版本：`v3.0.0-preview2` — Unified V3 架构、`nijinWVDC`（`.NEV`/`HE`/`ARW6`/`.DXO`）、开放 `.nlens` v1 光学模型、分半 FRC 适格性评估、17 种流式 RGB 与 27 物理场编码矩阵**
+> **当前版本：`v3.0.0-preview3` — 原生 `1×` 双随机色度交换、光子守恒通量锐化（`--m5b-mode`）、二阶相机色彩流形、基带锁定 `paired_raw.v3`、`nijinWVDC`（`.NEV`/`HE`/`ARW6`/`.DXO`）、开放 `.nlens` v1 与 17 种 RGB / 27 物理场矩阵**
 
 `NijiN.LiteBurstSuite`（简称 **`nijinLBS`**）提供连拍 **2× RAW/RGB 超分、原生 1× 16-bit 真采样 RGB 强化、时间重编程、27 项物理场、线性 RAW 8× 光学诊断、多物理域重对焦、手持单次对焦光学算子（`OP-O1..O3`）、`O1–O10` 科学观测矩阵、`NOPB/1` 二进制侧挂总线和配对训练数据集生成**。原生桌面端采用 macOS `AppKit` 与 Windows `Win32 GDI+`，升级为**常驻左栏队列/分簇调参/单帧检视 + 中栏三大工作区（`1 显影与时空` / `2 光学与散景` / `3 计量与科学场`）+ 常驻右栏门禁/组级 `.nib`/交付总控**的全参数工作台，内置「关于」窗口实时双语切换（`zh-CN` / `en-US`）、会话诊断日志一键导出与 `--no-tool-exif` 隐私控制。内置第一方 **`nijinWVDC`** + **`LibRaw 0.23-HE*`**，原生支持 Bayer、Fuji 6×6 X-Trans、Nikon `.NEV` 视频 RAW 容器（`#frame=K`）、`.jxs`、Nikon Z8/Z9 HE/HE\*、Sony ARW6 与 `.DXO` SuperRAW。
 
@@ -245,15 +258,26 @@ The **NijiN** project also benefited from:
 | 区域 / 工作区 | 常用操作与参数覆盖 |
 |---|---|
 | **左栏：队列、分簇调参与检视** | EXIF 节奏分簇、**`分簇调参...`**（解码路由、`.NEV` 帧段、最大间隔秒、中位锐度门限、最大位移、幸运选帧、簇上限）、逐帧 AF 锐度与锁定锚帧 |
-| **1 显影与时空** | `照片 / 星空 / 科学 / 归档` 预设、开放 `.nlens` v1 镜头光学配置（`--lens-profile auto\|off\|path.nlens`）、`姿态定格 / 去人空镜 / 虚拟慢门 / 频闪轨迹 / 焦点堆叠`、计算快门、瞬态/反光分离、`1× fast\|sinc\|joint`、`OLPF`、`IBP 0-1-2`、`Q4/Q5` Probit 与零临时盘条带预算 |
+| **1 显影与时空** | `照片 / 星空 / 科学 / 归档` 预设、开放 `.nlens` v1 镜头光学配置（`--lens-profile auto\|off\|path.nlens`）、`姿态定格 / 去人空镜 / 虚拟慢门 / 频闪轨迹 / 焦点堆叠`、计算快门、瞬态/反光分离、`1× fast\|sinc\|joint`、守恒通量锐化 `--m5b-mode auto\|flux\|fft\|off`、`IBP 0-1-2`、`Q4/Q5` Probit 与零临时盘 `zstore` 条带预算 |
 | **2 光学与散景** | 线性玻璃柔焦（`HDF / Black Mist / Ultra Contrast / 光晕` 与中性/暖玻璃）、`OP-O1` Sellmeier 连续光谱色差（含自定义棱镜角）、`OP-O3` 有向旋焦/去二线/拉伸/净洋葱圈、2.5D 视差网页与 `OP-O2` 三圆盘 STF 重对焦（虚拟 F 值/叶片/转角/沙姆 X·Y/透视） |
-| **3 计量与科学场** | 亚像素轨迹、$4\times 4$ 布里渊 Schur 完备度（$\Phi_L$）与分半 `FRC` 超分适格性评分卡（`[Metrics]`）、线性 RAW `8×` 光学体检雷达、`.lcp`/图卡/遥测导出、27 项物理场切换（`native\|1x\|2x`、`png\|tiff\|jxl\|exr\|webp\|nib`、`u8\|u16\|f16\|f32\|log16\|oct32`）、`O1–O10` 独立科学观测与训练切片工厂 |
+| **3 计量与科学场** | 亚像素轨迹、$4\times 4$ 布里渊 Schur 完备度（$\Phi_L$）与分半 `FRC` 超分适格性评分卡（`[Metrics]`）、线性 RAW `8×` 光学体检雷达、`.lcp`/图卡/遥测导出、27 项物理场切换（`native\|1x\|2x`、`png\|tiff\|jxl\|exr\|webp\|nib`、`u8\|u16\|f16\|f32\|log16\|oct32`）、`O1–O10` 独立科学观测与基带锁定 `org.nijin.paired_raw.v3` 训练切片工厂 |
 | **右栏：门禁、`.nib` 侧挂与交付** | 实时超分适格性（`STRONG_2X / MARGINAL_2X / RECOMMEND_1X`）与视差门禁、组级隔离 `NOPB/1` 外部包挂载与导出、`SOF3` DNG / `LinearRaw` 及 **17 种流式 RGB 格式**（`TIFF Deflate/HQ/LZW/8/Raw`、`PSD/PSB`、`JPEG XL`、`JPEG 2000`、`PNG 16/8`、`JPEG 4:4:4`、`WebP`、`EXR`、`JPEG XS`） |
 
-## 关键实拍效果与实测指标 (`v3.0.0-preview2`)
+## 关键实拍效果与实测指标 (`v3.0.0-preview3`)
 
-> **四色底色真值对照图例（`原图 → ★ 本项目 → 原生大图 → 外部对比`）**：下方四组光学变焦与极限高感真值对照展板采用背景底色分区——**石板灰蓝（`#1e2533`）= 原始单帧 RAW 输入**，**★ 翠绿（`#093a2b`）= 本项目 `NijiN.LiteBurstSuite` 输出（卡片内逐项标明帧数、手持/脚架与预设条件）**，**琥珀金（`#3a280c`）= 同机位 `150mm` 原生光学真值 / 低感深栈参考**，**暗酒红（`#361426`）= 外部算法对比（`Lanczos-3`、`商业 Demosaic`、`Real-ESRGAN x2plus`、`SCUNet-GAN`）**。
+> **展板视觉图例**：在 `v3.0.0-preview3` 定量、物理场与实机展板（`v3p3_*`、`v3_*`）中，每行仅以 **`★ 翠绿（#34D399 / #0A261E）`** 高亮本次发布输出卡片，其余基线采用克制暗石板灰（`#111827`），物理场采用深钢蓝（`#1E3A5F`）配定量色标。在四组光学变焦与极限高感真值对照展板（`v3p2_2x_*`、`v3p2_1x_*`）中，底色区分 **石板灰蓝（`#1e2533`）= 单帧 RAW 输入**、**★ 翠绿（`#093a2b`）= 本项目输出**、**琥珀金（`#3a280c`）= 同机位 `150mm` 原生光学真值 / 低感深栈参考**、**暗酒红（`#361426`）= 外部算法对比（`Lanczos-3`、`商业 Demosaic`、`Real-ESRGAN x2plus`、`SCUNet-GAN`）**。
 
+<p align="center">
+  <img src="assets/showcase/v3p3_vs_v3p2_1x_chroma_and_step.jpg" width="68%" alt="v3.0.0-preview3 对照 v3p2 与商业 Demosaic (1x)：162 项物理真值基准 (均增益 +7.59 dB / 峰值 +30.66 dB) 与定量记分板" />
+</p>
+<p align="center">
+  <img src="assets/showcase/v3p3_vs_v3p2_real_raw_and_contracts.jpg" width="49%" alt="实拍拜耳连拍 1x 真彩增强 (一)：Nikon Z8「22/7」领带微缩刺绣、Sony A9 III 焦平面汉字、石拱浮雕与 Z8 ISO 51200 表盘" />
+  <img src="assets/showcase/v3p3_vs_v3p2_real_raw_focus_and_oof.jpg" width="49%" alt="实拍拜耳连拍 1x 真彩增强 (二)：14-bit N-RAW、W12 高感动面追踪与焦外平滑区无伪锐化对照" />
+</p>
+<p align="center">
+  <img src="assets/showcase/v3p3_sci_reference_charts_and_fields.jpg" width="49%" alt="纯无锐化物理参考模式 (--preset sci / --m5b-mode off)：零过冲阶跃剖面、对手色流形与 paired_raw.v3 不确定度标定" />
+  <img src="assets/showcase/v3p3_extreme_dealiasing_and_fields.jpg" width="49%" alt="极端混叠与彩色摩尔纹消除：超奈奎斯特 2x 通带锁定 (0.50 -> 0.80 cy/px_1x)、可观测权与 W12 周期模糊门控场" />
+</p>
 <p align="center">
   <img src="assets/showcase/v3p2_2x_zoom_gt_signage_and_script.jpg" width="49%" alt="2x 超分光学真值对照 (一)：微缩手写汉字「相川奈央」、涩谷立面小字与 MODI 金属细格栅" />
   <img src="assets/showcase/v3p2_2x_zoom_gt_materials_and_weave.jpg" width="49%" alt="2x 超分光学真值对照 (二)：毛绒挂件竖向刺绣丝线、蓝釉碎瓷砂浆与座椅周期编织纹" />
@@ -263,12 +287,12 @@ The **NijiN** project also benefited from:
   <img src="assets/showcase/v3p2_1x_highiso_photon_fusion.jpg" width="49%" alt="1x 极限高感 (ISO 20,000 - 65,535) 多帧光子融合 vs 商业 Demosaic 与 SCUNet-GAN" />
 </p>
 <p align="center">
-  <img src="assets/showcase/v3p2_sr_sharpen_and_crop_metrics.jpg" width="49%" alt="Nikon Z8 HE* 8 帧 1x 真彩 vs 2x 1.83 亿像素超分、--crop-box 与实时分半 FRC 计量" />
-  <img src="assets/showcase/v3p2_multi_vendor_highiso_xtrans.jpg" width="49%" alt="跨厂商通用 RAW 引擎：Z8 ISO 51200、富士 X-H2 40MP X-Trans、索尼 A9 III 全域快门与 DxO 4-IFD" />
+  <img src="assets/showcase/v3p3_sr_sharpen_and_crop_metrics.jpg" width="49%" alt="Nikon Z8 HE* 8 帧 1x 真彩 vs 2x 1.83 亿像素超分、--crop-box「22/7」领带斜纹与实时分半 FRC 计量" />
+  <img src="assets/showcase/v3p3_multi_vendor_bayer_highiso.jpg" width="49%" alt="跨厂商拜耳 RAW 引擎：Nikon Z8 HE* ISO 51200、14-bit .NEV、索尼 A9 III 全域快门与 1 英寸 4-IFD 拜耳" />
 </p>
 <p align="center">
-  <img src="assets/showcase/v3p2_astro_and_nev_true14b.jpg" width="49%" alt="免赤道仪手持 ISO 25600 打星与 Nikon .NEV 14-bit 真量纲 DNG 导出一致性" />
-  <img src="assets/showcase/v3p2_optics_diffusion_temporal.jpg" width="49%" alt="线性玻璃柔焦、OP-O1..O3 手持光学算子、秒针频闪合成与 8x RAW 镜头护照" />
+  <img src="assets/showcase/v3p3_astro_and_nev_true14b.jpg" width="49%" alt="免赤道仪手持 ISO 25600 打星与 Nikon .NEV 14-bit 真量纲 DNG 导出一致性" />
+  <img src="assets/showcase/v3p3_optics_diffusion_temporal.jpg" width="49%" alt="线性玻璃柔焦、OP-O1..O3 手持光学算子、秒针频闪合成与 8x RAW 镜头护照" />
 </p>
 <p align="center">
   <img src="assets/showcase/v3_z8_182mp_sr2x.jpg" width="49%" alt="Nikon Z8 1.82 亿像素 2x 超分对比与极线边界" />
@@ -281,9 +305,11 @@ The **NijiN** project also benefited from:
 
 | 验证与基准项目 | 实测样本与配置 | 实测客观指标 |
 |---|---|---|
+| **`v3.0.0-preview3` 单一统一引擎、通量锐化与 `162` 项基准跃升** | `18` 大物理场景族（`dev`/`transfer`/`reserve`）、CPU vs `Metal`、`--m5b-mode auto`（`heraw_photo_flux`）、Z8 `45.7 MP`（`--mem-budget-gb 0.35–0.5`） | 对比 `v3p2` 全集均增益 **`+7.59 dB`** / 峰值 **`+30.66 dB`**（`18/18` 场景族正增益，`2×` `18/18 PASS`，领先单帧`商业 Demosaic 1×` **`+9.33–20.30 dB`**）；CPU/Metal **`18/18 PASS`**（最低 `102.74 dB`、均值 `120.31 dB`）；阶跃过冲 **`0.0000`**，含噪彩边正交误差 **`0.41%–0.74%`**，高感中性色度规与瑞利微岛色斑抑制，焦外平滑区 `Laplacian RMS` `0.1149 -> 0.0097`；Z8 `45.7 MP` `1×` **`6.89–19.24 s`** |
+| **基带锁定 `paired_raw.v3`、`G2` 零泄漏封条与高感辐射度** | `org.nijin.paired_raw.v3`（`W12`）、`aircraft`/`seat`/`wiper` 三类运动、`--crop-photometry full`、`ISO > 65535` EXIF/`nijinWVDC` | 纯 `G2` 配准锚点真值泄漏 **`0.0` bit**；`2×` DCT-II 基带泄漏 **`2.84e-9–4.35e-9`**（`< 1e-8`）；全幅测光局部裁切 **`0.00030` RMSE**；`ISO 72000/80000/102400` 32-bit 完整保真 |
 | **`50mm -> 2×` 与 `1×` 光学变焦真值对照基准** | Nikon Z8 + `FE 50-150mm F2 GM`（`5–20` 帧手持 `50mm` 对照同机位 `150mm` 光学真值；`ISO 20,000–65,535` `1×` 光子融合） | **`2×` 超分**：**`PSNR 28.8–42.6 dB`**，**`Grad-NCC 0.587–0.808`**（优于 `Lanczos-3` `0.311–0.461`、`商业 Demosaic` `0.470–0.595` 与含笔画/纹理幻觉的 `Real-ESRGAN x2plus` `0.204–0.509`）；**`1×` 真彩**：`Grad-NCC 0.792–0.885` |
 | **Nikon Z8 `45.7 MP -> 182.8 MP`（`16512×11008`）** | 5 帧 `.NEF`（`50mm f/2.0`, `ISO 640`）与 8 帧 `.NEV`（`ISO 4000`），Apple M1 Max `Metal` | **5f `.NEF`**：**`8.45 s`**（`1×`）/ **`13.30 s`**（`2×`）；**8f `.NEV`**：**`15.87 s`**（`1×`）/ **`41.75 s`**（`2×`，提速 **`2.38×`**）；`LOO χ² = 1.0015–1.0212` |
-| **桌面独显 `Vulkan 1.0`（`49` SPIR-V）** | `RTX 4080 SUPER` + `Ryzen 7 5800X3D`，Z8 `HE*`（`182.8 MP`, 6f）、Sony A9 III（8f `2×`）与 AEB 高光 | **`16.97 s`**（`182.8 MP` 端到端）；Vulkan 对比同机 CPU `2×` EXR **`RMS = 0.000215–0.00109`**（差 `> 0.10` 像素 **`0`**） |
+| **桌面独显 `Vulkan 1.0`（`53` SPIR-V）** | `RTX 4080 SUPER` + `Ryzen 7 5800X3D`，Z8 `HE*`（`182.8 MP`, 6f）、Sony A9 III（8f `2×`）与 AEB 高光 | **`16.97 s`**（`182.8 MP` 端到端）；Vulkan 对比同机 CPU `2×` EXR **`RMS = 0.000215–0.00109`**（差 `> 0.10` 像素 **`0`**） |
 | **`.NEV` 真 `14-bit` DNG 与多卡 `--from-picks`** | Nikon Z8 `.NEV`（`--export-topk` / `nijinWVDC`）、双机序列号隔离与多卡同名 `.dop`/`.xmp` 选片 | `WhiteLevel = 16383`、`BlackLevel = 1008`（二次导入线性一致率 **`99.48%–99.68%`**）；同型异机零串片、负向 XMP 准确否决 |
 | **跨后端、`--crop-box` 与零临时盘条带等价性** | CPU `AVX2/NEON` vs `Metal`/`Vulkan`；EXIF 八方位 `1..8` 局部裁切；`DXO_0820.DXO`（31 条带） | `1×` 线性 CPU/Metal **`80.57 dB`**，16-bit RGB **`PSNR > 82–103 dB`**；DNG/TIFF/EXR 裁切冗余像素 **`0`**；31 条带临时盘 **`0 B`** |
 | **手持单次对焦光学（`OP-O1..O3`）与 `.nlens` v1** | 三圆盘正性 STF（`R=32`）、Sellmeier 色差（`Q=38`）、`2 px` 散景腐蚀、二维视场凸包 `.nlens` 镜头档 | STF 在 `Rω ≤ 16 rad` 内 `min OTF ≥ -1e-6`；散景 `fg_delta = 0.0`、`bg_halo = 0.0`；`.nlens` 域外成片漂移 **`0` 通道** |
@@ -299,9 +325,9 @@ The **NijiN** project also benefited from:
 
 本节收敛与体积数字来自 v1.6.4 的固定 Nikon Z8 样本；Suite 的新增阶段与 v2.1.0 优化通过独立边界测试与真实 RAW 回归验收（实测耗时详见 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)）。
 
-- **零依赖跨平台 GPU + SIMD 加速（`--backend auto|gpu|cpu`）**
+- **零依赖跨平台 GPU + SIMD 加速（`--backend auto|gpu|metal|vulkan|cpu`）**
   - **macOS (`Metal`)**：原生调用 `Metal.framework` 统一内存零拷贝计算；
-  - **Windows / Linux (`Vulkan`)**：内嵌 49 个预编译 Vulkan 1.0 `SPIR-V` 计算着色器，运行时动态加载显卡驱动自带 `vulkan-1.dll` / `libvulkan.so.1`（NVIDIA / AMD / Intel 通用，零外部 SDK）。Unified V3 原生覆盖 CPU / Metal / Vulkan（Apple M1 Max Metal 上 Z8 45.7 MP 5 帧实测 `1×` `8.45 s`、`2×` `13.30 s`；`v2.1` 基线在 `RTX 4080 SUPER` + `5800X3D` 上 6 帧 **1.83 亿像素** 端到端 **`16.97 s`**）；桌面独显优先排序高于核显，APU 与 Xe2 以下核显默认走纯 CPU；
+  - **Windows / Linux (`Vulkan`)**：内嵌 53 个预编译 Vulkan 1.0 `SPIR-V` 计算着色器，运行时动态加载显卡驱动自带 `vulkan-1.dll` / `libvulkan.so.1`（NVIDIA / AMD / Intel 通用，零外部 SDK）。Unified V3 原生覆盖 CPU / Metal / Vulkan（Apple M1 Max Metal 上 Z8 45.7 MP 5 帧实测 `1×` `8.45 s`、`2×` `13.30 s`；`v2.1` 基线在 `RTX 4080 SUPER` + `5800X3D` 上 6 帧 **1.83 亿像素** 端到端 **`16.97 s`**）；桌面独显优先排序高于核显，APU 与 Xe2 以下核显默认走纯 CPU；
   - **CPU 后端（`ARM64 NEON` / `x86_64 AVX2`）**：运行时缓存拓扑与 AC/DC 电池供电感知（电池默认关超线程），跨端输出 16-bit 一致性达 **`PSNR > 82 dB`**。
 - **默认采用最高效 16-bit 数学无损压缩（并支持高级有损压缩与完整 EXIF/GPS 继承）**
   - **2× RGGB 线性 DNG 1.4**：默认 **`DNG 16-bit 无损`**（`SOF3` 2D 同相位预测，体积 **`0.39×`** / `~135 MiB`），可选高级有损压缩（`0.09×` / `~30 MiB`）、16-bit 半精度浮点 HDR（`0.29×`）、三通道线性 `dng-linear` 与 16-bit 未压缩（`1.00×`）；
@@ -394,7 +420,7 @@ The **NijiN** project also benefited from:
 需要支持 **C++20** 的编译器（AppleClang 21+、GCC 15+ 或 MinGW-w64 GCC 16+）。
 
 ```bash
-# 重新编译 49 个 Vulkan SPIR-V 计算着色器（仅修改 shaders/build_shaders.py 时需要，需 glslc）
+# 重新编译 53 个 Vulkan SPIR-V 计算着色器（仅修改 shaders/build_shaders.py 时需要，需 glslc）
 python3 shaders/build_shaders.py
 
 # 构建 macOS 原生 Metal CLI + Cocoa GUI（传入静态 LibRaw、SVT-JPEG-XS 与 nijinWVDC 目录）

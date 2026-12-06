@@ -1,0 +1,188 @@
+#version 450
+float fast_exp_neg(float x) {
+    return exp(-clamp(x, 0.0, 40.0));
+}
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer B0 { uint gc_fine[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { float g0_1x[]; };
+layout(set = 0, binding = 2) buffer B2 { uvec4 gc_cells[]; };
+layout(set = 0, binding = 3) buffer B3 { uint gc_topo[]; };
+
+layout(push_constant) uniform PC {
+    int lv, mode, ch, cw;
+    int ph, pw, c_off, p_off;
+    float open_thr, pad0, pad1, pad2;
+} pc;
+
+void main() {
+    int px = int(gl_GlobalInvocationID.x);
+    int py = int(gl_GlobalInvocationID.y);
+    if (px >= pc.pw || py >= pc.ph) return;
+    int n_1x = pc.ch * pc.cw;
+
+    if (pc.mode == 0) {
+        float cdr[8], cdb[8], cw_a[8], cg_a[8], ex_dr[8], ex_db[8];
+        uint e_sub[4], s_sub[4];
+        for (int i = 0; i < 8; ++i) { cdr[i] = 0.0; cdb[i] = 0.0; cw_a[i] = 0.0; cg_a[i] = 0.0; }
+        for (int q = 0; q < 4; ++q) { e_sub[q] = 0u; s_sub[q] = 0u; }
+
+        for (int q = 0; q < 4; ++q) {
+            int cy = 2 * py + (q >> 1), cx = 2 * px + (q & 1);
+            if (cy >= pc.ch || cx >= pc.cw) continue;
+            int ci = cy * pc.cw + cx;
+            if (pc.lv == 0) {
+                vec2 rb = unpackHalf2x16(gc_fine[n_1x + ci]);
+                cdr[2 * q] = rb.x; cdb[2 * q] = rb.y; cw_a[2 * q] = 1.0; cg_a[2 * q] = g0_1x[ci];
+                vec2 es = unpackHalf2x16(gc_fine[ci]);
+                e_sub[q] = (es.x > pc.open_thr) ? 1u : 0u;
+                s_sub[q] = (es.y > pc.open_thr) ? 1u : 0u;
+            } else {
+                uvec4 u = gc_cells[pc.c_off + ci];
+                vec2 rb0 = unpackHalf2x16(u.x), wg0 = unpackHalf2x16(u.y);
+                vec2 rb1 = unpackHalf2x16(u.z), wg1 = unpackHalf2x16(u.w);
+                cdr[2 * q + 0] = rb0.x; cdb[2 * q + 0] = rb0.y; cw_a[2 * q + 0] = wg0.x; cg_a[2 * q + 0] = wg0.y;
+                cdr[2 * q + 1] = rb1.x; cdb[2 * q + 1] = rb1.y; cw_a[2 * q + 1] = wg1.x; cg_a[2 * q + 1] = wg1.y;
+                uint ct = gc_topo[pc.c_off + ci];
+                e_sub[q] = (ct >> 16) & 0xFu;
+                s_sub[q] = (ct >> 20) & 0xFu;
+            }
+        }
+
+        int dad[8] = int[8](0, 1, 2, 3, 4, 5, 6, 7);
+        int qa_arr[4] = int[4](0, 2, 0, 1);
+        int qb_arr[4] = int[4](1, 3, 2, 3);
+        uint m_arr[4] = uint[4](e_sub[0], e_sub[2], s_sub[0], s_sub[1]);
+        for (int p = 0; p < 4; ++p) {
+            for (int sa = 0; sa < 2; ++sa) {
+                for (int sb = 0; sb < 2; ++sb) {
+                    if ((m_arr[p] & (1u << uint(sa * 2 + sb))) != 0u) {
+                        int a = 2 * qa_arr[p] + sa, b = 2 * qb_arr[p] + sb;
+                        if (cw_a[a] > 0.0 && cw_a[b] > 0.0) {
+                            int ra = a; while (dad[ra] != ra) ra = dad[ra];
+                            int rb = b; while (dad[rb] != rb) rb = dad[rb];
+                            if (ra != rb) dad[max(ra, rb)] = min(ra, rb);
+                        }
+                    }
+                }
+            }
+        }
+
+        int roots[8]; float comp_w[8], comp_dr[8], comp_db[8], comp_g[8];
+        int lane_comp[8] = int[8](-1, -1, -1, -1, -1, -1, -1, -1);
+        int n_comp = 0;
+        for (int i = 0; i < 8; ++i) {
+            ex_dr[i] = cdr[i]; ex_db[i] = cdb[i];
+            if (cw_a[i] <= 0.0) continue;
+            int r = i; while (dad[r] != r) r = dad[r];
+            int ci = -1;
+            for (int k = 0; k < n_comp; ++k) if (roots[k] == r) { ci = k; break; }
+            if (ci < 0) {
+                ci = n_comp++;
+                roots[ci] = r; comp_w[ci] = 0.0; comp_dr[ci] = 0.0; comp_db[ci] = 0.0; comp_g[ci] = 0.0;
+            }
+            lane_comp[i] = ci;
+            comp_w[ci] += cw_a[i];
+            comp_dr[ci] += cw_a[i] * cdr[i];
+            comp_db[ci] += cw_a[i] * cdb[i];
+            comp_g[ci]  += cw_a[i] * cg_a[i];
+        }
+        for (int k = 0; k < n_comp; ++k) {
+            float iw = 1.0 / max(1e-20, comp_w[k]);
+            comp_dr[k] *= iw; comp_db[k] *= iw; comp_g[k] *= iw;
+        }
+        int order[8] = int[8](0, 1, 2, 3, 4, 5, 6, 7);
+        for (int i = 0; i < n_comp; ++i) {
+            for (int j = i + 1; j < n_comp; ++j) {
+                int ci = order[i], cj = order[j];
+                if (comp_w[cj] > comp_w[ci] || (comp_w[cj] == comp_w[ci] && roots[cj] < roots[ci])) {
+                    order[i] = cj; order[j] = ci;
+                }
+            }
+        }
+        int comp_code[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
+        for (int rk = 0; rk < n_comp; ++rk) comp_code[order[rk]] = (rk == 0) ? 1 : ((rk == 1) ? 2 : 3);
+
+        vec2 prb0 = vec2(0.0), pwg0 = vec2(0.0), prb1 = vec2(0.0), pwg1 = vec2(0.0);
+        if (n_comp >= 1) { int c0 = order[0]; prb0 = vec2(comp_dr[c0], comp_db[c0]); pwg0 = vec2(0.25 * comp_w[c0], comp_g[c0]); }
+        if (n_comp >= 2) { int c1 = order[1]; prb1 = vec2(comp_dr[c1], comp_db[c1]); pwg1 = vec2(0.25 * comp_w[c1], comp_g[c1]); }
+        uint t16 = 0u;
+        for (int i = 0; i < 8; ++i) {
+            int ci = lane_comp[i];
+            uint cd = (ci >= 0) ? uint(comp_code[ci]) : 0u;
+            t16 |= (cd << uint(2 * i));
+            if (cd == 3u && ci >= 0) { ex_dr[i] = comp_dr[ci]; ex_db[i] = comp_db[ci]; }
+        }
+        int pi = pc.p_off + py * pc.pw + px;
+        gc_cells[pi] = uvec4(packHalf2x16(prb0), packHalf2x16(pwg0), packHalf2x16(prb1), packHalf2x16(pwg1));
+        gc_topo[pi] = t16;
+
+        for (int q = 0; q < 4; ++q) {
+            int cy = 2 * py + (q >> 1), cx = 2 * px + (q & 1);
+            if (cy >= pc.ch || cx >= pc.cw) continue;
+            int ci = cy * pc.cw + cx;
+            if (pc.lv == 0) {
+                if (((t16 >> uint(4 * q)) & 3u) == 3u) {
+                    gc_fine[n_1x + ci] = packHalf2x16(vec2(ex_dr[2 * q], ex_db[2 * q]));
+                }
+            } else {
+                uint k0 = (t16 >> uint(4 * q + 0)) & 3u;
+                uint k1 = (t16 >> uint(4 * q + 2)) & 3u;
+                if (k0 == 3u || k1 == 3u) {
+                    uvec4 u = gc_cells[pc.c_off + ci];
+                    if (k0 == 3u) u.x = packHalf2x16(vec2(ex_dr[2 * q + 0], ex_db[2 * q + 0]));
+                    if (k1 == 3u) u.z = packHalf2x16(vec2(ex_dr[2 * q + 1], ex_db[2 * q + 1]));
+                    gc_cells[pc.c_off + ci] = u;
+                }
+            }
+        }
+        return;
+    }
+
+    int pi = pc.p_off + py * pc.pw + px;
+    uint tp = gc_topo[pi] & 0xFFFFu;
+    uint emask = 0u, smask = 0u;
+    if (px + 1 < pc.pw) {
+        uint te = gc_topo[pi + 1] & 0xFFFFu;
+        for (int row = 0; row < 2; ++row) {
+            int cy = 2 * py + row, cx_l = 2 * px + 1, cx_r = 2 * px + 2;
+            if (cy >= pc.ch || cx_r >= pc.cw) continue;
+            int ci_l = cy * pc.cw + cx_l;
+            uint sub_e = (pc.lv == 0)
+                ? ((unpackHalf2x16(gc_fine[ci_l]).x > pc.open_thr) ? 1u : 0u)
+                : ((gc_topo[pc.c_off + ci_l] >> 16) & 0xFu);
+            int q_l = row * 2 + 1, q_r = row * 2 + 0;
+            for (int sl = 0; sl < 2; ++sl) {
+                uint kl = (tp >> uint(2 * (2 * q_l + sl))) & 3u;
+                if (kl != 1u && kl != 2u) continue;
+                for (int sr = 0; sr < 2; ++sr) {
+                    if ((sub_e & (1u << uint(sl * 2 + sr))) == 0u) continue;
+                    uint kr = (te >> uint(2 * (2 * q_r + sr))) & 3u;
+                    if (kr == 1u || kr == 2u) emask |= (1u << ((kl - 1u) * 2u + (kr - 1u)));
+                }
+            }
+        }
+    }
+    if (py + 1 < pc.ph) {
+        uint ts = gc_topo[pi + pc.pw] & 0xFFFFu;
+        for (int col = 0; col < 2; ++col) {
+            int cx = 2 * px + col, cy_t = 2 * py + 1, cy_b = 2 * py + 2;
+            if (cx >= pc.cw || cy_b >= pc.ch) continue;
+            int ci_t = cy_t * pc.cw + cx;
+            uint sub_s = (pc.lv == 0)
+                ? ((unpackHalf2x16(gc_fine[ci_t]).y > pc.open_thr) ? 1u : 0u)
+                : ((gc_topo[pc.c_off + ci_t] >> 20) & 0xFu);
+            int q_t = 2 + col, q_b = col;
+            for (int st_i = 0; st_i < 2; ++st_i) {
+                uint kt = (tp >> uint(2 * (2 * q_t + st_i))) & 3u;
+                if (kt != 1u && kt != 2u) continue;
+                for (int sb_i = 0; sb_i < 2; ++sb_i) {
+                    if ((sub_s & (1u << uint(st_i * 2 + sb_i))) == 0u) continue;
+                    uint kb = (ts >> uint(2 * (2 * q_b + sb_i))) & 3u;
+                    if (kb == 1u || kb == 2u) smask |= (1u << ((kt - 1u) * 2u + (kb - 1u)));
+                }
+            }
+        }
+    }
+    gc_topo[pi] = tp | (emask << 16) | (smask << 20);
+}

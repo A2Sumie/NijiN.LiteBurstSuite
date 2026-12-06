@@ -1016,12 +1016,13 @@ kernel void k_median3x3(
     dst[r * pc.W + c] = p4;
 }
 
+struct PC_GlintDesat { int H, W; float inv_wbr, inv_wbb; };
 kernel void k_glint_desat(
     device const float* g_at_quad [[buffer(0)]],
     device const float* medG [[buffer(1)]],
     device float* dR [[buffer(2)]],
     device float* dB [[buffer(3)]],
-    constant PC_Size2D& pc [[buffer(6)]],
+    constant PC_GlintDesat& pc [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int c = int(gid.x), r = int(gid.y);
@@ -1030,7 +1031,7 @@ kernel void k_glint_desat(
     float g = g_at_quad[i], g_bg = medG[i], dr = dR[i], db = dB[i];
     float spike_g = max(0.0f, g - g_bg);
     float glint_exc = (spike_g > 0.015f) ? (spike_g + 0.35f * max(0.0f, max(dr, db))) : 0.0f;
-    float hl_lvl = max(g, max(g + dr, g + db));
+    float hl_lvl = max(g, max((g + dr) * pc.inv_wbr, (g + db) * pc.inv_wbb));
     float desat = max(clamp((glint_exc - 0.045f) / 0.12f, 0.0f, 0.92f),
                       clamp((hl_lvl - 0.94f) / 0.10f, 0.0f, 0.85f));
     if (desat > 0.0f) {
@@ -1400,9 +1401,9 @@ kernel void k_v3_prep_guides(
             float mv = sv_c * inv_sw, mg = sg_c * inv_sw;
             float cov_vg = svg_c * inv_sw - mv * mg;
             float var_g_sig = max(0.0f, (sgg_c * inv_sw - mg * mg) - v_1px);
-            float v_gate = max(8.0f * v_1px, 2.5e-4f);
+            float v_gate = max(8.0f * v_1px, 1e-4f * mg * mg + 1e-16f);
             if (var_g_sig > v_gate && cov_vg < 0.45f * var_g_sig) {
-                float raw_b = clamp(max(0.0f, cov_vg) / max(1e-12f, var_g_sig), 0.0f, 1.0f);
+                float raw_b = clamp(max(0.0f, cov_vg) / max(1e-18f, var_g_sig), 0.0f, 1.0f);
                 float g_str = clamp((var_g_sig - v_gate) / v_gate, 0.0f, 1.0f);
                 float c_str = clamp((0.45f * var_g_sig - cov_vg) / (0.30f * var_g_sig), 0.0f, 1.0f);
                 beta_c = 1.0f - (g_str * c_str) * (1.0f - raw_b);
@@ -1428,7 +1429,7 @@ kernel void k_v3_prep_guides(
             if (u_k < d_mn1) { d_mn2 = d_mn1; d_mn1 = u_k; } else if (u_k < d_mn2) { d_mn2 = u_k; }
             if (u_k > d_mx1) { d_mx2 = d_mx1; d_mx1 = u_k; } else if (u_k > d_mx2) { d_mx2 = u_k; }
         }
-        float n_floor = 3.5f * wb * sqrt(max(1e-12f, v_1px));
+        float n_floor = 3.5f * wb * sqrt(max(1e-16f, v_1px));
         (void)any_hi; (void)g_mn_loc; (void)g_mx_loc;
         out_span = (d_cnt >= 4 && d_mx2 > d_mn2) ? max(0.0f, (d_mx2 - d_mn2) - n_floor) : 0.0f;
         return (sum_w6 > 1e-12f) ? ((sum_v6 - beta_c * sum_g6) / sum_w6 - (1.0f - beta_c) * g_bar_h) : 0.0f;
@@ -1486,7 +1487,8 @@ kernel void k_v3_green(
         }
     }
     float c_loc = mx3 - mn3;
-    float min_tv = max(0.012f, 8.0f * sqrt(max(1e-12f, sig0_ref + gain_ref * max(0.0f, ha_c))));
+    float ha_pos = max(0.0f, ha_c);
+    float min_tv = max(0.04f * ha_pos, 8.0f * sqrt(max(1e-12f, sig0_ref + gain_ref * ha_pos)));
     auto mono5 = [&](float u0, float u1, float u2, float u3, float u4) -> float {
         float tv = abs(u1 - u0) + abs(u2 - u1) + abs(u3 - u2) + abs(u4 - u3);
         if (tv <= min_tv) return 0.0f;
@@ -1539,8 +1541,8 @@ kernel void k_v3_green(
     }
     float nlt_sq = (q_luma_var > 0.0f) ? v3_eval_nlt_sq(q_nlt_s0, q_nlt_s1, q_nlt_s2, a_pos) : 0.0f;
     float thr_base = (pc.is_aeb == 0 && pc.any_rob != 0)
-        ? (3.5f * sqrt(max(0.0f, v_ref + q_luma_var * nlt_sq)) + 0.008f) : 0.0f;
-    float osc_slack_hi = 0.65f * c_loc + 0.35f * rho_hv * max(0.08f, c_loc);
+        ? (3.5f * sqrt(max(0.0f, v_ref + q_luma_var * nlt_sq)) + 0.025f * a_pos) : 0.0f;
+    float osc_slack_hi = 0.65f * c_loc + 0.35f * rho_hv * max(0.25f * a_pos, c_loc);
     float osc_slack_lo = 0.15f * c_loc;
 
     int g_col0 = (v3_cfa_at(0, 0, pc.cfa0, pc.cfa1, pc.cfa2) == 1u) ? 0 : 1;
@@ -1607,7 +1609,7 @@ kernel void k_v3_green(
                 inv_var_rel = clamp(v_ref / v_n, 0.004f, 64.0f);
                 inv_wvar = 1.0f / inv_var_rel;
             }
-            if (use_rob) thr_n = 3.5f * sqrt(max(0.0f, v_n + q_luma_var * nlt_sq)) + 0.008f;
+            if (use_rob) thr_n = 3.5f * sqrt(max(0.0f, v_n + q_luma_var * nlt_sq)) + 0.025f * a_pos;
         }
 
         float min_sy = 1e9f, max_sy = -1e9f, min_sx = 1e9f, max_sx = -1e9f;
@@ -1802,6 +1804,7 @@ struct PC_V3Chroma {
     int origin_y, origin_x, is_bayer, is_xtrans;
     int is_virtual_nd, is_aeb, any_rob, is_astro;
     uint cfa0, cfa1, cfa2;
+    int emit_fold_pilots;
 };
 
 kernel void k_v3_chroma(
@@ -1809,8 +1812,8 @@ kernel void k_v3_chroma(
     device const float4* flows_all [[buffer(1)]],
     device const float4* v3_guides [[buffer(2)]],
     device const float* green_in [[buffer(3)]],
-    device float* dR_1x [[buffer(4)]],
-    device float* dB_1x [[buffer(5)]],
+    device uint* dR_u32 [[buffer(4)]],
+    device uint* dB_u32 [[buffer(5)]],
     constant PC_V3Chroma& pc [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -1883,7 +1886,7 @@ kernel void k_v3_chroma(
     float rn = (rx * inv_opt_r) * (rx * inv_opt_r) + (ry * inv_opt_r) * (ry * inv_opt_r);
 
     int rad_c = (pc.is_xtrans != 0) ? 3 : 2;
-    float xt_scale = (pc.is_xtrans != 0) ? 0.58f : 1.0f;
+    float xt_scale = (pc.is_xtrans != 0) ? ((pc.N >= 4) ? 0.85f : 0.58f) : 1.0f;
     float dlim_c = (pc.is_xtrans != 0) ? 9.5f : 7.5f;
     int n_1x = pc.H1 * pc.W1;
     int n_half = pc.Hh * pc.Wh;
@@ -1900,21 +1903,24 @@ kernel void k_v3_chroma(
         }
     }
 
+    float pil_a_ch[2] = {0.0f, 0.0f}, pil_b_ch[2] = {0.0f, 0.0f};
+    bool has_pil_ch[2] = {false, false};
     for (int b = 0; b < 2; ++b) {
         float anc_diff = (b != 0) ? anc_interp.y : anc_interp.x;
         float chr_span = (b != 0) ? span_interp.y : span_interp.x;
         float beta_c = (b != 0) ? beta_interp.y : beta_interp.x;
         float g_off_c = (1.0f - beta_c) * g_mean_here;
-        float opp_b = clamp((chr_span - 0.012f) * 12.0f, 0.0f, 1.0f);
-        float tight_mul = (0.55f + 1.05f * opp_b) * (1.0f / 0.55f);
-        float area_c_norm = tight_mul;
         float wb = (b != 0) ? wb_b : wb_r;
         float anchor_raw = max(0.0f, (beta_c * g_gd + g_off_c + anc_diff) / max(1e-4f, wb));
         float c_pos = max(0.0f, max(anchor_raw, g_gd));
+        float s_scale = max(1e-7f, max(g_mean_here, c_pos * wb));
+        float opp_b = clamp((chr_span - 0.04f * s_scale) / (0.30f * s_scale), 0.0f, 1.0f);
+        float tight_mul = (0.55f + 1.05f * opp_b) * (1.0f / 0.55f);
+        float area_c_norm = tight_mul;
         float v_ref = sig0_ref + gain_ref * c_pos;
         float nlt_sq = (q_chroma_var > 0.0f) ? v3_eval_nlt_sq(q_nlt_s0, q_nlt_s1, q_nlt_s2, c_pos) : 0.0f;
         float thr_base_wb = (pc.is_aeb == 0 && pc.any_rob != 0)
-            ? (wb * (4.0f * sqrt(max(0.0f, v_ref + q_chroma_var * nlt_sq)) + 0.01f)) : 0.0f;
+            ? (wb * (4.0f * sqrt(max(0.0f, v_ref + q_chroma_var * nlt_sq)) + 0.03f * c_pos)) : 0.0f;
         float lca = (b != 0) ? (lca_bk1 + lca_bk2 * rn) : (lca_rk1 + lca_rk2 * rn);
         float lca_dy = lca * ry, lca_dx = lca * rx;
         uint target_ch = (b != 0) ? 2u : 0u;
@@ -1932,6 +1938,7 @@ kernel void k_v3_chroma(
 
         float S0 = 0.0f, Sx = 0.0f, Sy = 0.0f, Sxx = 0.0f, Sxy = 0.0f, Syy = 0.0f;
         float T0 = 0.0f, Tx = 0.0f, Ty = 0.0f;
+        float s0_a = 0.0f, t0_a = 0.0f, s0_b = 0.0f, t0_b = 0.0f;
         float dmin = 1e30f, dmax = -1e30f;
 
         for (int n = 0; n < pc.N; ++n) {
@@ -1940,6 +1947,7 @@ kernel void k_v3_chroma(
             float4 fp2 = v3_guides[4 + 3 * n + 2];
             float fw = fp0.x;
             if (fw <= 0.0f) continue;
+            int fold_n = ((n + 1) >> 1) & 1;
             float rv_n = fp0.y, sh_n = fp0.z, sat_lo_n = fp0.w;
             float sat_ispan_n = fp1.x;
             bool use_rob = (fp1.y > 0.5f);
@@ -1964,7 +1972,7 @@ kernel void k_v3_chroma(
             if (pc.is_aeb != 0 && pc.is_virtual_nd == 0) {
                 float v_n = rv_n + sh_n * c_pos;
                 if (v_ref > 1e-12f && v_n > 1e-12f) inv_var_rel = clamp(v_ref / v_n, 0.02f, 32.0f);
-                if (use_rob) thr_wb = wb * (4.0f * sqrt(max(0.0f, v_n + q_chroma_var * nlt_sq)) + 0.01f);
+                if (use_rob) thr_wb = wb * (4.0f * sqrt(max(0.0f, v_n + q_chroma_var * nlt_sq)) + 0.03f * c_pos);
             }
             if (use_rob && chr_span > 0.0f && mw >= 0.72f * fw) {
                 thr_wb += 1.35f * chr_span * clamp((mw / fw - 0.72f) * (1.0f / 0.20f), 0.0f, 1.0f);
@@ -1985,7 +1993,7 @@ kernel void k_v3_chroma(
             }
             for (int rr = rr_start; rr <= r_hi; rr += rr_step) {
                 float yy = float(rr) - yt;
-                float gy_src = (float(rr) - dy) * out_s_f;
+                float gy_src = ((float(rr + pc.origin_y) - dy) - float(pc.origin_y)) * out_s_f;
                 for (int cc = cc_start0; cc <= c_hi; cc += cc_step) {
                     if (rb_ry < 0 && v3_cfa_at(rr, cc, pc.cfa0, pc.cfa1, pc.cfa2) != target_ch) continue;
                     float xx = float(cc) - xt;
@@ -1994,7 +2002,8 @@ kernel void k_v3_chroma(
                     float raw_v = frames_all[fbase + rr * pc.W1 + cc];
                     float st_raw = (raw_v > sat_lo_n) ? v3_sat_taper(raw_v, sat_lo_n, sat_ispan_n) : 1.0f;
                     float v = raw_v * wb;
-                    float g_ref = bilerp_g(gy_src, (float(cc) - dx) * out_s_f);
+                    float gx_src = ((float(cc + pc.origin_x) - dx) - float(pc.origin_x)) * out_s_f;
+                    float g_ref = bilerp_g(gy_src, gx_src);
                     float st_g = (g_ref > g_sat_lo) ? v3_sat_taper(g_ref, g_sat_lo, g_sat_ispan) : 1.0f;
                     float dv = v - (beta_c * g_ref + g_off_c);
                     float rob = 1.0f;
@@ -2008,6 +2017,8 @@ kernel void k_v3_chroma(
                     S0 += w; Sx += w * xx; Sy += w * yy;
                     Sxx += w * xx * xx; Sxy += w * xx * yy; Syy += w * yy * yy;
                     T0 += w * dv; Tx += w * xx * dv; Ty += w * yy * dv;
+                    if (fold_n == 0) { s0_a += w; t0_a += w * dv; }
+                    else             { s0_b += w; t0_b += w * dv; }
                     dmin = min(dmin, dv);
                     dmax = max(dmax, dv);
                 }
@@ -2040,17 +2051,34 @@ kernel void k_v3_chroma(
             float cov_w = clamp(S0 / 0.35f, 0.0f, 1.0f);
             diff = cov_w * d_ll + (1.0f - cov_w) * anc_diff;
         }
+        float hl_mul = 1.0f;
         if (hl_lim < 100.0f && g_here > 0.82f * sat0 && diff > 0.0f) {
             float tg = clamp((g_here - 0.82f * sat0) / max(1e-5f, 0.16f * sat0), 0.0f, 1.0f);
-            diff *= 1.0f - tg * tg * (3.0f - 2.0f * tg);
+            hl_mul *= 1.0f - tg * tg * (3.0f - 2.0f * tg);
         }
         float peak = max(g_here, anchor_raw);
         if (peak > hl_lim) {
             float t = clamp((peak - hl_lim) / 0.14f, 0.0f, 1.0f);
-            diff *= (1.0f - t) * (1.0f - t);
+            hl_mul *= (1.0f - t) * (1.0f - t);
         }
-        if (b == 0) dR_1x[Y * pc.W1 + X] = diff;
-        else        dB_1x[Y * pc.W1 + X] = diff;
+        diff *= hl_mul;
+        if (pc.emit_fold_pilots != 0 && S0 > 1e-6f && s0_a > 0.05f * S0 && s0_b > 0.05f * S0) {
+            pil_a_ch[b] = clamp(t0_a / s0_a, dmin, dmax) * hl_mul;
+            pil_b_ch[b] = clamp(t0_b / s0_b, dmin, dmax) * hl_mul;
+            has_pil_ch[b] = true;
+        }
+        if (b == 0) dR_u32[Y * pc.W1 + X] = as_type<uint>(diff);
+        else        dB_u32[Y * pc.W1 + X] = as_type<uint>(diff);
+    }
+    if (pc.emit_fold_pilots != 0) {
+        int out_i = n_1x + Y * pc.W1 + X;
+        if (has_pil_ch[0] && has_pil_ch[1]) {
+            dR_u32[out_i] = as_type<uint>(half2(half(pil_a_ch[0]), half(pil_a_ch[1])));
+            dB_u32[out_i] = as_type<uint>(half2(half(pil_b_ch[0]), half(pil_b_ch[1])));
+        } else {
+            dR_u32[out_i] = 0x7FFF7FFFu;
+            dB_u32[out_i] = 0x7FFF7FFFu;
+        }
     }
 }
 
@@ -2376,6 +2404,7 @@ kernel void k_v3_fft64_sure(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float nu_eff = s_tmp[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup); // pin the noise estimate before recycling the reduction buffer
     float oct_m[4] = {pc.oct_mul0, pc.oct_mul1, pc.oct_mul2, pc.oct_mul3};
 
     if (tid == 0) {
@@ -2729,6 +2758,50 @@ kernel void k_v3_up2_lap(
         out_buf[i] = cur[(2 * y) * (2 * pc.Ws) + (2 * x)];
         return;
     }
+    if (pc.mode == 3) {
+        out_buf[2 * i + 0] = cur[i];
+        out_buf[2 * i + 1] = coarse[i];
+        return;
+    }
+    if (pc.mode == 4) {
+        out_buf[i] = cur[2 * i + 0];
+        return;
+    }
+    if (pc.mode == 5) {
+        out_buf[i] = cur[2 * i + 1];
+        return;
+    }
+    if (pc.mode == 7) {
+        out_buf[i] = cur[i];
+        return;
+    }
+    if (pc.mode == 8) {
+        out_buf[i] = cur[i] + as_type<float>(uint(pc.Hd)) * coarse[i];
+        return;
+    }
+    if (pc.mode == 6) {
+        int rm = max(0, y - 1), rp = min(max(0, pc.Hs - 1), y + 1);
+        int cm = max(0, x - 1), cp = min(max(0, pc.Ws - 1), x + 1);
+        int rs[3] = {rm, y, rp}, cs[3] = {cm, x, cp};
+        const float kw3[3] = {0.25f, 0.50f, 0.25f};
+        float gm = 0.0f;
+        for (int dy = 0; dy < 3; ++dy) {
+            int ro = pc.Hd + rs[dy] * max(1, pc.Ws);
+            gm += kw3[dy] * (kw3[0] * cur[4 * (ro + cs[0]) + 3] +
+                             kw3[1] * cur[4 * (ro + cs[1]) + 3] +
+                             kw3[2] * cur[4 * (ro + cs[2]) + 3]);
+        }
+        float2 bt = clamp(float2(as_type<half2>(cur[4 * (pc.Wd + i) + 2])), 0.0f, 1.0f);
+        float g_pos = max(0.0f, cur[4 * (pc.Hd + i) + 3]);
+        float x_nlt = clamp(g_pos, 0.0f, 1.0f);
+        float nlt2 = max(0.0f, cur[12] + x_nlt * (cur[13] + x_nlt * cur[14]));
+        float vloc = max(0.0f, coarse[432] * (cur[0] + cur[1] * g_pos) + coarse[433] * nlt2);
+        out_buf[4 * i + 0] = gm;
+        out_buf[4 * i + 1] = bt.x;
+        out_buf[4 * i + 2] = bt.y;
+        out_buf[4 * i + 3] = vloc;
+        return;
+    }
     float ys = clamp(0.5f * float(y), 0.0f, float(max(0, pc.Hd - 1)));
     float xs = clamp(0.5f * float(x), 0.0f, float(max(0, pc.Wd - 1)));
     int r0 = clamp(int(ys), 0, max(0, pc.Hd - 2));
@@ -2742,58 +2815,289 @@ kernel void k_v3_up2_lap(
     out_buf[i] = (pc.mode == 0) ? (cur[i] - up) : (up + cur[i]);
 }
 
-struct PC_V3OddHuber { int H, W; float delta, inv_2eg, thr_z; };
+struct PC_V3OddHuberV2 {
+    int H, W, Hh, Wh;
+    int lv, apply_zero_shrink, parity_mode, flags;
+    float rank_rel, hub1, hub2, shrink_tau_z;
+    float lum_barrier_inv2s2, reserved0, reserved1, reserved2;
+};
+
+inline void v3_psd2x2_sqrt(float a, float b, float c, thread float& r00, thread float& r01, thread float& r11) {
+    float a_p = max(0.0f, a);
+    float c_p = max(0.0f, c);
+    float det = max(0.0f, a_p * c_p - b * b);
+    float s = sqrt(det);
+    float tr_s = a_p + c_p + 2.0f * s;
+    if (tr_s <= 1e-30f) {
+        r00 = 0.0f; r01 = 0.0f; r11 = 0.0f;
+        return;
+    }
+    float inv_t = 1.0f / sqrt(tr_s);
+    r00 = (a_p + s) * inv_t;
+    r01 = b * inv_t;
+    r11 = (c_p + s) * inv_t;
+}
+
+inline void v3_psd2x2_eig_maha(
+    float s_rr, float s_rb, float s_bb, float rank_rel,
+    float vx, float vy,
+    thread int& out_rank, thread float& out_m2, thread float& proj_x, thread float& proj_y
+) {
+    float a = max(0.0f, s_rr);
+    float c = max(0.0f, s_bb);
+    float tr = a + c;
+    if (tr <= 1e-30f) {
+        out_rank = 0; out_m2 = 0.0f; proj_x = 0.0f; proj_y = 0.0f;
+        return;
+    }
+    float diff = a - c;
+    float disc = sqrt(diff * diff + 4.0f * s_rb * s_rb);
+    float lam1 = 0.5f * (tr + disc);
+    if (lam1 <= 1e-30f) {
+        out_rank = 0; out_m2 = 0.0f; proj_x = 0.0f; proj_y = 0.0f;
+        return;
+    }
+    float lam2 = max(0.0f, 0.5f * (tr - disc));
+    float u1x = 1.0f, u1y = 0.0f;
+    if (abs(s_rb) > 1e-12f * lam1) {
+        float rx = (a >= c) ? (0.5f * (diff + disc)) : s_rb;
+        float ry = (a >= c) ? s_rb : (0.5f * (-diff + disc));
+        float inv_n = 1.0f / sqrt(rx * rx + ry * ry);
+        u1x = rx * inv_n;
+        u1y = ry * inv_n;
+    } else if (c > a) {
+        u1x = 0.0f;
+        u1y = 1.0f;
+    }
+    float u2x = -u1y;
+    float u2y = u1x;
+    float p1 = u1x * vx + u1y * vy;
+    float p2 = u2x * vx + u2y * vy;
+    out_rank = 1;
+    out_m2 = (p1 * p1) / lam1;
+    proj_x = p1 * u1x;
+    proj_y = p1 * u1y;
+    if (lam2 > rank_rel * lam1) {
+        out_rank = 2;
+        out_m2 += (p2 * p2) / lam2;
+        proj_x += p2 * u2x;
+        proj_y += p2 * u2y;
+    }
+}
+
 kernel void k_v3_odd_huber(
-    device const float* src [[buffer(0)]],
-    device const float* guide_g [[buffer(1)]],
-    device float* dst [[buffer(2)]],
-    constant PC_V3OddHuber& pc [[buffer(6)]],
+    device const float2* in_dRB [[buffer(0)]],
+    device float2* out_dRB [[buffer(1)]],
+    device const float* in_G [[buffer(2)]],
+    device const float4* b_guide_half [[buffer(3)]],
+    device const float* b_cov_lut [[buffer(4)]],
+    device float4* b_diag [[buffer(5)]],
+    constant PC_V3OddHuberV2& pc [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int x = int(gid.x), y = int(gid.y);
     if (x >= pc.W || y >= pc.H) return;
-    int i = y * pc.W + x;
-    float dc = src[i];
+    int ci = y * pc.W + x;
+    float2 s0 = in_dRB[ci];
     if (pc.H < 2 || pc.W < 2) {
-        dst[i] = dc;
+        out_dRB[ci] = s0;
+        if (pc.parity_mode != 0) {
+            b_diag[2 * ci + 0] = float4(0.0f, s0.x, s0.y, 0.0f);
+            b_diag[2 * ci + 1] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
         return;
     }
-    const float kw[9] = {
+    int lut_off = ((pc.flags & 1) != 0) ? (pc.lv * 108) : 0;
+    float wb_r2 = b_cov_lut[lut_off + 0];
+    float wb_b2 = b_cov_lut[lut_off + 1];
+    float var_g = b_cov_lut[lut_off + 2];
+    float var_gm = b_cov_lut[lut_off + 3];
+    float cov_ggm = b_cov_lut[lut_off + 4];
+    int oy_par = int(b_cov_lut[lut_off + 5]);
+    int ox_par = int(b_cov_lut[lut_off + 6]);
+    float step_h = 0.5f * float(1 << pc.lv);
+
+    const float kw_raw[9] = {
         0.075f, 0.125f, 0.075f,
         0.125f, 0.200f, 0.125f,
         0.075f, 0.125f, 0.075f
     };
-    int ys[3] = {max(0, y - 1), y, min(pc.H - 1, y + 1)};
-    int xs[3] = {max(0, x - 1), x, min(pc.W - 1, x + 1)};
-    float gc = guide_g[i];
-    float wsum = 0.200f, step = 0.0f;
-    float e_loc = 0.0f;
-    for (int dy = 0; dy < 3; ++dy) {
-        int ro = ys[dy] * pc.W;
-        for (int dx = 0; dx < 3; ++dx) {
-            if (dy == 1 && dx == 1) continue;
-            int idx = ro + xs[dx];
-            float sv_nb = src[idx];
-            float diff = sv_nb - dc;
-            e_loc += kw[dy * 3 + dx] * diff * diff;
-            float dg = guide_g[idx] - gc;
-            float wl = kw[dy * 3 + dx] * fast_exp_neg(dg * dg * pc.inv_2eg);
-            step += wl * clamp(diff, -pc.delta, pc.delta);
-            wsum += wl;
+    int uy[9], ux[9];
+    float ukw[9];
+    int n_sites = 1;
+    uy[0] = y;
+    ux[0] = x;
+    ukw[0] = 0.200f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = clamp(y + dy, 0, pc.H - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 0 && dx == 0) continue;
+            int nx = clamp(x + dx, 0, pc.W - 1);
+            float kw = kw_raw[(dy + 1) * 3 + (dx + 1)];
+            int found = -1;
+            for (int k = 0; k < n_sites; ++k) {
+                if (uy[k] == ny && ux[k] == nx) { found = k; break; }
+            }
+            if (found >= 0) {
+                ukw[found] += kw;
+            } else {
+                uy[n_sites] = ny;
+                ux[n_sites] = nx;
+                ukw[n_sites] = kw;
+                ++n_sites;
+            }
         }
     }
-    float sig_lv = pc.delta * (1.0f / 2.2f);
-    float sig_lv_sq = sig_lv * sig_lv;
-    float nu = sig_lv_sq / (e_loc + sig_lv_sq + 1e-16f);
-    float out_v = dc + (0.65f * nu) * (step / max(1e-12f, wsum));
-    float eff_thr_z = pc.thr_z * nu;
-    if (eff_thr_z > 0.0f) {
-        float mag = abs(out_v);
-        out_v = (mag <= eff_thr_z)
-            ? (out_v * (mag / eff_thr_z) * 0.25f)
-            : (out_v - ((out_v >= 0.0f) ? 1.0f : -1.0f) * (0.75f * eff_thr_z));
+
+    float sr[9], sb[9], sg[9], l00[9], l01[9], l11[9];
+    for (int k = 0; k < n_sites; ++k) {
+        int idx = uy[k] * pc.W + ux[k];
+        float2 sv = in_dRB[idx];
+        sr[k] = sv.x;
+        sb[k] = sv.y;
+        sg[k] = in_G[idx];
+
+        float yh = clamp((float(uy[k]) + 0.5f) * step_h - 0.5f, 0.0f, float(max(0, pc.Hh - 1)));
+        float xh = clamp((float(ux[k]) + 0.5f) * step_h - 0.5f, 0.0f, float(max(0, pc.Wh - 1)));
+        int r0 = min(int(floor(yh)), max(0, pc.Hh - 2));
+        int c0 = min(int(floor(xh)), max(0, pc.Wh - 2));
+        int r1 = min(max(0, pc.Hh - 1), r0 + 1);
+        int c1 = min(max(0, pc.Wh - 1), c0 + 1);
+        float fy = yh - float(r0);
+        float fx = xh - float(c0);
+        float4 p00 = b_guide_half[r0 * pc.Wh + c0];
+        float4 p01 = b_guide_half[r0 * pc.Wh + c1];
+        float4 p10 = b_guide_half[r1 * pc.Wh + c0];
+        float4 p11 = b_guide_half[r1 * pc.Wh + c1];
+        float4 g4 = (1.0f - fy) * ((1.0f - fx) * p00 + fx * p01) +
+                    fy * ((1.0f - fx) * p10 + fx * p11);
+        float br = clamp(g4.y, 0.0f, 1.0f);
+        float bb = clamp(g4.z, 0.0f, 1.0f);
+        float vloc = max(0.0f, g4.w);
+        float omr = 1.0f - br;
+        float omb = 1.0f - bb;
+        float c_rr_g = br * br * var_g + 2.0f * br * omr * cov_ggm + omr * omr * var_gm;
+        float c_bb_g = bb * bb * var_g + 2.0f * bb * omb * cov_ggm + omb * omb * var_gm;
+        float c_rb_g = br * bb * var_g + (br * omb + omr * bb) * cov_ggm + omr * omb * var_gm;
+        v3_psd2x2_sqrt(vloc * (wb_r2 + c_rr_g), vloc * c_rb_g, vloc * (wb_b2 + c_bb_g), l00[k], l01[k], l11[k]);
     }
-    dst[i] = out_v;
+
+    auto band_gamma = [&](int yi, int xi, int yj, int xj) -> float {
+        int ph = (((yi + oy_par) & 1) << 1) | ((xi + ox_par) & 1);
+        int dy = clamp(yj - yi, -2, 2);
+        int dx = clamp(xj - xi, -2, 2);
+        return b_cov_lut[lut_off + 8 + ph * 25 + (dy + 2) * 5 + (dx + 2)];
+    };
+
+    float g00 = band_gamma(uy[0], ux[0], uy[0], ux[0]);
+    float c00_rr = g00 * (l00[0] * l00[0] + l01[0] * l01[0]);
+    float c00_rb = g00 * (l00[0] * l01[0] + l01[0] * l11[0]);
+    float c00_bb = g00 * (l01[0] * l01[0] + l11[0] * l11[0]);
+    int r0_rank = 0;
+    float dummy_m2 = 0.0f, dummy_px = 0.0f, dummy_py = 0.0f;
+    v3_psd2x2_eig_maha(c00_rr, c00_rb, c00_bb, pc.rank_rel, 0.0f, 0.0f, r0_rank, dummy_m2, dummy_px, dummy_py);
+    if (r0_rank == 0) {
+        out_dRB[ci] = float2(sr[0], sb[0]);
+        if (pc.parity_mode != 0) {
+            b_diag[2 * ci + 0] = float4(0.0f, sr[0], sb[0], 0.0f);
+            b_diag[2 * ci + 1] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        return;
+    }
+
+    float q_num = 0.0f, q_den = 0.0f;
+    int r_nb[9] = {};
+    float m2_nb[9] = {};
+    for (int k = 1; k < n_sites; ++k) {
+        float gkk = band_gamma(uy[k], ux[k], uy[k], ux[k]);
+        float cjj_rr = gkk * (l00[k] * l00[k] + l01[k] * l01[k]);
+        float cjj_rb = gkk * (l00[k] * l01[k] + l01[k] * l11[k]);
+        float cjj_bb = gkk * (l01[k] * l01[k] + l11[k] * l11[k]);
+        float gk0 = band_gamma(uy[k], ux[k], uy[0], ux[0]);
+        float cj0_rr = gk0 * (l00[k] * l00[0] + l01[k] * l01[0]);
+        float cj0_rb = gk0 * (l00[k] * l01[0] + l01[k] * l11[0]);
+        float cj0_br = gk0 * (l01[k] * l00[0] + l11[k] * l01[0]);
+        float cj0_bb = gk0 * (l01[k] * l01[0] + l11[k] * l11[0]);
+        float sd_rr = cjj_rr + c00_rr - 2.0f * cj0_rr;
+        float sd_rb = cjj_rb + c00_rb - (cj0_rb + cj0_br);
+        float sd_bb = cjj_bb + c00_bb - 2.0f * cj0_bb;
+        int rk = 0;
+        float m2 = 0.0f, px = 0.0f, py = 0.0f;
+        v3_psd2x2_eig_maha(sd_rr, sd_rb, sd_bb, pc.rank_rel, sr[k] - sr[0], sb[k] - sb[0], rk, m2, px, py);
+        r_nb[k] = rk;
+        m2_nb[k] = m2;
+        if (rk > 0) {
+            q_num += ukw[k] * (m2 / float(rk));
+            q_den += ukw[k];
+        }
+    }
+    float q_var = (q_den > 0.0f) ? (q_num / q_den) : 0.0f;
+    float nu = 1.0f / (1.0f + q_var * q_var);
+
+    float w[9];
+    w[0] = ukw[0];
+    float w_sum = w[0];
+    for (int k = 1; k < n_sites; ++k) {
+        float hcut = (r_nb[k] >= 2) ? pc.hub2 : pc.hub1;
+        float hub = (m2_nb[k] > 0.0f) ? min(1.0f, hcut / sqrt(m2_nb[k])) : 1.0f;
+        float dg = sg[k] - sg[0];
+        float w_lum = exp(-clamp(dg * dg * pc.lum_barrier_inv2s2, 0.0f, 40.0f));
+        w[k] = ukw[k] * nu * hub * w_lum;
+        w_sum += w[k];
+    }
+
+    float a_w[9];
+    float inv_w = 1.0f / max(1e-20f, w_sum);
+    float d_diff_r = 0.0f, d_diff_b = 0.0f;
+    for (int k = 0; k < n_sites; ++k) {
+        a_w[k] = w[k] * inv_w;
+        d_diff_r += a_w[k] * sr[k];
+        d_diff_b += a_w[k] * sb[k];
+    }
+
+    float sp_rr = 0.0f, sp_rb = 0.0f, sp_bb = 0.0f;
+    for (int i = 0; i < n_sites; ++i) {
+        float gii = band_gamma(uy[i], ux[i], uy[i], ux[i]);
+        float cii_rr = gii * (l00[i] * l00[i] + l01[i] * l01[i]);
+        float cii_rb = gii * (l00[i] * l01[i] + l01[i] * l11[i]);
+        float cii_bb = gii * (l01[i] * l01[i] + l11[i] * l11[i]);
+        float wi2 = a_w[i] * a_w[i];
+        sp_rr += wi2 * cii_rr;
+        sp_rb += wi2 * cii_rb;
+        sp_bb += wi2 * cii_bb;
+        for (int j = i + 1; j < n_sites; ++j) {
+            float gij = band_gamma(uy[i], ux[i], uy[j], ux[j]);
+            float cij_rr = gij * (l00[i] * l00[j] + l01[i] * l01[j]);
+            float cij_rb = gij * (l00[i] * l01[j] + l01[i] * l11[j]);
+            float cij_br = gij * (l01[i] * l00[j] + l11[i] * l01[j]);
+            float cij_bb = gij * (l01[i] * l01[j] + l11[i] * l11[j]);
+            float wij = a_w[i] * a_w[j];
+            sp_rr += 2.0f * wij * cij_rr;
+            sp_rb += wij * (cij_rb + cij_br);
+            sp_bb += 2.0f * wij * cij_bb;
+        }
+    }
+
+    int sp_rank = 0;
+    float m2_post = 0.0f, proj_r = 0.0f, proj_b = 0.0f;
+    v3_psd2x2_eig_maha(sp_rr, sp_rb, sp_bb, pc.rank_rel, d_diff_r, d_diff_b, sp_rank, m2_post, proj_r, proj_b);
+    float q_amp = sqrt(max(0.0f, m2_post));
+
+    if (pc.apply_zero_shrink == 0 || sp_rank == 0) {
+        out_dRB[ci] = float2(d_diff_r, d_diff_b);
+        if (pc.parity_mode != 0) {
+            b_diag[2 * ci + 0] = float4(q_var, d_diff_r, d_diff_b, q_amp);
+            b_diag[2 * ci + 1] = float4(sp_rr, sp_rb, sp_bb, 1.0f);
+        }
+        return;
+    }
+
+    float gain = (q_amp > 0.0f) ? max(0.0f, 1.0f - pc.shrink_tau_z / q_amp) : 0.0f;
+    out_dRB[ci] = float2(d_diff_r - (1.0f - gain) * proj_r, d_diff_b - (1.0f - gain) * proj_b);
+    if (pc.parity_mode != 0) {
+        b_diag[2 * ci + 0] = float4(q_var, d_diff_r, d_diff_b, q_amp);
+        b_diag[2 * ci + 1] = float4(sp_rr, sp_rb, sp_bb, 0.0f);
+    }
 }
 
 struct PC_V3Assemble {
@@ -2900,9 +3204,78 @@ struct PC_M5aScatter {
     int nr, nc, nr_band, tr_b0;
     int band_y0, band_h, rgb_in_y0, rgb_in_h;
     int sy0, sy_cnt, hy0, hy_cnt;
-    int frame_n, is_it0, zero_gm_only, pad0;
-    float v_scale, quad, q_scale, pad2;
+    int frame_n, is_it0, zero_gm_only, eval_gls_mode;
+    float v_scale, quad, q_scale, t_shared;
 };
+
+static inline void m5a_atomic_add_u64(device atomic_uint* arr, int idx, uint dq) {
+    if (dq == 0u) return;
+    uint old_lo = atomic_fetch_add_explicit(&arr[idx + 0], dq, memory_order_relaxed);
+    if (old_lo > 0xFFFFFFFFu - dq) {
+        atomic_fetch_add_explicit(&arr[idx + 1], 1u, memory_order_relaxed);
+    }
+}
+
+static inline void m5a_atomic_add_i64(device atomic_uint* arr, int idx, int dq) {
+    if (dq == 0) return;
+    uint ulo = uint(dq);
+    uint uhi = (dq < 0) ? 0xFFFFFFFFu : 0u;
+    uint old_lo = atomic_fetch_add_explicit(&arr[idx + 0], ulo, memory_order_relaxed);
+    uint carry = (old_lo > 0xFFFFFFFFu - ulo) ? 1u : 0u;
+    uint add_hi = uhi + carry;
+    if (add_hi != 0u) {
+        atomic_fetch_add_explicit(&arr[idx + 1], add_hi, memory_order_relaxed);
+    }
+}
+
+static inline float m5a_decode_u64_q16(uint lo, uint hi) {
+    if (hi == 0u) return float(lo >> 16) + float(lo & 0xFFFFu) * (1.0f / 65536.0f);
+    return float(hi) * 65536.0f + float(lo >> 16) + float(lo & 0xFFFFu) * (1.0f / 65536.0f);
+}
+
+static inline float m5a_decode_i64_q16(uint lo, uint hi) {
+    int shi = int(hi);
+    if (shi == 0) return float(lo >> 16) + float(lo & 0xFFFFu) * (1.0f / 65536.0f);
+    if (shi == -1 && (lo & 0x80000000u) != 0u) {
+        uint mag = (~lo) + 1u;
+        return -(float(mag >> 16) + float(mag & 0xFFFFu) * (1.0f / 65536.0f));
+    }
+    return float(shi) * 65536.0f + float(lo >> 16) + float(lo & 0xFFFFu) * (1.0f / 65536.0f);
+}
+
+static inline void m5a_encode_u64_q16(float val, thread uint& out_lo, thread uint& out_hi) {
+    float c = clamp(val, 0.0f, 4.0e13f);
+    uint hi = uint(floor(c * (1.0f / 65536.0f)));
+    float rem = max(0.0f, c - float(hi) * 65536.0f);
+    uint rem_i = min(65535u, uint(floor(rem)));
+    uint rem_f = uint(round(max(0.0f, rem - float(rem_i)) * 65536.0f));
+    if (rem_f >= 65536u) {
+        rem_f -= 65536u;
+        rem_i += 1u;
+        if (rem_i >= 65536u) { rem_i = 0u; hi += 1u; }
+    }
+    out_lo = (rem_i << 16) | (rem_f & 0xFFFFu);
+    out_hi = hi;
+}
+
+static inline void m5a_encode_i64_q16(float val, thread uint& out_lo, thread uint& out_hi) {
+    if (val >= 0.0f) {
+        m5a_encode_u64_q16(val, out_lo, out_hi);
+        return;
+    }
+    uint mlo = 0u, mhi = 0u;
+    m5a_encode_u64_q16(-val, mlo, mhi);
+    if (mlo == 0u && mhi == 0u) { out_lo = 0u; out_hi = 0u; return; }
+    out_lo = (~mlo) + 1u;
+    out_hi = (~mhi) + ((out_lo == 0u) ? 1u : 0u);
+}
+
+static inline float m5a_eval_gls_alpha(float b, float a, float k_gate) {
+    if (!(a > 1e-12f)) return 0.0f;
+    float se_b = sqrt(max(0.0f, a));
+    float num = b - k_gate * se_b;
+    return (num > 0.0f) ? clamp(num / a, 0.0f, 1.0f) : 0.0f;
+}
 
 static inline float4 m5a_sample_fm(device const float4* flow_mw_slice, int Hh, int Wh, int hy0, int hy_cnt, float y, float x) {
     int hy = clamp(int(floor(y)), 0, Hh - 2);
@@ -3041,9 +3414,10 @@ kernel void k_m5a_scatter(
         : clamp(m5a_sample_fm(flow_mw_slice, pc.Hh, pc.Wh, pc.hy0, pc.hy_cnt, yb * 0.5f, xb * 0.5f).z, 0.0f, 1.0f);
     if (gate <= 0.0f) return;
 
-    float proj = 0.0f, p_min = 1e30f, p_max = -1e30f;
+    float proj = 0.0f, v_proj = 0.0f, p_min = 1e30f, p_max = -1e30f;
     float ky[6], kx[6];
     int fr0 = 0, fc0 = 0;
+    int cand_base = pc.rgb_in_h * pc.W_out * 3;
 
     if (pc.out_scale == 2) {
         m5a_a4_weights_6tap(yo, inv_blur, fr0, ky);
@@ -3053,7 +3427,8 @@ kernel void k_m5a_scatter(
             int fr = clamp(fr0 + dr, 0, pc.H_out - 1);
             int lry = clamp(fr - pc.rgb_in_y0, 0, pc.rgb_in_h - 1);
             int rbase = lry * pc.W_out * 3 + ch;
-            float row_acc = 0.0f;
+            int cbase = cand_base + clamp(fr - pc.band_y0, 0, pc.band_h - 1) * pc.W_out * 3 + ch;
+            float row_acc = 0.0f, v_acc = 0.0f;
             for (int dc = 0; dc < 6; ++dc) {
                 if (kx[dc] <= 0.0f) continue;
                 int fc = clamp(fc0 + dc, 0, pc.W_out - 1);
@@ -3061,8 +3436,10 @@ kernel void k_m5a_scatter(
                 p_min = min(p_min, sv);
                 p_max = max(p_max, sv);
                 row_acc += kx[dc] * sv;
+                if (pc.eval_gls_mode != 0) v_acc += kx[dc] * rgb_band_in[cbase + fc * 3];
             }
             proj += ky[dr] * row_acc;
+            if (pc.eval_gls_mode != 0) v_proj += ky[dr] * v_acc;
         }
     } else {
         float y_c = clamp(yo, 0.0f, float(pc.H_out - 1));
@@ -3081,6 +3458,15 @@ kernel void k_m5a_scatter(
         p_min = min(min(s00, s01), min(s10, s11));
         p_max = max(max(s00, s01), max(s10, s11));
         proj = ky[0] * (kx[0] * s00 + kx[1] * s01) + ky[1] * (kx[0] * s10 + kx[1] * s11);
+        if (pc.eval_gls_mode != 0) {
+            int cy0 = clamp(fr0 - pc.band_y0, 0, pc.band_h - 1);
+            int cy1 = clamp(y1i - pc.band_y0, 0, pc.band_h - 1);
+            float c00 = rgb_band_in[cand_base + (cy0 * pc.W_out + fc0) * 3 + ch];
+            float c01 = rgb_band_in[cand_base + (cy0 * pc.W_out + x1i) * 3 + ch];
+            float c10 = rgb_band_in[cand_base + (cy1 * pc.W_out + fc0) * 3 + ch];
+            float c11 = rgb_band_in[cand_base + (cy1 * pc.W_out + x1i) * 3 + ch];
+            v_proj = ky[0] * (kx[0] * c00 + kx[1] * c01) + ky[1] * (kx[0] * c10 + kx[1] * c11);
+        }
     }
 
     float p_pos = max(0.0f, proj);
@@ -3114,25 +3500,45 @@ kernel void k_m5a_scatter(
             if (xo < float(c0) - 3.0f || xo > float(c0 + tw) + 2.0f) continue;
             int sx_c = clamp(((int(xo) - c0) * 8) / max(1, tw), 0, 7);
             int sb = (sy_c << 3) | sx_c;
-            int tb = ((tr - pc.tr_b0) * pc.nc + tc) * 136;
-            uint old_lo = atomic_fetch_add_explicit(&tile_stats[tb + 0], q_tile, memory_order_relaxed);
-            if (old_lo > 0xFFFFFFFFu - q_tile) atomic_fetch_add_explicit(&tile_stats[tb + 1], 1u, memory_order_relaxed);
+            int tb = ((tr - pc.tr_b0) * pc.nc + tc) * 144;
+            m5a_atomic_add_u64(tile_stats, tb + 0, q_tile);
             atomic_fetch_add_explicit(&tile_stats[tb + 2], 1u, memory_order_relaxed);
             atomic_fetch_add_explicit(&tile_stats[tb + 6 + sb], q_sub, memory_order_relaxed);
             atomic_fetch_add_explicit(&tile_stats[tb + 70 + sb], 1u, memory_order_relaxed);
         }
     }
 
-    if (pc.is_it0 != 0) {
-        int oy_i = int(floor(yo));
-        int ox_i = int(floor(xo));
-        int own_tr = (oy_i <= 0) ? 0 : min(pc.nr - 1, oy_i / pc.tile);
-        int own_tc = (ox_i <= 0) ? 0 : min(pc.nc - 1, ox_i / pc.tile);
-        if (own_tr >= pc.tr_b0 && own_tr < pc.tr_b0 + pc.nr_band) {
-            int tb_o = ((own_tr - pc.tr_b0) * pc.nc + own_tc) * 136;
-            uint old_lo = atomic_fetch_add_explicit(&tile_stats[tb_o + 3], q_tile, memory_order_relaxed);
-            if (old_lo > 0xFFFFFFFFu - q_tile) atomic_fetch_add_explicit(&tile_stats[tb_o + 4], 1u, memory_order_relaxed);
+    int oy_i = int(floor(yo));
+    int ox_i = int(floor(xo));
+    int own_tr = (oy_i <= 0) ? 0 : min(pc.nr - 1, oy_i / pc.tile);
+    int own_tc = (ox_i <= 0) ? 0 : min(pc.nc - 1, ox_i / pc.tile);
+    if (own_tr >= pc.tr_b0 && own_tr < pc.tr_b0 + pc.nr_band) {
+        int local_t = (own_tr - pc.tr_b0) * pc.nc + own_tc;
+        if (pc.is_it0 != 0) {
+            int tb_o = local_t * 144;
+            m5a_atomic_add_u64(tile_stats, tb_o + 3, q_tile);
             atomic_fetch_add_explicit(&tile_stats[tb_o + 5], 1u, memory_order_relaxed);
+        }
+        if (pc.eval_gls_mode != 0 && pc.zero_gm_only == 0) {
+            int r0_o = own_tr * pc.tile, th_o = min(pc.tile, pc.H_out - r0_o);
+            int c0_o = own_tc * pc.tile, tw_o = min(pc.tile, pc.W_out - c0_o);
+            int sy_o = clamp(((int(yo) - r0_o) * 8) / max(1, th_o), 0, 7);
+            int sx_o = clamp(((int(xo) - c0_o) * 8) / max(1, tw_o), 0, 7);
+            int sb_o = (sy_o << 3) | sx_o;
+            float iw_gls = gate / max(fvar, max(raw_res * raw_res, v_proj * v_proj) * (1.0f / 64.0f));
+            float siw = sqrt(max(0.0f, iw_gls));
+            float tv = clamp(siw * v_proj, -128.0f, 128.0f);
+            float tr_w = clamp(siw * raw_res, -128.0f, 128.0f);
+            uint dq_vv = uint(round(tv * tv * 65536.0f));
+            int dq_vr = int(round(tv * tr_w * 65536.0f));
+            int dq_uv = int(round(tv * 65536.0f));
+            int dq_ur = int(round(tr_w * 65536.0f));
+            int sub_off = pc.nr_band * pc.nc * 144 + (local_t * 64 + sb_o) * 9;
+            m5a_atomic_add_u64(tile_stats, sub_off + 0, dq_vv);
+            m5a_atomic_add_i64(tile_stats, sub_off + 2, dq_vr);
+            m5a_atomic_add_i64(tile_stats, sub_off + 4, dq_uv);
+            m5a_atomic_add_i64(tile_stats, sub_off + 6, dq_ur);
+            atomic_fetch_add_explicit(&tile_stats[sub_off + 8], 1u, memory_order_relaxed);
         }
     }
 
@@ -3188,12 +3594,14 @@ struct PC_M5aUpdate {
     float tau_morozov, v_scale, rv_base, sh_base;
     float quad, k_pi_g, k_pi_c_coarse, k_pi_c;
     float sat0, wb_r, wb_b;
+    int mode;
+    float k_gls, t_shared, n_eff_mod;
 };
 
 kernel void k_m5a_update(
     device const float* rgb_band_in [[buffer(0)]],
     device const int* gm_i32 [[buffer(1)]],
-    device const uint* tile_stats [[buffer(2)]],
+    device uint* tile_stats [[buffer(2)]],
     device float* rgb_band_out [[buffer(3)]],
     device float* wg_stats [[buffer(4)]],
     constant PC_M5aUpdate& pc [[buffer(6)]],
@@ -3206,8 +3614,62 @@ kernel void k_m5a_update(
     threadgroup float s_crn[18][18], s_crm[18][18], s_cbn[18][18], s_cbm[18][18];
     threadgroup float s_gv[20][20], s_g1[20][20], s_m1[20][20];
     threadgroup float s_rms[256], s_chg[256];
+    threadgroup uint s_cnt[64];
 
     int wgx = int(tgp.x), wgy = int(tgp.y);
+    if (pc.mode == 2) {
+        int tile_idx = wgx;
+        if (tile_idx >= pc.nr_band * pc.nc) return;
+        float a_sb = 0.0f, b_sb = 0.0f;
+        uint cnt = 0u;
+        if (tid < 64u) {
+            int sub_off = pc.nr_band * pc.nc * 144 + (tile_idx * 64 + int(tid)) * 9;
+            cnt = tile_stats[sub_off + 8];
+            if (cnt > 0u) {
+                float s_vv = m5a_decode_u64_q16(tile_stats[sub_off + 0], tile_stats[sub_off + 1]);
+                float s_vr = m5a_decode_i64_q16(tile_stats[sub_off + 2], tile_stats[sub_off + 3]);
+                float s_uv = m5a_decode_i64_q16(tile_stats[sub_off + 4], tile_stats[sub_off + 5]);
+                float s_ur = m5a_decode_i64_q16(tile_stats[sub_off + 6], tile_stats[sub_off + 7]);
+                float t_pos = max(0.0f, pc.t_shared);
+                float coeff = t_pos / (1.0f + t_pos * float(cnt));
+                a_sb = max(0.0f, s_vv - coeff * s_uv * s_uv);
+                b_sb = s_vr - coeff * s_uv * s_ur;
+            }
+            s_rms[tid] = a_sb;
+            s_chg[tid] = b_sb;
+            s_cnt[tid] = cnt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_rms[tid] += s_rms[tid + stride];
+                s_chg[tid] += s_chg[tid + stride];
+                s_cnt[tid] += s_cnt[tid + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            int tb = tile_idx * 144;
+            float a_tot = max(0.0f, s_rms[0]);
+            float b_tot = s_chg[0];
+            uint b_lo = 0u, b_hi = 0u, a_lo = 0u, a_hi = 0u;
+            m5a_encode_i64_q16(b_tot, b_lo, b_hi);
+            m5a_encode_u64_q16(a_tot, a_lo, a_hi);
+            tile_stats[tb + 136] = b_lo;
+            tile_stats[tb + 137] = b_hi;
+            tile_stats[tb + 138] = a_lo;
+            tile_stats[tb + 139] = a_hi;
+            tile_stats[tb + 140] = s_cnt[0];
+            float b_dec = m5a_decode_i64_q16(b_lo, b_hi);
+            float a_dec = m5a_decode_u64_q16(a_lo, a_hi);
+            float alpha_g = m5a_eval_gls_alpha(b_dec, a_dec, pc.k_gls);
+            tile_stats[tb + 141] = uint(round(alpha_g * 65536.0f));
+            tile_stats[tb + 142] = 0u;
+            tile_stats[tb + 143] = 0u;
+        }
+        return;
+    }
+
     int gx = int(gid.x), gy = int(gid.y);
     int wx_base = wgx * 16, wy_base = wgy * 16;
     float inv_g = 1.0f / (262144.0f * pc.v_scale * pc.q_scale);
@@ -3251,7 +3713,7 @@ kernel void k_m5a_update(
         int tr_loc = gy / pc.tile;
         int tc = gx / pc.tile;
         auto eval_tile_chi2 = [&](int tr_i, int tc_i) -> float {
-            int tb = (tr_i * pc.nc + tc_i) * 136;
+            int tb = (tr_i * pc.nc + tc_i) * 144;
             uint t_cnt = tile_stats[tb + 2];
             float t_chi2 = 0.0f;
             if (t_cnt > 0u) {
@@ -3265,17 +3727,12 @@ kernel void k_m5a_update(
             }
             return max(t_chi2, 0.80f * max_sub);
         };
-        int nr_loc = max(1, (pc.band_h + pc.tile - 1) / pc.tile);
-        float tfy = (float(gy) + 0.5f) / float(pc.tile) - 0.5f;
-        float tfx = (float(gx) + 0.5f) / float(pc.tile) - 0.5f;
-        int tr0 = clamp(int(floor(tfy)), 0, nr_loc - 1), tr1 = clamp(tr0 + 1, 0, nr_loc - 1);
-        int tc0 = clamp(int(floor(tfx)), 0, pc.nc - 1), tc1 = clamp(tc0 + 1, 0, pc.nc - 1);
-        float wy_t = clamp(tfy - float(tr0), 0.0f, 1.0f), wx_t = clamp(tfx - float(tc0), 0.0f, 1.0f);
-        float c00 = eval_tile_chi2(tr0, tc0);
-        float c01 = (tc1 == tc0) ? c00 : eval_tile_chi2(tr0, tc1);
-        float c10 = (tr1 == tr0) ? c00 : eval_tile_chi2(tr1, tc0);
-        float c11 = (tr1 == tr0) ? c01 : ((tc1 == tc0) ? c10 : eval_tile_chi2(tr1, tc1));
-        float eff_chi2 = mix(mix(c00, c01, wx_t), mix(c10, c11, wx_t), wy_t);
+        auto eval_tile_alpha = [&](int tr_i, int tc_i) -> float {
+            int tb = (tr_i * pc.nc + tc_i) * 144;
+            float b_q = m5a_decode_i64_q16(tile_stats[tb + 136], tile_stats[tb + 137]);
+            float a_q = m5a_decode_u64_q16(tile_stats[tb + 138], tile_stats[tb + 139]);
+            return m5a_eval_gls_alpha(b_q, a_q, pc.k_gls);
+        };
         int in_off = ((gy + pc.band_y0 - pc.rgb_in_y0) * pc.W_out + gx) * 3;
         int out_off = (gy * pc.W_out + gx) * 3;
         float cur_r = rgb_band_in[in_off + 0], cur_g = rgb_band_in[in_off + 1], cur_b = rgb_band_in[in_off + 2];
@@ -3283,12 +3740,44 @@ kernel void k_m5a_update(
         float g0 = float(gm_i32[p6 + 0]) * inv_g * inv_wbr, g1 = float(gm_i32[p6 + 1]) * inv_g, g2 = float(gm_i32[p6 + 2]) * inv_g * inv_wbb;
         float m0 = float(gm_i32[p6 + 3]) * inv_m * inv_wbr2, m1 = float(gm_i32[p6 + 4]) * inv_m, m2 = float(gm_i32[p6 + 5]) * inv_m * inv_wbb2;
 
-        if (eff_chi2 <= pc.tau_morozov || (m0 + m1 + m2) <= 0.0f) {
-            rgb_band_out[out_off + 0] = cur_r;
-            rgb_band_out[out_off + 1] = cur_g;
-            rgb_band_out[out_off + 2] = cur_b;
+        float tile_gain = 1.0f;
+        if (pc.mode == 0) {
+            int nr_loc = max(1, (pc.band_h + pc.tile - 1) / pc.tile);
+            float tfy = (float(gy) + 0.5f) / float(pc.tile) - 0.5f;
+            float tfx = (float(gx) + 0.5f) / float(pc.tile) - 0.5f;
+            int tr0 = clamp(int(floor(tfy)), 0, nr_loc - 1), tr1 = clamp(tr0 + 1, 0, nr_loc - 1);
+            int tc0 = clamp(int(floor(tfx)), 0, pc.nc - 1), tc1 = clamp(tc0 + 1, 0, pc.nc - 1);
+            float wy_t = clamp(tfy - float(tr0), 0.0f, 1.0f), wx_t = clamp(tfx - float(tc0), 0.0f, 1.0f);
+            float c_ref = eval_tile_chi2(clamp(tr_loc, 0, nr_loc - 1), clamp(tc, 0, pc.nc - 1));
+            int trs[4] = {tr0, tr0, tr1, tr1};
+            int tcs[4] = {tc0, tc1, tc0, tc1};
+            float wbs[4] = {(1.0f - wy_t) * (1.0f - wx_t), (1.0f - wy_t) * wx_t,
+                            wy_t * (1.0f - wx_t), wy_t * wx_t};
+            float num_a = 0.0f, den_a = 0.0f;
+            for (int q = 0; q < 4; ++q) {
+                if (wbs[q] <= 0.0f) continue;
+                float c_q = eval_tile_chi2(trs[q], tcs[q]);
+                float dc_q = c_q - c_ref;
+                float w_compat = 1.0f / (1.0f + (dc_q * dc_q) / max(1.0f, c_ref * c_ref));
+                float a_q = (c_q > 0.5f * pc.tau_morozov) ? eval_tile_alpha(trs[q], tcs[q]) : 0.0f;
+                num_a += wbs[q] * w_compat * a_q;
+                den_a += wbs[q] * w_compat;
+            }
+            float alpha_interp = (den_a > 1e-12f) ? (num_a / den_a) : 0.0f;
+            tile_gain = clamp(pc.n_eff_mod * alpha_interp, 0.0f, 1.0f);
+        }
+
+        if (tile_gain <= 0.0f || (m0 + m1 + m2) <= 0.0f) {
+            if (pc.mode == 1) {
+                rgb_band_out[out_off + 0] = 0.0f;
+                rgb_band_out[out_off + 1] = 0.0f;
+                rgb_band_out[out_off + 2] = 0.0f;
+            } else {
+                rgb_band_out[out_off + 0] = cur_r;
+                rgb_band_out[out_off + 1] = cur_g;
+                rgb_band_out[out_off + 2] = cur_b;
+            }
         } else {
-            float tile_gain = clamp(0.88f * (eff_chi2 - pc.tau_morozov) / max(0.25f, eff_chi2), 0.0f, 0.88f);
             int lly = int(tid2.y) + 1, llx = int(tid2.x) + 1;
             const float wy3[3] = {1.0f, 2.0f, 1.0f};
             float nv = noise_var(cur_g);
@@ -3317,8 +3806,18 @@ kernel void k_m5a_update(
             float vg_gate = max(6.0f * nv, 1.5e-4f);
             float beta_r = 1.0f, beta_b = 1.0f;
             if (vg_sig > vg_gate) {
-                if (cov_rg < 0.45f * vg_sig) beta_r = clamp(max(0.0f, cov_rg) / vg_sig, 0.0f, 1.0f);
-                if (cov_bg < 0.45f * vg_sig) beta_b = clamp(max(0.0f, cov_bg) / vg_sig, 0.0f, 1.0f);
+                float t_g = clamp((vg_sig - vg_gate) / vg_gate, 0.0f, 1.0f);
+                float g_s = t_g * t_g * (3.0f - 2.0f * t_g);
+                if (cov_rg < 0.45f * vg_sig) {
+                    float raw_r = clamp(max(0.0f, cov_rg) / vg_sig, 0.0f, 1.0f);
+                    float t_c = clamp((0.45f * vg_sig - cov_rg) / (0.30f * vg_sig), 0.0f, 1.0f);
+                    beta_r = 1.0f - (g_s * t_c * t_c * (3.0f - 2.0f * t_c)) * (1.0f - raw_r);
+                }
+                if (cov_bg < 0.45f * vg_sig) {
+                    float raw_b = clamp(max(0.0f, cov_bg) / vg_sig, 0.0f, 1.0f);
+                    float t_c = clamp((0.45f * vg_sig - cov_bg) / (0.30f * vg_sig), 0.0f, 1.0f);
+                    beta_b = 1.0f - (g_s * t_c * t_c * (3.0f - 2.0f * t_c)) * (1.0f - raw_b);
+                }
             }
 
             float c_rg = wbr * cur_r - beta_r * cur_g, c_bg = wbb * cur_b - beta_b * cur_g;
@@ -3456,15 +3955,22 @@ kernel void k_m5a_update(
             }
             float dg_tot = tile_gain * dG + min(1.0f, 2.5f * tile_gain) * dg_parity;
             float dr = (beta_r * dg_tot + tile_gain * dCr) * inv_wbr, dg = dg_tot, db = (beta_b * dg_tot + tile_gain * dCb) * inv_wbb;
-            rgb_band_out[out_off + 0] = cur_r + dr;
-            rgb_band_out[out_off + 1] = cur_g + dg;
-            rgb_band_out[out_off + 2] = cur_b + db;
-            pix_rms = dr * dr + dg * dg + db * db;
-            if (dr != 0.0f) pix_chg += 1.0f;
-            if (dg != 0.0f) pix_chg += 1.0f;
-            if (db != 0.0f) pix_chg += 1.0f;
+            if (pc.mode == 1) {
+                rgb_band_out[out_off + 0] = dr;
+                rgb_band_out[out_off + 1] = dg;
+                rgb_band_out[out_off + 2] = db;
+            } else {
+                rgb_band_out[out_off + 0] = cur_r + dr;
+                rgb_band_out[out_off + 1] = cur_g + dg;
+                rgb_band_out[out_off + 2] = cur_b + db;
+                pix_rms = dr * dr + dg * dg + db * db;
+                if (dr != 0.0f) pix_chg += 1.0f;
+                if (dg != 0.0f) pix_chg += 1.0f;
+                if (db != 0.0f) pix_chg += 1.0f;
+            }
         }
     }
+    if (pc.mode == 1) return;
     s_rms[tid] = pix_rms;
     s_chg[tid] = pix_chg;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3543,18 +4049,21 @@ kernel void k_m5a_jacobian(
             float disc = sqrt(max(0.0f, df * df + 4.0f * gxy * gxy));
             float sig2_sq = max(0.0f, 0.5f * ((gxx + gyy) - disc));
             float mg_pos = max(0.0f, mg);
-            float nv = max(1e-12f, pc.rv_base + mg_pos * (pc.sh_base + pc.quad * mg_pos));
-            if (sig2_sq > 1e-12f || vg > 1e-12f) {
-                float slp_r = crg / (vg + 0.5f * nv + 1e-12f);
-                float slp_b = cbg / (vg + 0.5f * nv + 1e-12f);
+            float nv = max(1e-18f, pc.rv_base + mg_pos * (pc.sh_base + pc.quad * mg_pos));
+            if (sig2_sq > 1e-18f || vg > 1e-18f) {
+                float slp_r = crg / (vg + 0.5f * nv + 1e-18f);
+                float slp_b = cbg / (vg + 0.5f * nv + 1e-18f);
                 float vr_perp = max(0.0f, (vr_s - slp_r * crg) * (1.0f / 8.0f));
                 float vb_perp = max(0.0f, (vb_s - slp_b * cbg) * (1.0f / 8.0f));
-                float w_nr = (3.0f * nv) / (vr_perp + 3.0f * nv + 1e-14f);
-                float w_nb = (3.0f * nv) / (vb_perp + 3.0f * nv + 1e-14f);
+                float iso_k = (vg <= 3.0f * nv) ? 1.5f : 3.0f;
+                float w_nr = (iso_k * nv) / (vr_perp + iso_k * nv + 1e-20f);
+                float w_nb = (iso_k * nv) / (vb_perp + iso_k * nv + 1e-20f);
                 float dg0 = p0g - mg;
                 float res_r = p0r - (mr + slp_r * dg0), res_b = p0b - (mb + slp_b * dg0);
-                float ratio = sig2_sq / (sig2_sq + max(1e-10f, 2.0f * nv));
-                float pull = fc * pc.strength * ratio;
+                float ratio = sig2_sq / (sig2_sq + max(1e-18f, 2.0f * nv));
+                float t_fc = clamp((fc - 0.12f) * (1.0f / 0.38f), 0.0f, 1.0f);
+                float fc_eff = fc * t_fc * t_fc * (3.0f - 2.0f * t_fc);
+                float pull = fc_eff * pc.strength * ratio;
                 float dr = -(pull * w_nr) * res_r, db = -(pull * w_nb) * res_b;
                 out_r = p0r + dr; out_b = p0b + db;
                 pix_rms = dr * dr + db * db;
@@ -3594,6 +4103,8 @@ struct PC_M5bFft {
     int includes_pix_ap;
     int tr_b0, n_fb_zones;
     float wb_r, wb_b;
+    int parity_yx;
+    float m5a_alpha;
 };
 
 static inline int m5b_reflect_clamp(int i, int n) {
@@ -3605,12 +4116,34 @@ static inline int m5b_reflect_clamp(int i, int n) {
     return i;
 }
 
+static inline float m5b_pou_hann64(int idx) {
+    float s = sin(3.14159265359f * (float(idx) + 0.5f) * (1.0f / 64.0f));
+    return s * s;
+}
+
 static inline float m5b_load_patch(device const float* rgb_in, constant PC_M5bFft& pc,
                                    int tile_y0, int tile_x0, int r, int c, int ch) {
     int gy = m5b_reflect_clamp(tile_y0 + r, pc.H);
     int gx = m5b_reflect_clamp(tile_x0 + c, pc.W);
     int sy = clamp(gy - pc.in_y0, 0, pc.in_h - 1);
     return rgb_in[(sy * pc.W + gx) * 3 + ch];
+}
+
+static inline void m5b_accum_pou_orig_ch(
+    int tid, device const float* rgb_in, device float* rgb_dec,
+    constant PC_M5bFft& pc, int tile_y0, int tile_x0, int ch
+) {
+    for (int it = 0; it < 16; ++it) {
+        int k = tid + it * 256;
+        int r = k >> 6, c = k & 63;
+        int gy = tile_y0 + r, gx = tile_x0 + c;
+        if (gy >= pc.band_y0 && gy < pc.band_y0 + pc.band_h && gx >= 0 && gx < pc.W) {
+            int sy = clamp(gy - pc.in_y0, 0, pc.in_h - 1);
+            float wgt = m5b_pou_hann64(r) * m5b_pou_hann64(c);
+            rgb_dec[((gy - pc.band_y0) * pc.W + gx) * 3 + ch] += wgt * rgb_in[(sy * pc.W + gx) * 3 + ch];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 static inline float m5b_fft64_fwd(
@@ -3741,7 +4274,7 @@ static inline float m5b_fft64_fwd(
 static inline void m5b_fft64_inv_store(
     int tid, float mu, threadgroup float s_re[64][33], threadgroup float s_im[64][33],
     device const float* params, device float* rgb_dec, constant PC_M5bFft& pc,
-    int core_top, int core_left, int core_h, int core_w, int ch
+    int tile_y0, int tile_x0, int /*core_h*/, int /*core_w*/, int ch
 ) {
     if (tid < 64) {
         int ky = tid;
@@ -3839,12 +4372,19 @@ static inline void m5b_fft64_inv_store(
     float inv_n = 1.0f / 2048.0f;
     for (int it = 0; it < 8; ++it) {
         int k = tid + it * 256;
-        int r = k >> 5, c = k & 31, lr = r - 12;
-        if (lr >= 0 && lr < core_h) {
-            int by = (core_top - pc.band_y0) + lr;
-            int c0 = 2 * c - 12, c1 = c0 + 1;
-            if (c0 >= 0 && c0 < core_w) rgb_dec[(by * pc.W + core_left + c0) * 3 + ch] = inv_n * s_re[r][c] + mu;
-            if (c1 >= 0 && c1 < core_w) rgb_dec[(by * pc.W + core_left + c1) * 3 + ch] = inv_n * s_im[r][c] + mu;
+        int r = k >> 5, c = k & 31;
+        int gy = tile_y0 + r;
+        if (gy >= pc.band_y0 && gy < pc.band_y0 + pc.band_h) {
+            int by = gy - pc.band_y0;
+            float wy = m5b_pou_hann64(r);
+            int c0 = 2 * c, c1 = c0 + 1;
+            int gx0 = tile_x0 + c0, gx1 = tile_x0 + c1;
+            if (gx0 >= 0 && gx0 < pc.W) {
+                rgb_dec[(by * pc.W + gx0) * 3 + ch] += (wy * m5b_pou_hann64(c0)) * (inv_n * s_re[r][c] + mu);
+            }
+            if (gx1 >= 0 && gx1 < pc.W) {
+                rgb_dec[(by * pc.W + gx1) * 3 + ch] += (wy * m5b_pou_hann64(c1)) * (inv_n * s_im[r][c] + mu);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3864,13 +4404,18 @@ kernel void k_m5b_fft64(
     threadgroup float s_im[64][33];
     threadgroup float s_tmp[256];
     int tid = int(tid_u), ti = int(ti_u);
-    int tr = ti / pc.nc, tc = ti % pc.nc;
-    if (tr >= pc.nr_band) return;
+    int py = (pc.parity_yx >> 1) & 1, px = pc.parity_yx & 1;
+    int pc_cnt = (pc.nc - px + 1) / 2;
+    if (pc_cnt <= 0) return;
+    int tr = py + 2 * (ti / pc_cnt);
+    int tc = px + 2 * (ti % pc_cnt);
+    if (tr >= pc.nr_band || tc >= pc.nc) return;
+    int tile_idx = tr * pc.nc + tc;
 
-    int core_top = pc.band_y0 + tr * 40, core_bot = min(pc.band_y0 + pc.band_h, core_top + 40);
-    int core_left = tc * 40, core_right = min(pc.W, core_left + 40);
-    int core_h = core_bot - core_top, core_w = core_right - core_left;
-    int tile_y0 = core_top - 12, tile_x0 = core_left - 12;
+    int g_tr = pc.tr_b0 + tr;
+    int tile_y0 = g_tr * 32 - 32, tile_x0 = tc * 32 - 32;
+    int core_top = clamp(tile_y0 + 12, 0, pc.H - 1), core_bot = clamp(tile_y0 + 52, core_top + 1, pc.H);
+    int core_left = clamp(tile_x0 + 12, 0, pc.W - 1), core_right = clamp(tile_x0 + 52, core_left + 1, pc.W);
 
     float focus_gate_max = 1.0f;
     if (pc.focus_h > 0 && pc.focus_w > 0 && pc.is_astro == 0) {
@@ -3896,25 +4441,27 @@ kernel void k_m5b_fft64(
     }
 
     if (pc.str * focus_gate_max <= 1e-4f) {
-        if (tid == 0) tile_act[ti] = 0.0f;
+        if (tid == 0) tile_act[tile_idx] = 0.0f;
+        for (int ch = 0; ch < 3; ++ch) m5b_accum_pou_orig_ch(tid, rgb_in, rgb_dec, pc, tile_y0, tile_x0, ch);
         return;
     }
 
-    int otf_base = 132 + pc.n_zones * 8;
+    int otf_base = 134 + pc.n_zones * 8;
     int fb_zone_base = otf_base + ((pc.has_complex_otf != 0) ? (pc.n_zones * (3 * 64 * 33 * 2)) : 0);
     int tile_meta_base = fb_zone_base + pc.n_fb_zones * 8;
-    int g_ti = (pc.tr_b0 + tr) * pc.nc + tc;
+    int g_ti = g_tr * pc.nc + tc;
     float eff_shelf_k = params[tile_meta_base + 2 * g_ti + 0];
     bool tile_use_primary = (params[tile_meta_base + 2 * g_ti + 1] > 0.5f);
     int act_nz = tile_use_primary ? pc.n_zones : pc.n_fb_zones;
-    int act_zb0 = tile_use_primary ? 132 : fb_zone_base;
+    int act_zb0 = tile_use_primary ? 134 : fb_zone_base;
     bool use_complex_otf = tile_use_primary && (pc.has_complex_otf != 0) && (act_nz > 0);
     if (!tile_use_primary && act_nz == 0 && pc.olpf_mode == 0 && pc.psf_sigma_tile <= 0.0f) {
-        if (tid == 0) tile_act[ti] = 0.0f;
+        if (tid == 0) tile_act[tile_idx] = 0.0f;
+        for (int ch = 0; ch < 3; ++ch) m5b_accum_pou_orig_ch(tid, rgb_in, rgb_dec, pc, tile_y0, tile_x0, ch);
         return;
     }
 
-    float norm_cy = float(core_top + core_bot) * 0.5f / float(pc.H);
+    float norm_cy = (params[133] + float(core_top + core_bot) * 0.5f) / max(1.0f, params[132]);
     float norm_cx = float(core_left + core_right) * 0.5f / float(pc.W);
     float sig_maj = pc.psf_sigma_tile, sig_min = sig_maj, ang = 0.0f;
     float sig_rgb[3] = {sig_maj, sig_maj, sig_maj};
@@ -3977,6 +4524,7 @@ kernel void k_m5b_fft64(
         float p_nse = 4096.0f * var_c;
         float bok = (pc.is_astro != 0) ? 1.0f : clamp((p_hf - 2.0f * p_nse) / (2.0f * p_nse + 1e-12f), 0.0f, 1.0f);
         out_alpha = pc.str * bok;
+        if (out_alpha * focus_gate_max <= 1e-4f) out_alpha = 0.0f;
         for (int b = 0; b < 3; ++b) {
             float bs = (b == 0) ? sums[2] : ((b == 1) ? sums[4] : sums[6]);
             float bc = (b == 0) ? sums[3] : ((b == 1) ? sums[5] : sums[7]);
@@ -3992,8 +4540,17 @@ kernel void k_m5b_fft64(
     float ratio_ch[3] = {sig_rgb[0] / s_g_ref, 1.0f, sig_rgb[2] / s_g_ref};
     float two_pi_64 = 6.28318530718f / 64.0f;
     bool eff_inc_pix_ap = tile_use_primary && (pc.includes_pix_ap != 0);
-    bool apply_pix_sinc = !eff_inc_pix_ap && (use_complex_otf || act_nz == 0);
+    bool apply_pix_sinc = !eff_inc_pix_ap && (use_complex_otf || (act_nz == 0 && (pc.photo_shelf_k > 0.0f || pc.m5a_alpha > 0.0f)));
+    float vr_maj2 = max(0.0f, (sig_maj * ratio_ch[0]) * (sig_maj * ratio_ch[0]) - pc.sig_tgt * pc.sig_tgt);
+    float vb_maj2 = max(0.0f, (sig_maj * ratio_ch[2]) * (sig_maj * ratio_ch[2]) - pc.sig_tgt * pc.sig_tgt);
+    if (!use_complex_otf && !apply_pix_sinc && eff_shelf_k <= 1e-5f && pc.olpf_mode == 0 &&
+        s_maj_eff * s_maj_eff <= 1e-6f && vr_maj2 <= 1e-6f && vb_maj2 <= 1e-6f) {
+        if (tid == 0) tile_act[tile_idx] = 0.0f;
+        for (int ch = 0; ch < 3; ++ch) m5b_accum_pou_orig_ch(tid, rgb_in, rgb_dec, pc, tile_y0, tile_x0, ch);
+        return;
+    }
     float pix_scale = (use_complex_otf ? 0.50f : 0.41f) * float(pc.out_scale);
+    float a_m5a = clamp(pc.m5a_alpha, 0.0f, 1.0f);
     float inv_sw_zones = 0.0f;
     if (use_complex_otf) {
         float swz = 0.0f;
@@ -4008,11 +4565,14 @@ kernel void k_m5b_fft64(
         float at = abs(t);
         return (at > 1e-4f) ? (sin(at) / at) : (1.0f - (1.0f / 6.0f) * at * at);
     };
-    auto eval_a9_w = [](float a_ch, float r_dsk, float h_re, float h_im, float lam, float t_sh,
+    auto eval_a9_w = [](float a_ch, float r_dsk, float h_re, float h_im, float lam, float biharm, float t_sh,
                         thread float& out_wr, thread float& out_wi) {
         float h2 = h_re * h_re + h_im * h_im;
-        float denom = max(1e-12f, h2 + lam);
-        float w_raw_re = (h_re * t_sh + lam) / denom;
+        float l0 = max(0.0f, lam);
+        float l2 = 0.02f * l0;
+        float h2_comp = max(0.0f, 1.0f - h2);
+        float denom = max(h2 + l0 * h2_comp + l2 * max(0.0f, biharm), 1.0e-6f);
+        float w_raw_re = (h_re * t_sh + l0 * h2_comp) / denom;
         float w_raw_im = (-h_im * t_sh) / denom;
         float dw_re = a_ch * (w_raw_re - 1.0f);
         float dw_im = a_ch * w_raw_im;
@@ -4022,8 +4582,15 @@ kernel void k_m5b_fft64(
             dw_re *= sc;
             dw_im *= sc;
         }
-        out_wr = 1.0f + dw_re;
-        out_wi = dw_im;
+        float wr = 1.0f + dw_re, wi = dw_im;
+        float w_mag = sqrt(wr * wr + wi * wi);
+        if (w_mag > 4.0f) {
+            float sc = 4.0f / w_mag;
+            wr *= sc;
+            wi *= sc;
+        }
+        out_wr = wr;
+        out_wi = wi;
     };
     auto apply_ch_spectrum = [&](int ch, float s_maj_c, float s_min_c, float alpha_c, const thread float lam_b[3]) {
         if (alpha_c <= 1e-5f) return;
@@ -4043,7 +4610,9 @@ kernel void k_m5b_fft64(
                 lam = lam_b[1] + (tl * tl * (3.0f - 2.0f * tl)) * (lam_b[2] - lam_b[1]);
             }
             float u = float(sy) * two_pi_64, v = float(sx) * two_pi_64;
-            float w_rad = sqrt(u * u + v * v);
+            float w2_rad = u * u + v * v;
+            float w_rad = sqrt(w2_rad);
+            float biharm = w2_rad * w2_rad * (1.0f / 64.0f);
             float t_shelf = 1.0f;
             if (eff_shelf_k > 0.0f) {
                 float dir_g = 1.0f;
@@ -4058,7 +4627,8 @@ kernel void k_m5b_fft64(
                 t_shelf = 1.0f + (eff_shelf_k * dir_g) * sb * sb;
             }
             float h_olpf = (pc.olpf_mode == 0) ? 1.0f : (olpf_c0 + (1.0f - olpf_c0) * 0.5f * (cos(u * olpf_d) + cos(v * olpf_d)));
-            float h_pix = apply_pix_sinc ? max(0.0f, sinc_1(u * pix_scale) * sinc_1(v * pix_scale)) : 1.0f;
+            float h_pix_raw = max(0.0f, sinc_1(u * pix_scale) * sinc_1(v * pix_scale));
+            float h_pix = apply_pix_sinc ? ((1.0f - a_m5a) * h_pix_raw + a_m5a) : 1.0f;
             float mod_ap = h_olpf * h_pix;
             float h_re = 0.0f, h_im = 0.0f;
             if (use_complex_otf) {
@@ -4071,9 +4641,15 @@ kernel void k_m5b_fft64(
                     h_im += zw * params[didx + 1];
                 }
                 if ((ky == 0 || ky == 32) && (kx == 0 || kx == 32)) h_im = 0.0f;
+                if (eff_inc_pix_ap && a_m5a > 0.0f) {
+                    float hp_emp = max(0.0f, sinc_1(u * 0.50f * float(pc.out_scale)) * sinc_1(v * 0.50f * float(pc.out_scale)));
+                    float g_a = min(4.0f, 1.0f / max(0.25f, hp_emp));
+                    float mult = (1.0f - a_m5a) + a_m5a * g_a;
+                    h_re *= mult; h_im *= mult;
+                }
                 h_re *= mod_ap; h_im *= mod_ap;
                 float mag = sqrt(h_re * h_re + h_im * h_im);
-                float tgt_inv = exp(0.5f * (u * u + v * v) * pc.sig_tgt * pc.sig_tgt);
+                float tgt_inv = exp(0.5f * w2_rad * pc.sig_tgt * pc.sig_tgt);
                 float s_rel = (mag > 1e-5f) ? min(tgt_inv, 1.0f / mag) : tgt_inv;
                 h_re *= s_rel; h_im *= s_rel;
             } else {
@@ -4082,10 +4658,10 @@ kernel void k_m5b_fft64(
                 h_re = exp(-0.5f * s2_c) * mod_ap;
             }
             float wr = 1.0f, wi = 0.0f;
-            eval_a9_w(alpha_c, r_disk, h_re, h_im, lam, 1.0f, wr, wi);
+            eval_a9_w(alpha_c, r_disk, h_re, h_im, lam, biharm, 1.0f, wr, wi);
             if (t_shelf > 1.00001f) {
                 float w1_r = 1.0f, w1_i = 0.0f;
-                eval_a9_w(alpha_c, r_disk, h_re, h_im, lam, t_shelf, w1_r, w1_i);
+                eval_a9_w(alpha_c, r_disk, h_re, h_im, lam, biharm, t_shelf, w1_r, w1_i);
                 float dr = w1_r - wr, di = w1_i - wi;
                 float w0_sq = max(1e-12f, wr * wr + wi * wi);
                 float rel_r = (dr * wr + di * wi) / w0_sq;
@@ -4098,6 +4674,11 @@ kernel void k_m5b_fft64(
                 }
                 wr += g_step * dr;
                 wi += g_step * di;
+                float w_mag = sqrt(wr * wr + wi * wi);
+                if (w_mag > 4.0f) {
+                    float sc = 4.0f / w_mag;
+                    wr *= sc; wi *= sc;
+                }
             }
             float fre = s_re[ky][kx], fim = s_im[ky][kx];
             s_re[ky][kx] = fre * wr - fim * wi;
@@ -4108,9 +4689,13 @@ kernel void k_m5b_fft64(
     float g_mean = m5b_fft64_fwd(tid, s_re, s_im, s_tmp, rgb_in, params, pc, tile_y0, tile_x0, 1);
     float alpha_g = 0.0f, lam_bg[3];
     eval_ch_snr(g_mean, 1.0f, alpha_g, lam_bg);
-    apply_ch_spectrum(1, s_maj_eff, s_min_eff, alpha_g, lam_bg);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    m5b_fft64_inv_store(tid, g_mean, s_re, s_im, params, rgb_dec, pc, core_top, core_left, core_h, core_w, 1);
+    if (alpha_g <= 1e-5f) {
+        m5b_accum_pou_orig_ch(tid, rgb_in, rgb_dec, pc, tile_y0, tile_x0, 1);
+    } else {
+        apply_ch_spectrum(1, s_maj_eff, s_min_eff, alpha_g, lam_bg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m5b_fft64_inv_store(tid, g_mean, s_re, s_im, params, rgb_dec, pc, tile_y0, tile_x0, 64, 64, 1);
+    }
 
     float alpha_max = alpha_g;
     const int rbs[2] = {0, 2};
@@ -4121,14 +4706,18 @@ kernel void k_m5b_fft64(
         float alpha_c = 0.0f, lam_bc[3];
         eval_ch_snr(mu_c, wbs_rb[ci], alpha_c, lam_bc);
         alpha_max = max(alpha_max, alpha_c);
-        float rc = ratio_ch[ch];
-        float s_maj_c = sqrt(max(0.0f, (sig_maj * rc) * (sig_maj * rc) - pc.sig_tgt * pc.sig_tgt));
-        float s_min_c = sqrt(max(0.0f, (sig_min * rc) * (sig_min * rc) - pc.sig_tgt * pc.sig_tgt));
-        apply_ch_spectrum(ch, s_maj_c, s_min_c, alpha_c, lam_bc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        m5b_fft64_inv_store(tid, mu_c, s_re, s_im, params, rgb_dec, pc, core_top, core_left, core_h, core_w, ch);
+        if (alpha_c <= 1e-5f) {
+            m5b_accum_pou_orig_ch(tid, rgb_in, rgb_dec, pc, tile_y0, tile_x0, ch);
+        } else {
+            float rc = ratio_ch[ch];
+            float s_maj_c = sqrt(max(0.0f, (sig_maj * rc) * (sig_maj * rc) - pc.sig_tgt * pc.sig_tgt));
+            float s_min_c = sqrt(max(0.0f, (sig_min * rc) * (sig_min * rc) - pc.sig_tgt * pc.sig_tgt));
+            apply_ch_spectrum(ch, s_maj_c, s_min_c, alpha_c, lam_bc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            m5b_fft64_inv_store(tid, mu_c, s_re, s_im, params, rgb_dec, pc, tile_y0, tile_x0, 64, 64, ch);
+        }
     }
-    if (tid == 0) tile_act[ti] = (alpha_max * focus_gate_max > 1e-4f) ? alpha_max : 0.0f;
+    if (tid == 0) tile_act[tile_idx] = (alpha_max * focus_gate_max > 1e-4f) ? alpha_max : 0.0f;
 }
 
 struct PC_M5bClamp {
@@ -4137,7 +4726,378 @@ struct PC_M5bClamp {
     int focus_h, focus_w, has_focus, wg_x;
     float rv, sh, quad, wb_r;
     float wb_b, sat0;
+    float psf_sigma_tile, str;
+    int out_scale, is_astro;
 };
+
+static inline void m5b_pava_31(thread const float* v, thread float* out) {
+    int b_start[31];
+    int b_len[31];
+    float b_sum[31];
+    int nb = 0;
+    for (int i = 0; i < 31; ++i) {
+        b_start[nb] = i;
+        b_len[nb] = 1;
+        b_sum[nb] = v[i];
+        ++nb;
+        while (nb >= 2 && b_sum[nb - 2] * float(b_len[nb - 1]) >= b_sum[nb - 1] * float(b_len[nb - 2])) {
+            b_sum[nb - 2] += b_sum[nb - 1];
+            b_len[nb - 2] += b_len[nb - 1];
+            --nb;
+        }
+    }
+    for (int b = 0; b < nb; ++b) {
+        float val = b_sum[b] / float(b_len[b]);
+        for (int i = b_start[b]; i < b_start[b] + b_len[b]; ++i) out[i] = val;
+    }
+}
+
+static inline void m5b_proj_wsimplex_33(thread const float* u, thread const float* col, float mass, thread float* out) {
+    if (mass <= 0.0f) {
+        for (int i = 0; i < 33; ++i) out[i] = 0.0f;
+        return;
+    }
+    float mu_lo = 1e30f, mu_hi = -1e30f;
+    for (int i = 0; i < 33; ++i) {
+        float ci = max(1e-6f, col[i]);
+        mu_lo = min(mu_lo, (u[i] - mass / ci) / ci);
+        mu_hi = max(mu_hi, u[i] / ci);
+    }
+    float mu = 0.5f * (mu_lo + mu_hi);
+    for (int it = 0; it < 28; ++it) {
+        float f = -mass, df = 0.0f;
+        for (int i = 0; i < 33; ++i) {
+            float ci = max(1e-6f, col[i]);
+            float vi = u[i] - mu * ci;
+            if (vi > 0.0f) {
+                f += ci * vi;
+                df -= ci * ci;
+            }
+        }
+        if (abs(f) <= 1e-6f * max(1.0f, mass)) break;
+        if (f > 0.0f) mu_lo = mu;
+        else mu_hi = mu;
+        float nxt = (df < -1e-12f) ? (mu - f / df) : (0.5f * (mu_lo + mu_hi));
+        if (!(nxt > mu_lo && nxt < mu_hi)) nxt = 0.5f * (mu_lo + mu_hi);
+        mu = nxt;
+    }
+    for (int i = 0; i < 33; ++i) {
+        float ci = max(1e-6f, col[i]);
+        out[i] = max(0.0f, u[i] - mu * ci);
+    }
+}
+
+static inline float m5b_sstep(float a, float b, float x) {
+    if (b <= a) return (x >= b) ? 1.0f : 0.0f;
+    float t = clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float m5b_stage_b2_ray_delta(
+    thread const float* y_in, float sig_y, float psf_sigma_tile, int out_scale, float str,
+    thread float& out_g_qual
+) {
+    out_g_qual = 0.0f;
+    float lo0 = 0.25f * (y_in[0] + y_in[1] + y_in[2] + y_in[3]);
+    float hi0 = 0.25f * (y_in[29] + y_in[30] + y_in[31] + y_in[32]);
+    float scale_ref = max(1e-5f, max(abs(lo0), abs(hi0)));
+
+    {
+        float el[4] = {y_in[0], y_in[1], y_in[2], y_in[3]};
+        float er[4] = {y_in[29], y_in[30], y_in[31], y_in[32]};
+        float ends[8] = {el[0], el[1], el[2], el[3], er[0], er[1], er[2], er[3]};
+        for (int i = 1; i < 4; ++i) {
+            float vl = el[i], vr = er[i];
+            int jl = i - 1, jr = i - 1;
+            while (jl >= 0 && el[jl] > vl) { el[jl + 1] = el[jl]; --jl; }
+            el[jl + 1] = vl;
+            while (jr >= 0 && er[jr] > vr) { er[jr + 1] = er[jr]; --jr; }
+            er[jr + 1] = vr;
+        }
+        for (int i = 1; i < 8; ++i) {
+            float v = ends[i];
+            int j = i - 1;
+            while (j >= 0 && ends[j] > v) { ends[j + 1] = ends[j]; --j; }
+            ends[j + 1] = v;
+        }
+        float bg = 0.5f * (ends[3] + ends[4]);
+        float med_l = 0.5f * (el[1] + el[2]);
+        float med_r = 0.5f * (er[1] + er[2]);
+        float z_pos = -1e30f, z_neg = -1e30f;
+        for (int i = 9; i <= 23; ++i) {
+            float d = y_in[i] - bg;
+            z_pos = max(z_pos, d);
+            z_neg = max(z_neg, -d);
+        }
+        float sgn_l = (z_pos >= z_neg) ? 1.0f : -1.0f;
+        float z_l[33];
+        float peak_l = 0.0f, neg_l = 0.0f, mass_l = 0.0f;
+        int peak_idx = 16;
+        for (int i = 0; i < 33; ++i) {
+            float zv = sgn_l * (y_in[i] - bg);
+            z_l[i] = zv;
+            if (i >= 9 && i <= 23 && zv > peak_l) { peak_l = zv; peak_idx = i; }
+            neg_l = max(neg_l, -zv);
+            mass_l += zv;
+        }
+        float lim_pk = max(6.0f * sig_y, 0.025f * scale_ref);
+        float lim_neg = max(3.0f * sig_y, 0.10f * peak_l);
+        float lim_ep = max(3.0f * sig_y, 0.05f * peak_l);
+        float g_dist = 1.0f - m5b_sstep(4.5f, 6.5f, float(abs(peak_idx - 16)));
+        float g_pk = m5b_sstep(0.85f * lim_pk, 1.15f * lim_pk, peak_l);
+        float g_neg = 1.0f - m5b_sstep(0.90f * lim_neg, 1.25f * lim_neg, neg_l);
+        float g_ep = 1.0f - m5b_sstep(0.90f * lim_ep, 1.30f * lim_ep, abs(med_l - med_r));
+        float fl_l = 0.5f * (max(0.0f, z_l[max(0, peak_idx - 5)]) + max(0.0f, z_l[max(0, peak_idx - 6)]));
+        float fl_r = 0.5f * (max(0.0f, z_l[min(32, peak_idx + 5)]) + max(0.0f, z_l[min(32, peak_idx + 6)]));
+        float ext_mx = 0.0f;
+        for (int i = 0; i < 33; ++i) {
+            if (abs(i - peak_idx) >= 6) ext_mx = max(ext_mx, z_l[i]);
+        }
+        float flank_mx = max(max(fl_l, fl_r), 0.80f * ext_mx);
+        float lim_fl = max(2.5f * sig_y, 0.16f * peak_l);
+        float g_flank = 1.0f - m5b_sstep(0.85f * lim_fl, 1.20f * lim_fl, flank_mx);
+        float g_line = g_dist * g_pk * g_neg * g_ep * g_flank;
+        if (g_line > 1e-4f && mass_l > 1e-6f) {
+            float m_loc = 0.0f, m_loc_signed = 0.0f;
+            int k0 = max(0, peak_idx - 6), k1 = min(32, peak_idx + 6);
+            for (int i = k0; i <= k1; ++i) {
+                m_loc += max(0.0f, z_l[i]);
+                m_loc_signed += z_l[i];
+            }
+            float target_mass = max(1e-6f, m_loc_signed);
+            float sig_tgt2_l = (out_scale == 2) ? 0.25f : 0.1296f;
+            float sig_base = clamp(sqrt(max(0.16f, psf_sigma_tile * psf_sigma_tile - sig_tgt2_l)), 0.45f, 2.20f);
+            float sig_cap = min(1.60f, 2.3f * psf_sigma_tile + 0.40f);
+            float sig_l = clamp(0.37f * (m_loc / max(1e-6f, peak_l)), sig_base, max(sig_base, sig_cap));
+            float inv_2s2_l = 0.5f / (sig_l * sig_l);
+            float hk_l[9], col_h[33];
+            for (int i = 0; i < 33; ++i) col_h[i] = 0.0f;
+            float hsum_l = 0.0f;
+            for (int d = 0; d < 9; ++d) {
+                float td = float(d - 4);
+                hk_l[d] = exp(-td * td * inv_2s2_l);
+                hsum_l += hk_l[d];
+            }
+            float inv_hs_l = 1.0f / hsum_l;
+            for (int d = 0; d < 9; ++d) hk_l[d] *= inv_hs_l;
+            for (int r = 0; r < 33; ++r) {
+                for (int d = 0; d < 9; ++d) col_h[clamp(r + d - 4, 0, 32)] += hk_l[d];
+            }
+            float ns_r = sig_y / max(1e-6f, peak_l);
+            float lam_l = min(0.05f, ns_r * ns_r) + 0.0002f;
+            float step_l = 1.0f / (1.12f + 16.0f * lam_l);
+            float s_l[33], z_cur[33], tmp_h[33], grad_l[33], nxt_l[33];
+            float init_dot = 0.0f;
+            for (int i = 0; i < 33; ++i) {
+                s_l[i] = (i >= k0 && i <= k1) ? max(0.0f, z_l[i]) : 0.0f;
+                init_dot += col_h[i] * s_l[i];
+            }
+            float sc_i = (init_dot > 1e-12f) ? (target_mass / init_dot) : (target_mass * (1.0f / 33.0f));
+            for (int i = 0; i < 33; ++i) {
+                s_l[i] = (init_dot > 1e-12f) ? (s_l[i] * sc_i) : sc_i;
+                z_cur[i] = s_l[i];
+            }
+            float t_l = 1.0f;
+            for (int it = 0; it < 32; ++it) {
+                for (int r = 0; r < 33; ++r) {
+                    float hz = 0.0f;
+                    for (int d = 0; d < 9; ++d) hz += hk_l[d] * z_cur[clamp(r + d - 4, 0, 32)];
+                    tmp_h[r] = hz - z_l[r];
+                    grad_l[r] = 0.0f;
+                }
+                for (int r = 0; r < 33; ++r) {
+                    float rv = tmp_h[r];
+                    for (int d = 0; d < 9; ++d) grad_l[clamp(r + d - 4, 0, 32)] += hk_l[d] * rv;
+                }
+                for (int r = 0; r < 32; ++r) {
+                    float d1 = lam_l * (z_cur[r + 1] - z_cur[r]);
+                    grad_l[r] -= d1;
+                    grad_l[r + 1] += d1;
+                }
+                for (int i = 0; i < 33; ++i) tmp_h[i] = z_cur[i] - step_l * grad_l[i];
+                m5b_proj_wsimplex_33(tmp_h, col_h, target_mass, nxt_l);
+                float rdot = 0.0f;
+                for (int i = 0; i < 33; ++i) rdot += (z_cur[i] - nxt_l[i]) * (nxt_l[i] - s_l[i]);
+                if (rdot > 0.0f) t_l = 1.0f;
+                float nt = 0.5f * (1.0f + sqrt(1.0f + 4.0f * t_l * t_l));
+                float mom = (t_l - 1.0f) / nt;
+                for (int i = 0; i < 33; ++i) {
+                    z_cur[i] = nxt_l[i] + mom * (nxt_l[i] - s_l[i]);
+                    s_l[i] = nxt_l[i];
+                }
+                t_l = nt;
+            }
+            float u_line_16 = bg + sgn_l * s_l[16];
+            out_g_qual = 2.5f * g_line;
+            return 0.72f * (u_line_16 - y_in[16]);
+        }
+    }
+
+    float sign_f = (hi0 >= lo0) ? 1.0f : -1.0f;
+    float span = abs(hi0 - lo0);
+    float span_thr = max(6.0f * sig_y, 0.08f * scale_ref);
+    if (span <= span_thr) return 0.0f;
+
+    float y[33];
+    for (int i = 0; i < 33; ++i) y[i] = sign_f * y_in[i];
+    float lo = sign_f * ((hi0 >= lo0) ? lo0 : hi0);
+    float hi = lo + span;
+    float t_span = clamp((span - span_thr) / (4.0f * sig_y + 0.6f * span_thr), 0.0f, 1.0f);
+
+    float over_sh = 0.0f;
+    float f_tr = 0.0f;
+    float tr_lo0 = lo + 0.09f * span, tr_lo1 = lo + 0.15f * span;
+    float tr_hi0 = hi - 0.15f * span, tr_hi1 = hi - 0.09f * span;
+    for (int i = 0; i < 33; ++i) {
+        over_sh = max(over_sh, max(y[i] - hi, lo - y[i]));
+        f_tr += m5b_sstep(tr_lo0, tr_lo1, y[i]) * (1.0f - m5b_sstep(tr_hi0, tr_hi1, y[i]));
+    }
+    float neg_tv = 0.0f;
+    for (int i = 0; i < 32; ++i) neg_tv += max(0.0f, (y[i] - y[i + 1]) - 1.5f * sig_y);
+
+    float sh_lim = 0.012f * span + 2.8f * sig_y;
+    if (over_sh >= sh_lim) {
+        float sh_veto_lim = 0.025f * span + 4.0f * sig_y;
+        if (over_sh >= sh_veto_lim && neg_tv < 0.25f * span) {
+            float g_shv = t_span * m5b_sstep(sh_veto_lim, 1.50f * sh_veto_lim, over_sh) *
+                          (1.0f - m5b_sstep(0.18f * span, 0.25f * span, neg_tv));
+            out_g_qual = 2.5f * g_shv;
+        }
+        return 0.0f;
+    }
+
+    float tv_lim = 0.06f * span;
+    if (neg_tv >= tv_lim) return 0.0f;
+
+    float tr_lim = (out_scale == 2)
+        ? max(7.0f, 3.4f * psf_sigma_tile + 2.5f)
+        : max(5.0f, 3.4f * psf_sigma_tile + 2.2f);
+    if (f_tr > tr_lim) {
+        out_g_qual = 2.5f * t_span * m5b_sstep(tr_lim, tr_lim + 2.5f, f_tr);
+        return 0.0f;
+    }
+
+    float ep_err = 0.0f;
+    for (int i = 0; i < 6; ++i) {
+        ep_err = max(ep_err, abs(y[i] - lo));
+        ep_err = max(ep_err, abs(y[27 + i] - hi));
+    }
+    float ep_lim = 0.025f * span + 3.0f * sig_y;
+    if (ep_err >= ep_lim) return 0.0f;
+
+    float t_ep = clamp((ep_lim - ep_err) / max(1e-6f, 0.4f * ep_lim), 0.0f, 1.0f);
+    float t_sh = clamp((sh_lim - over_sh) / max(1e-6f, 0.4f * sh_lim), 0.0f, 1.0f);
+    float t_tv = clamp((tv_lim - neg_tv) / max(1e-6f, 0.4f * tv_lim), 0.0f, 1.0f);
+    float g_lin = t_span * t_ep * t_sh * t_tv;
+    float g_qual = g_lin * g_lin * (3.0f - 2.0f * g_lin);
+    if (g_qual <= 1e-5f) return 0.0f;
+
+    float sig_tgt2 = (out_scale == 2) ? 0.25f : 0.1296f;
+    float sig_eff = clamp(sqrt(max(0.16f, psf_sigma_tile * psf_sigma_tile - sig_tgt2)), 0.45f, 2.20f);
+    float inv_2s2 = 0.5f / (sig_eff * sig_eff);
+    float hk[9];
+    float hsum = 0.0f;
+    for (int d = 0; d < 9; ++d) {
+        float td = float(d - 4);
+        hk[d] = exp(-td * td * inv_2s2);
+        hsum += hk[d];
+    }
+    float inv_hs = 1.0f / hsum, h2_sum = 0.0f;
+    for (int d = 0; d < 9; ++d) { hk[d] *= inv_hs; h2_sum += hk[d] * hk[d]; }
+    float ck2_sum = 0.0f;
+    for (int b = -8; b <= 8; ++b) {
+        float c_b = 0.0f;
+        for (int d = 0; d < 9; ++d) {
+            int d2 = d + b;
+            if (d2 >= 0 && d2 < 9) c_b += hk[d] * hk[d2];
+        }
+        ck2_sum += c_b * c_b;
+    }
+
+    float ratio_ns = (sig_y / max(1e-6f, span)) / 0.004f;
+    float lam = 0.0025f * max(1.0f, pow(max(1e-6f, ratio_ns), 1.35f));
+    float step_f = 1.0f / (1.12f + 16.0f * lam);
+
+    float s_f[33], z_f[33], tmp_h[33], grad[33], iso_mid[31];
+    s_f[0] = z_f[0] = lo;
+    s_f[32] = z_f[32] = hi;
+    for (int i = 1; i < 32; ++i) tmp_h[i - 1] = clamp(y[i], lo, hi);
+    m5b_pava_31(tmp_h, iso_mid);
+    for (int i = 0; i < 31; ++i) {
+        float v = clamp(iso_mid[i], lo, hi);
+        s_f[i + 1] = v;
+        z_f[i + 1] = v;
+    }
+
+    float t_f = 1.0f;
+    for (int it = 0; it < 16; ++it) {
+        for (int r = 0; r < 33; ++r) {
+            float hz = 0.0f;
+            for (int d = 0; d < 9; ++d) hz += hk[d] * z_f[clamp(r + d - 4, 0, 32)];
+            tmp_h[r] = hz - y[r];
+            grad[r] = 0.0f;
+        }
+        for (int r = 0; r < 33; ++r) {
+            float rv = tmp_h[r];
+            for (int d = 0; d < 9; ++d) grad[clamp(r + d - 4, 0, 32)] += hk[d] * rv;
+        }
+        for (int r = 0; r < 31; ++r) {
+            float d2 = lam * (z_f[r] - 2.0f * z_f[r + 1] + z_f[r + 2]);
+            grad[r] += d2; grad[r + 1] -= 2.0f * d2; grad[r + 2] += d2;
+        }
+        for (int i = 1; i < 32; ++i) tmp_h[i - 1] = z_f[i] - step_f * grad[i];
+        m5b_pava_31(tmp_h, iso_mid);
+        float nt = 0.5f * (1.0f + sqrt(1.0f + 4.0f * t_f * t_f));
+        float mom = (t_f - 1.0f) / nt;
+        z_f[0] = lo; s_f[0] = lo;
+        z_f[32] = hi; s_f[32] = hi;
+        for (int i = 0; i < 31; ++i) {
+            float nxv = clamp(iso_mid[i], lo, hi);
+            z_f[i + 1] = nxv + mom * (nxv - s_f[i + 1]);
+            s_f[i + 1] = nxv;
+        }
+        t_f = nt;
+    }
+
+    for (int r = 0; r < 33; ++r) {
+        float hs = 0.0f;
+        for (int d = 0; d < 9; ++d) hs += hk[d] * s_f[clamp(r + d - 4, 0, 32)];
+        tmp_h[r] = y[r] - hs;
+        grad[r] = 0.0f;
+    }
+    for (int r = 0; r < 33; ++r) {
+        float rv = tmp_h[r];
+        for (int d = 0; d < 9; ++d) grad[clamp(r + d - 4, 0, 32)] += hk[d] * rv;
+    }
+    float t_val = 0.0f;
+    for (int i = 0; i < 33; ++i) t_val += grad[i] * grad[i];
+    float sig_mod = 0.006f * span;
+    float var_ref = sig_y * sig_y + sig_mod * sig_mod;
+    float e0 = var_ref * (33.0f * h2_sum);
+    float sd0 = var_ref * sqrt(66.0f * ck2_sum);
+    float alpha_bg = (t_val > e0 + 2.6f * sd0)
+        ? clamp((t_val - e0 - 2.6f * sd0) / max(1e-12f, t_val - e0), 0.0f, 1.0f)
+        : 0.0f;
+
+    float bg_16 = 0.0f;
+    if (alpha_bg > 0.0f) {
+        float mu_bg = max(0.08f, 12.0f * lam) / max(0.05f, alpha_bg);
+        const float norm_b = 0.24618298f;
+        for (int m = 1; m < 4; m += 2) {
+            float wm = 3.14159265f * float(m + 1) * (1.0f / 33.0f);
+            float proj_m = 0.0f;
+            for (int i = 0; i < 33; ++i) proj_m += norm_b * cos(wm * (float(i) + 0.5f)) * tmp_h[i];
+            float gm = exp(-0.5f * sig_eff * sig_eff * wm * wm);
+            float cm = 2.0f - 2.0f * cos(wm);
+            float theta_m = (gm * proj_m) / (gm * gm + mu_bg * cm * cm + 1.0e-4f);
+            bg_16 += norm_b * ((m == 1) ? -1.0f : 1.0f) * theta_m;
+        }
+    }
+    float w_h = alpha_bg * alpha_bg * (3.0f - 2.0f * alpha_bg);
+    float u_center = sign_f * (s_f[16] + w_h * bg_16);
+    out_g_qual = g_qual;
+    return str * (u_center - y_in[16]);
+}
 
 kernel void k_m5b_clamp(
     device const float* rgb_in [[buffer(0)]],
@@ -4158,10 +5118,10 @@ kernel void k_m5b_clamp(
     int gx = int(gid.x), gy = int(gid.y);
 
     if (tid == 0) {
-        int tr0 = clamp((wgy * 16) / 40, 0, pc.nr_band - 1);
-        int tr1 = clamp((min(pc.band_h - 1, wgy * 16 + 15)) / 40, 0, pc.nr_band - 1);
-        int tc0 = clamp((wgx * 16) / 40, 0, pc.nc - 1);
-        int tc1 = clamp((min(pc.W - 1, wgx * 16 + 15)) / 40, 0, pc.nc - 1);
+        int tr0 = clamp((wgy * 16) / 32, 0, pc.nr_band - 1);
+        int tr1 = clamp((min(pc.band_h - 1, wgy * 16 + 15)) / 32 + 1, 0, pc.nr_band - 1);
+        int tc0 = clamp((wgx * 16) / 32, 0, pc.nc - 1);
+        int tc1 = clamp((min(pc.W - 1, wgx * 16 + 15)) / 32 + 1, 0, pc.nc - 1);
         uint aa = 0u;
         for (int tr = tr0; tr <= tr1; ++tr)
             for (int tc = tc0; tc <= tc1; ++tc)
@@ -4194,12 +5154,8 @@ kernel void k_m5b_clamp(
     int wx_base = wgx * 16, wy_base = wgy * 16;
     for (int idx = int(tid); idx < 400; idx += 256) {
         int sy = idx / 20, sx = idx % 20;
-        int ny_g = pc.band_y0 + wy_base + sy - 2;
-        if (ny_g < 0) ny_g = -ny_g;
-        if (ny_g >= pc.H) ny_g = max(0, 2 * pc.H - 2 - ny_g);
-        int nx_g = wx_base + sx - 2;
-        if (nx_g < 0) nx_g = -nx_g;
-        if (nx_g >= pc.W) nx_g = max(0, 2 * pc.W - 2 - nx_g);
+        int ny_g = m5b_reflect_clamp(pc.band_y0 + wy_base + sy - 2, pc.H);
+        int nx_g = m5b_reflect_clamp(wx_base + sx - 2, pc.W);
         int in_off = (clamp(ny_g - pc.in_y0, 0, pc.in_h - 1) * pc.W + nx_g) * 3;
         sb0[sy][sx] = rgb_in[in_off + 0];
         sb1[sy][sx] = rgb_in[in_off + 1];
@@ -4223,17 +5179,114 @@ kernel void k_m5b_clamp(
         return float2(max(0.0f, max(max(p_h, p_v), max(p_d, p_a))),
                       max(0.0f, max(max(v_h, v_v), max(v_d, v_a))));
     };
+    auto eval_prom_ch_r12 = [&](int ch, float wbk, int ry, int cx) -> float2 {
+        float y0 = read_sb(ch, ry, cx) * wbk;
+        float yh0_1 = read_sb(ch, ry, cx - 1) * wbk, yh1_1 = read_sb(ch, ry, cx + 1) * wbk;
+        float yv0_1 = read_sb(ch, ry - 1, cx) * wbk, yv1_1 = read_sb(ch, ry + 1, cx) * wbk;
+        float yd0_1 = read_sb(ch, ry - 1, cx - 1) * wbk, yd1_1 = read_sb(ch, ry + 1, cx + 1) * wbk;
+        float ya0_1 = read_sb(ch, ry - 1, cx + 1) * wbk, ya1_1 = read_sb(ch, ry + 1, cx - 1) * wbk;
+        float p_h1 = min(y0 - yh0_1, y0 - yh1_1), v_h1 = min(yh0_1 - y0, yh1_1 - y0);
+        float p_v1 = min(y0 - yv0_1, y0 - yv1_1), v_v1 = min(yv0_1 - y0, yv1_1 - y0);
+        float p_d1 = min(y0 - yd0_1, y0 - yd1_1), v_d1 = min(yd0_1 - y0, yd1_1 - y0);
+        float p_a1 = min(y0 - ya0_1, y0 - ya1_1), v_a1 = min(ya0_1 - y0, ya1_1 - y0);
+        float out_p = max(0.0f, max(max(p_h1, p_v1), max(p_d1, p_a1)));
+        float out_v = max(0.0f, max(max(v_h1, v_v1), max(v_d1, v_a1)));
+        float yh0_2 = read_sb(ch, ry, cx - 2) * wbk, yh1_2 = read_sb(ch, ry, cx + 2) * wbk;
+        float yv0_2 = read_sb(ch, ry - 2, cx) * wbk, yv1_2 = read_sb(ch, ry + 2, cx) * wbk;
+        float yd0_2 = read_sb(ch, ry - 2, cx - 2) * wbk, yd1_2 = read_sb(ch, ry + 2, cx + 2) * wbk;
+        float ya0_2 = read_sb(ch, ry - 2, cx + 2) * wbk, ya1_2 = read_sb(ch, ry + 2, cx - 2) * wbk;
+        float p_h2 = (p_h1 > 0.0f) ? min(4.0f * p_h1, max(0.0f, min(y0 - yh0_2, y0 - yh1_2))) : 0.0f;
+        float p_v2 = (p_v1 > 0.0f) ? min(4.0f * p_v1, max(0.0f, min(y0 - yv0_2, y0 - yv1_2))) : 0.0f;
+        float p_d2 = (p_d1 > 0.0f) ? min(4.0f * p_d1, max(0.0f, min(y0 - yd0_2, y0 - yd1_2))) : 0.0f;
+        float p_a2 = (p_a1 > 0.0f) ? min(4.0f * p_a1, max(0.0f, min(y0 - ya0_2, y0 - ya1_2))) : 0.0f;
+        float v_h2 = (v_h1 > 0.0f) ? min(4.0f * v_h1, max(0.0f, min(yh0_2 - y0, yh1_2 - y0))) : 0.0f;
+        float v_v2 = (v_v1 > 0.0f) ? min(4.0f * v_v1, max(0.0f, min(yv0_2 - y0, yv1_2 - y0))) : 0.0f;
+        float v_d2 = (v_d1 > 0.0f) ? min(4.0f * v_d1, max(0.0f, min(yd0_2 - y0, yd1_2 - y0))) : 0.0f;
+        float v_a2 = (v_a1 > 0.0f) ? min(4.0f * v_a1, max(0.0f, min(ya0_2 - y0, ya1_2 - y0))) : 0.0f;
+        return float2(max(out_p, max(max(p_h2, p_v2), max(p_d2, p_a2))),
+                      max(out_v, max(max(v_h2, v_v2), max(v_d2, v_a2))));
+    };
+    auto sample_lum_in = [&](int gy_base, int gx_base, float dy_f, float dx_f) -> float {
+        float fy_fl = floor(dy_f), fx_fl = floor(dx_f);
+        int y0 = gy_base + int(fy_fl), x0 = gx_base + int(fx_fl);
+        float ty = dy_f - fy_fl, tx = dx_f - fx_fl;
+        int y1 = y0 + 1, x1 = x0 + 1;
+        if (y0 < 0) { y0 = 0; y1 = 0; ty = 0.0f; }
+        else if (y0 >= pc.H - 1) { y0 = pc.H - 1; y1 = pc.H - 1; ty = 0.0f; }
+        if (x0 < 0) { x0 = 0; x1 = 0; tx = 0.0f; }
+        else if (x0 >= pc.W - 1) { x0 = pc.W - 1; x1 = pc.W - 1; tx = 0.0f; }
+        int sy0 = clamp(y0 - pc.in_y0, 0, pc.in_h - 1);
+        int sy1 = clamp(y1 - pc.in_y0, 0, pc.in_h - 1);
+        int o00 = (sy0 * pc.W + x0) * 3, o01 = (sy0 * pc.W + x1) * 3;
+        int o10 = (sy1 * pc.W + x0) * 3, o11 = (sy1 * pc.W + x1) * 3;
+        float v00 = 0.25f * (rgb_in[o00] * wb_r_eff + 2.0f * rgb_in[o00 + 1] + rgb_in[o00 + 2] * wb_b_eff);
+        float v01 = 0.25f * (rgb_in[o01] * wb_r_eff + 2.0f * rgb_in[o01 + 1] + rgb_in[o01 + 2] * wb_b_eff);
+        float v10 = 0.25f * (rgb_in[o10] * wb_r_eff + 2.0f * rgb_in[o10 + 1] + rgb_in[o10 + 2] * wb_b_eff);
+        float v11 = 0.25f * (rgb_in[o11] * wb_r_eff + 2.0f * rgb_in[o11 + 1] + rgb_in[o11 + 2] * wb_b_eff);
+        return mix(mix(v00, v01, tx), mix(v10, v11, tx), ty);
+    };
 
     float pix_rms = 0.0f, pix_chg = 0.0f;
     if (gx < pc.W && gy < pc.band_h) {
-        int ti = (gy / 40) * pc.nc + (gx / 40);
+        int qy = gy / 32, qx = gx / 32;
+        int qy1 = min(pc.nr_band - 1, qy + 1), qx1 = min(pc.nc - 1, qx + 1);
+        bool px_act = (tile_act[qy * pc.nc + qx] > 1e-4f) ||
+                      (tile_act[qy * pc.nc + qx1] > 1e-4f) ||
+                      (tile_act[qy1 * pc.nc + qx] > 1e-4f) ||
+                      (tile_act[qy1 * pc.nc + qx1] > 1e-4f);
         int sy = int(tid2.y) + 2, sx = int(tid2.x) + 2;
         float o_arr[3] = {sb0[sy][sx], sb1[sy][sx], sb2[sy][sx]};
         int out_off = (gy * pc.W + gx) * 3;
-        if (tile_act[ti] <= 1e-4f) {
+        if (!px_act) {
             rgb_dec[out_off + 0] = o_arr[0]; rgb_dec[out_off + 1] = o_arr[1]; rgb_dec[out_off + 2] = o_arr[2];
         } else {
             float d_arr[3] = {rgb_dec[out_off + 0], rgb_dec[out_off + 1], rgb_dec[out_off + 2]};
+            if (pc.is_astro == 0 && pc.psf_sigma_tile >= 0.40f && pc.H >= 36 && pc.W >= 36) {
+                auto lum_sb = [&](int r_s, int c_s) -> float {
+                    return 0.25f * (sb0[r_s][c_s] * wb_r_eff + 2.0f * sb1[r_s][c_s] + sb2[r_s][c_s] * wb_b_eff);
+                };
+                float y_c0 = 0.25f * (o_arr[0] * wb_r_eff + 2.0f * o_arr[1] + o_arr[2] * wb_b_eff);
+                float y_l = lum_sb(sy, sx - 1), y_r = lum_sb(sy, sx + 1);
+                float y_u = lum_sb(sy - 1, sx), y_d = lum_sb(sy + 1, sx);
+                float y_ul = lum_sb(sy - 1, sx - 1), y_ur = lum_sb(sy - 1, sx + 1);
+                float y_dl = lum_sb(sy + 1, sx - 1), y_dr = lum_sb(sy + 1, sx + 1);
+                float gx_y = 0.5f * (y_r - y_l), gy_y = 0.5f * (y_d - y_u);
+                float hxx = 0.5f * (y_r - 2.0f * y_c0 + y_l);
+                float hyy = 0.5f * (y_d - 2.0f * y_c0 + y_u);
+                float hxy = 0.125f * (y_dr - y_dl - y_ur + y_ul);
+                float txx = gx_y * gx_y + hxx * hxx + hxy * hxy;
+                float txy = gx_y * gy_y + (hxx + hyy) * hxy;
+                float tyy = gy_y * gy_y + hxy * hxy + hyy * hyy;
+                float df_t = txx - tyy;
+                float disc_t = sqrt(max(0.0f, df_t * df_t + 4.0f * txy * txy));
+                float feat2 = 0.5f * (txx + tyy + disc_t);
+                float yp = max(0.0f, y_c0);
+                float var_y = max(1e-12f, (pc.rv + yp * (pc.sh + pc.quad * yp)) * 0.375f);
+                float g2_thr = max(25.0f * var_y, 1e-4f * yp * yp + 1e-12f);
+                if (feat2 > g2_thr) {
+                    float vx_t = (df_t >= 0.0f) ? (df_t + disc_t) : (2.0f * txy);
+                    float vy_t = (df_t >= 0.0f) ? (2.0f * txy) : (disc_t - df_t);
+                    float inv_gn = 1.0f / sqrt(max(1e-20f, vx_t * vx_t + vy_t * vy_t));
+                    float nx = vx_t * inv_gn, ny = vy_t * inv_gn;
+                    int gy_g = pc.band_y0 + gy;
+                    float y_ray[33];
+                    for (int kr = 0; kr < 33; ++kr) {
+                        float tr_s = float(kr - 16);
+                        y_ray[kr] = sample_lum_in(gy_g, gx, tr_s * ny, tr_s * nx);
+                    }
+                    float g_qual_b2 = 0.0f;
+                    float dy_cert = m5b_stage_b2_ray_delta(y_ray, sqrt(var_y), pc.psf_sigma_tile, pc.out_scale, pc.str, g_qual_b2);
+                    if (g_qual_b2 > 0.0f) {
+                        float t_g2 = clamp((feat2 - g2_thr) / g2_thr, 0.0f, 1.0f);
+                        float w_b2 = min(0.95f, 0.38f * g_qual_b2) * (t_g2 * t_g2 * (3.0f - 2.0f * t_g2));
+                        float dy_w = 0.25f * ((d_arr[0] - o_arr[0]) * wb_r_eff + 2.0f * (d_arr[1] - o_arr[1]) + (d_arr[2] - o_arr[2]) * wb_b_eff);
+                        float adj_wb = w_b2 * (dy_cert - dy_w);
+                        d_arr[0] += adj_wb * inv_wb3[0];
+                        d_arr[1] += adj_wb;
+                        d_arr[2] += adj_wb * inv_wb3[2];
+                    }
+                }
+            }
             float g_focus = 1.0f;
             if (pc.has_focus != 0) {
                 float fy_c = clamp((float(pc.band_y0 + gy) + 0.5f) * (float(pc.focus_h) / float(pc.H)) - 0.5f, 0.0f, float(pc.focus_h - 1));
@@ -4260,19 +5313,19 @@ kernel void k_m5b_clamp(
                 float wbk = wb3[k];
                 float vc = o_arr[k];
                 float v0_wb = vc * wbk;
+                float2 pv0 = eval_prom_ch_r12(k, wbk, sy, sx);
                 float gx_d = 0.5f * (read_sb(k, sy, sx + 1) - read_sb(k, sy, sx - 1)) * wbk;
                 float gy_d = 0.5f * (read_sb(k, sy + 1, sx) - read_sb(k, sy - 1, sx)) * wbk;
                 float lx_d = 0.5f * (read_sb(k, sy, sx + 1) - 2.0f * vc + read_sb(k, sy, sx - 1)) * wbk;
                 float ly_d = 0.5f * (read_sb(k, sy + 1, sx) - 2.0f * vc + read_sb(k, sy - 1, sx)) * wbk;
-                float energy_wb = gx_d * gx_d + gy_d * gy_d + 0.5f * (lx_d * lx_d + ly_d * ly_d);
+                float energy_wb = gx_d * gx_d + gy_d * gy_d + 0.5f * (lx_d * lx_d + ly_d * ly_d + pv0.x * pv0.x + pv0.y * pv0.y);
                 float vp = max(0.0f, v0_wb);
                 float var_wb = max(1e-12f, pc.rv + vp * (pc.sh + pc.quad * vp));
                 float gate_k = g_focus * (max(0.0f, energy_wb - 2.4f * var_wb) / (energy_wb + 5.5f * var_wb + 1e-12f));
                 float sig_k = sqrt(var_wb);
-                float sig_dk = 1.2247449f * sig_k;
+                float sig_dk = max(1.2247449f * sig_k, 1e-4f * max(1e-3f, abs(v0_wb)));
                 sig_wb[k] = sig_k;
 
-                float2 pv0 = eval_prom_ch(k, wbk, sy, sx);
                 float mn3 = v0_wb, mx3 = v0_wb, nb_p = 0.0f, nb_v = 0.0f;
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
@@ -4285,19 +5338,20 @@ kernel void k_m5b_clamp(
                         nb_v = max(nb_v, pvn.y);
                     }
                 }
-                float lk = 0.0f, hk = 0.0f;
-                if (pv0.x > 2.5f * sig_dk && pv0.y <= 1.5f * sig_dk) {
-                    lk = 0.0f;
-                    hk = 0.36f * pv0.x + 1.5f * sig_k;
-                } else if (pv0.y > 2.5f * sig_dk && pv0.x <= 1.5f * sig_dk) {
-                    lk = -(0.36f * pv0.y + 1.5f * sig_k);
-                    hk = 0.0f;
-                } else {
-                    lk = (mn3 - v0_wb) - 0.5f * sig_k;
-                    hk = (mx3 - v0_wb) + 0.5f * sig_k;
-                    if (nb_p > 3.0f * sig_dk && pv0.y <= 2.5f * sig_dk) lk = max(lk, -0.15f * sig_k);
-                    if (nb_v > 3.0f * sig_dk && pv0.x <= 2.5f * sig_dk) hk = min(hk, 0.15f * sig_k);
-                }
+                float w_pk = m5b_sstep(1.8f * sig_dk, 3.0f * sig_dk, pv0.x) * (1.0f - m5b_sstep(1.0f * sig_dk, 2.0f * sig_dk, pv0.y));
+                float w_vl = m5b_sstep(1.8f * sig_dk, 3.0f * sig_dk, pv0.y) * (1.0f - m5b_sstep(1.0f * sig_dk, 2.0f * sig_dk, pv0.x));
+                float w_nb_p = m5b_sstep(2.2f * sig_dk, 3.6f * sig_dk, nb_p) * (1.0f - m5b_sstep(1.8f * sig_dk, 3.0f * sig_dk, pv0.y));
+                float w_nb_v = m5b_sstep(2.2f * sig_dk, 3.6f * sig_dk, nb_v) * (1.0f - m5b_sstep(1.8f * sig_dk, 3.0f * sig_dk, pv0.x));
+                float w_nb_any = w_nb_p + w_nb_v - w_nb_p * w_nb_v;
+                float lk_base = (1.0f - w_nb_v) * (mn3 - v0_wb) - (1.0f - 0.85f * w_nb_any) * 0.5f * sig_k;
+                float hk_base = (1.0f - w_nb_p) * (mx3 - v0_wb) + (1.0f - 0.85f * w_nb_any) * 0.5f * sig_k;
+                float hk_pk = 1.65f * pv0.x + 1.5f * sig_k;
+                float lk_vl = -min(1.65f * pv0.y, max(0.0f, v0_wb)) - 1.5f * sig_k;
+                float w_sum = max(1.0f, w_pk + w_vl);
+                float a_pk = w_pk / w_sum, a_vl = w_vl / w_sum;
+                float a_bs = max(0.0f, 1.0f - a_pk - a_vl);
+                float lk = a_bs * lk_base + a_vl * lk_vl;
+                float hk = a_bs * hk_base + a_pk * hk_pk;
                 lo_wb[k] = lk;
                 hi_wb[k] = hk;
                 delta_wb[k] = clamp(gate_k * hl_mul * ((d_arr[k] - vc) * wbk), lk, hk);
@@ -4328,16 +5382,14 @@ kernel void k_m5b_clamp(
             }
             vr *= inv9; vg *= inv9; vb *= inv9; crg *= inv9; cbg *= inv9;
             float var_g_nse = sig_wb[1] * sig_wb[1];
-            float w_neut = 0.0f;
-            if (vg > 2.5f * var_g_nse) {
-                float corr_min = min(crg, cbg) / max(1e-12f, vg);
-                float ratio_max = max(vr, vb) / max(1e-12f, vg);
-                w_neut = clamp((corr_min - 0.50f) * 4.0f, 0.0f, 1.0f) *
-                         clamp((2.20f - ratio_max) * (1.0f / 0.60f), 0.0f, 1.0f);
-            } else {
-                float base_v = vg + var_g_nse;
-                w_neut = clamp((3.5f * base_v - max(vr, vb)) / max(1e-12f, 1.5f * base_v), 0.0f, 1.0f);
-            }
+            float corr_min = min(crg, cbg) / max(1e-12f, vg);
+            float ratio_max = max(vr, vb) / max(1e-12f, vg);
+            float w_neut_edge = clamp((corr_min - 0.50f) * 4.0f, 0.0f, 1.0f) *
+                                clamp((2.20f - ratio_max) * (1.0f / 0.60f), 0.0f, 1.0f);
+            float base_v = vg + var_g_nse;
+            float w_neut_flat = clamp((3.5f * base_v - max(vr, vb)) / max(1e-12f, 1.5f * base_v), 0.0f, 1.0f);
+            float t_vg = m5b_sstep(1.8f * var_g_nse, 3.6f * var_g_nse, vg);
+            float w_neut = w_neut_flat + t_vg * (w_neut_edge - w_neut_flat);
             if (w_neut > 1e-5f) {
                 float c_lim = (0.08f * max(0.0f, mx3_y - mn3_y) + 0.75f * sig_wb[1]) * hl_mul;
                 float dcr_n = clamp(delta_wb[0] - delta_wb[1], -c_lim, c_lim);
@@ -4775,6 +5827,628 @@ kernel void k_c13_hot_map(
         wg_stats[wgi + 2] = s_r[0]; wg_stats[wgi + 3] = s_s[0]; wg_stats[wgi + 4] = s_c[0];
     }
 }
+
+struct PC_Gc2sFineInit {
+    int H1, W1, Hh, Wh;
+    float wb_r2_eta, wb_b2_eta, var_g_rel, var_gm_rel;
+    float cov_g_gm_rel, sqrt_fa_fb, tau_luma_hard, lum_barrier_inv2s2;
+    float sdelta_scale, hub1, hub2, rank_rel;
+};
+
+struct PC_Gc2sRestrict {
+    int lv, mode, ch, cw;
+    int ph, pw, c_off, p_off;
+    float open_thr, pad0, pad1, pad2;
+};
+
+struct PC_Gc2sDiffuse {
+    int ph, pw, src_off, dst_off;
+    int topo_off, pad0;
+    float lum_barrier_inv2s2, hub_thr;
+};
+
+struct PC_Gc2sProlong {
+    int lv, ch, cw, ph;
+    int pw, Hh, Wh, p_off;
+    int topo_p_off, c_off, n_1x;
+    float heal_dg;
+    float wb_r2_eta, wb_b2_eta, var_g_rel, var_gm_rel;
+    float cov_g_gm_rel, gamma_det, shrink_tau, rank_rel;
+};
+
+inline float gc2s_psd2x2_quad_inv(float s_rr, float s_rb, float s_bb, float rank_rel,
+                                  float ax, float ay, float bx, float by) {
+    float a = max(0.0f, s_rr);
+    float c = max(0.0f, s_bb);
+    float tr = a + c;
+    if (tr <= 1e-30f) return 0.0f;
+    float diff = a - c;
+    float disc = sqrt(diff * diff + 4.0f * s_rb * s_rb);
+    float lam1 = 0.5f * (tr + disc);
+    if (lam1 <= 1e-30f) return 0.0f;
+    float lam2 = max(0.0f, 0.5f * (tr - disc));
+    float u1x = 1.0f, u1y = 0.0f;
+    if (abs(s_rb) > 1e-12f * lam1) {
+        float rx = (a >= c) ? (0.5f * (diff + disc)) : s_rb;
+        float ry = (a >= c) ? s_rb : (0.5f * (-diff + disc));
+        float inv_n = 1.0f / sqrt(rx * rx + ry * ry);
+        u1x = rx * inv_n; u1y = ry * inv_n;
+    } else if (c > a) {
+        u1x = 0.0f; u1y = 1.0f;
+    }
+    float u2x = -u1y, u2y = u1x;
+    float q = ((u1x * ax + u1y * ay) * (u1x * bx + u1y * by)) / lam1;
+    if (lam2 > rank_rel * lam1) {
+        q += ((u2x * ax + u2y * ay) * (u2x * bx + u2y * by)) / lam2;
+    }
+    return q;
+}
+
+inline float3 gc2s_local_c00(int y1, int x1, int Hh, int Wh, device const float4* guide_half,
+                             float wb_r2_eta, float wb_b2_eta, float var_g_rel, float var_gm_rel, float cov_g_gm_rel) {
+    float br = 1.0f, bb = 1.0f, vloc = 0.0f;
+    if (Hh <= 1 && Wh <= 1) {
+        float4 g = guide_half[0];
+        br = g.y; bb = g.z; vloc = max(0.0f, g.w);
+    } else {
+        float yh = clamp((float(y1) + 0.5f) * 0.5f - 0.5f, 0.0f, float(max(0, Hh - 1)));
+        float xh = clamp((float(x1) + 0.5f) * 0.5f - 0.5f, 0.0f, float(max(0, Wh - 1)));
+        int r0 = min(int(floor(yh)), max(0, Hh - 2));
+        int r1 = min(r0 + 1, max(0, Hh - 1));
+        int c0 = min(int(floor(xh)), max(0, Wh - 2));
+        int c1 = min(c0 + 1, max(0, Wh - 1));
+        float fy = yh - float(r0), fx = xh - float(c0);
+        float4 g00 = guide_half[r0 * Wh + c0], g01 = guide_half[r0 * Wh + c1];
+        float4 g10 = guide_half[r1 * Wh + c0], g11 = guide_half[r1 * Wh + c1];
+        float4 gm = mix(mix(g00, g01, fx), mix(g10, g11, fx), fy);
+        br = gm.y; bb = gm.z; vloc = max(0.0f, gm.w);
+    }
+    float hr0 = br, hr1 = 1.0f - br;
+    float hb0 = bb, hb1 = 1.0f - bb;
+    float c_gg   = vloc * (hr0 * hb0 * var_g_rel + (hr0 * hb1 + hr1 * hb0) * cov_g_gm_rel + hr1 * hb1 * var_gm_rel);
+    float c_rr_g = vloc * (hr0 * hr0 * var_g_rel + 2.0f * hr0 * hr1 * cov_g_gm_rel + hr1 * hr1 * var_gm_rel);
+    float c_bb_g = vloc * (hb0 * hb0 * var_g_rel + 2.0f * hb0 * hb1 * cov_g_gm_rel + hb1 * hb1 * var_gm_rel);
+    return float3(vloc * wb_r2_eta + c_rr_g, c_gg, vloc * wb_b2_eta + c_bb_g);
+}
+
+inline float gc2s_eval_face(int y0, int x0, int y1, int x1, int n_1x,
+                            device const uint* dR_pilA, device const uint* dB_pilB,
+                            device const float* g0_1x, device const float4* guide_half,
+                            constant PC_Gc2sFineInit& pc) {
+    int i0 = y0 * pc.W1 + x0, i1 = y1 * pc.W1 + x1;
+    float dg = g0_1x[i0] - g0_1x[i1];
+    if (abs(dg) >= pc.tau_luma_hard) return 0.0f;
+    float2 krb = float2(as_type<half2>(as_type<uint>(pc.hub1)));
+    float3 c0 = gc2s_local_c00(y0, x0, pc.Hh, pc.Wh, guide_half, pc.wb_r2_eta, pc.wb_b2_eta, pc.var_g_rel, pc.var_gm_rel, pc.cov_g_gm_rel);
+    float3 c1 = gc2s_local_c00(y1, x1, pc.Hh, pc.Wh, guide_half, pc.wb_r2_eta, pc.wb_b2_eta, pc.var_g_rel, pc.var_gm_rel, pc.cov_g_gm_rel);
+    float3 sd = pc.sdelta_scale * 0.5f * (c0 + c1);
+    float dr0 = as_type<float>(dR_pilA[i0]), dr1 = as_type<float>(dR_pilA[i1]);
+    float db0 = as_type<float>(dB_pilB[i0]), db1 = as_type<float>(dB_pilB[i1]);
+    if (sd.x + sd.z <= 1e-30f) {
+        float dr = (dr0 - dr1) - krb.x * dg, db = (db0 - db1) - krb.y * dg;
+        return (dr * dr + db * db <= 1e-24f) ? 1.0f : 0.0f;
+    }
+    float wg = exp(-dg * dg * pc.lum_barrier_inv2s2);
+    if (pc.sqrt_fa_fb > 0.0f) {
+        uint ua0 = dR_pilA[n_1x + i0], ub0 = dB_pilB[n_1x + i0];
+        uint ua1 = dR_pilA[n_1x + i1], ub1 = dB_pilB[n_1x + i1];
+        bool ok_2f = ((ua0 & 0x7C00u) != 0x7C00u) && (((ua0 >> 16) & 0x7C00u) != 0x7C00u) &&
+                     ((ub0 & 0x7C00u) != 0x7C00u) && (((ub0 >> 16) & 0x7C00u) != 0x7C00u) &&
+                     ((ua1 & 0x7C00u) != 0x7C00u) && (((ua1 >> 16) & 0x7C00u) != 0x7C00u) &&
+                     ((ub1 & 0x7C00u) != 0x7C00u) && (((ub1 >> 16) & 0x7C00u) != 0x7C00u);
+        if (ok_2f) {
+            float2 pa0 = float2(as_type<half2>(ua0)), pb0 = float2(as_type<half2>(ub0));
+            float2 pa1 = float2(as_type<half2>(ua1)), pb1 = float2(as_type<half2>(ub1));
+            float2 da = (pa0 - pa1) - krb * dg, dbv = (pb0 - pb1) - krb * dg;
+            float T = pc.sqrt_fa_fb * gc2s_psd2x2_quad_inv(sd.x, sd.y, sd.z, pc.rank_rel, da.x, da.y, dbv.x, dbv.y);
+            if (T >= 4.6051702f) return 0.0f;
+            float ts = clamp((T - 1.5f) * (1.0f / (4.6051702f - 1.5f)), 0.0f, 1.0f);
+            return (1.0f - ts * ts * (3.0f - 2.0f * ts)) * wg;
+        }
+    }
+    float dr = (dr0 - dr1) - krb.x * dg, db = (db0 - db1) - krb.y * dg;
+    float q = 0.5f * gc2s_psd2x2_quad_inv(sd.x, sd.y, sd.z, pc.rank_rel, dr, db, dr, db);
+    if (q >= 5.2983174f) return 0.0f;
+    float ts = clamp((q - 1.8f) * (1.0f / (5.2983174f - 1.8f)), 0.0f, 1.0f);
+    return (1.0f - ts * ts * (3.0f - 2.0f * ts)) * wg;
+}
+
+kernel void k_gc2s_fine_init(
+    device const uint* dR_pilA [[buffer(0)]],
+    device const uint* dB_pilB [[buffer(1)]],
+    device const float* g0_1x [[buffer(2)]],
+    device const float4* guide_half [[buffer(3)]],
+    device uint* gc_fine_out [[buffer(4)]],
+    constant PC_Gc2sFineInit& pc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= pc.W1 || y >= pc.H1) return;
+    int n_1x = pc.H1 * pc.W1;
+    int i = y * pc.W1 + x;
+    float2 krb = float2(as_type<half2>(as_type<uint>(pc.hub1)));
+
+    float ce   = (x + 1 < pc.W1) ? gc2s_eval_face(y, x, y, x + 1, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc) : 0.0f;
+    float cs   = (y + 1 < pc.H1) ? gc2s_eval_face(y, x, y + 1, x, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc) : 0.0f;
+    float cw_f = (x - 1 >= 0)    ? gc2s_eval_face(y, x - 1, y, x, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc) : 0.0f;
+    float cn   = (y - 1 >= 0)    ? gc2s_eval_face(y - 1, x, y, x, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc) : 0.0f;
+    gc_fine_out[i] = as_type<uint>(half2(half(ce), half(cs)));
+
+    float3 c0 = gc2s_local_c00(y, x, pc.Hh, pc.Wh, guide_half, pc.wb_r2_eta, pc.wb_b2_eta, pc.var_g_rel, pc.var_gm_rel, pc.cov_g_gm_rel);
+    float3 sd = pc.sdelta_scale * c0;
+    float gi = g0_1x[i];
+    float dr0 = as_type<float>(dR_pilA[i]) - krb.x * gi, db0 = as_type<float>(dB_pilB[i]) - krb.y * gi;
+    float acc_w = 0.20f, acc_r = 0.20f * dr0, acc_b = 0.20f * db0;
+
+    if (sd.x + sd.z > 1e-30f) {
+        int nys[8] = {y, y, y + 1, y - 1, y - 1, y - 1, y + 1, y + 1};
+        int nxs[8] = {x + 1, x - 1, x, x, x - 1, x + 1, x - 1, x + 1};
+        float kws[8] = {0.125f * ce, 0.125f * cw_f, 0.125f * cs, 0.125f * cn, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (y - 1 >= 0 && x - 1 >= 0) {
+            float p1 = min(cw_f, gc2s_eval_face(y - 1, x - 1, y, x - 1, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            float p2 = min(cn,   gc2s_eval_face(y - 1, x - 1, y - 1, x, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            kws[4] = 0.075f * max(p1, p2);
+        }
+        if (y - 1 >= 0 && x + 1 < pc.W1) {
+            float p1 = min(ce, gc2s_eval_face(y - 1, x + 1, y, x + 1, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            float p2 = min(cn, gc2s_eval_face(y - 1, x, y - 1, x + 1, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            kws[5] = 0.075f * max(p1, p2);
+        }
+        if (y + 1 < pc.H1 && x - 1 >= 0) {
+            float p1 = min(cw_f, gc2s_eval_face(y, x - 1, y + 1, x - 1, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            float p2 = min(cs,   gc2s_eval_face(y + 1, x - 1, y + 1, x, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            kws[6] = 0.075f * max(p1, p2);
+        }
+        if (y + 1 < pc.H1 && x + 1 < pc.W1) {
+            float p1 = min(ce, gc2s_eval_face(y, x + 1, y + 1, x + 1, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            float p2 = min(cs, gc2s_eval_face(y + 1, x, y + 1, x + 1, n_1x, dR_pilA, dB_pilB, g0_1x, guide_half, pc));
+            kws[7] = 0.075f * max(p1, p2);
+        }
+        for (int k = 0; k < 8; ++k) {
+            if (kws[k] <= 0.0f || nys[k] < 0 || nys[k] >= pc.H1 || nxs[k] < 0 || nxs[k] >= pc.W1) continue;
+            int ni = nys[k] * pc.W1 + nxs[k];
+            float gn = g0_1x[ni];
+            float r_n = as_type<float>(dR_pilA[ni]) - krb.x * gn, b_n = as_type<float>(dB_pilB[ni]) - krb.y * gn;
+            float dr = r_n - dr0, db = b_n - db0;
+            float m2 = max(0.0f, gc2s_psd2x2_quad_inv(sd.x, sd.y, sd.z, pc.rank_rel, dr, db, dr, db));
+            float hub = (m2 > pc.hub2 * pc.hub2) ? (pc.hub2 / sqrt(m2)) : 1.0f;
+            float wn = kws[k] * hub;
+            acc_w += wn; acc_r += wn * r_n; acc_b += wn * b_n;
+        }
+    }
+    float iw = 1.0f / max(1e-20f, acc_w);
+    gc_fine_out[n_1x + i] = as_type<uint>(half2(half(acc_r * iw), half(acc_b * iw)));
+}
+
+kernel void k_gc2s_restrict(
+    device uint* gc_fine [[buffer(0)]],
+    device const float* g0_1x [[buffer(1)]],
+    device uint4* gc_cells [[buffer(2)]],
+    device uint* gc_topo [[buffer(3)]],
+    constant PC_Gc2sRestrict& pc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int px = int(gid.x), py = int(gid.y);
+    if (px >= pc.pw || py >= pc.ph) return;
+    int n_1x = pc.ch * pc.cw;
+
+    if (pc.mode == 0) {
+        float cdr[8], cdb[8], cw_a[8], cg_a[8], ex_dr[8], ex_db[8];
+        uint e_sub[4], s_sub[4];
+        for (int i = 0; i < 8; ++i) { cdr[i] = 0.0f; cdb[i] = 0.0f; cw_a[i] = 0.0f; cg_a[i] = 0.0f; }
+        for (int q = 0; q < 4; ++q) { e_sub[q] = 0u; s_sub[q] = 0u; }
+
+        for (int q = 0; q < 4; ++q) {
+            int cy = 2 * py + (q >> 1), cx = 2 * px + (q & 1);
+            if (cy >= pc.ch || cx >= pc.cw) continue;
+            int ci = cy * pc.cw + cx;
+            if (pc.lv == 0) {
+                float2 rb = float2(as_type<half2>(gc_fine[n_1x + ci]));
+                cdr[2 * q] = rb.x; cdb[2 * q] = rb.y; cw_a[2 * q] = 1.0f; cg_a[2 * q] = g0_1x[ci];
+                float2 es = float2(as_type<half2>(gc_fine[ci]));
+                e_sub[q] = (es.x > pc.open_thr) ? 1u : 0u;
+                s_sub[q] = (es.y > pc.open_thr) ? 1u : 0u;
+            } else {
+                uint4 u = gc_cells[pc.c_off + ci];
+                float2 rb0 = float2(as_type<half2>(u.x)), wg0 = float2(as_type<half2>(u.y));
+                float2 rb1 = float2(as_type<half2>(u.z)), wg1 = float2(as_type<half2>(u.w));
+                cdr[2 * q + 0] = rb0.x; cdb[2 * q + 0] = rb0.y; cw_a[2 * q + 0] = wg0.x; cg_a[2 * q + 0] = wg0.y;
+                cdr[2 * q + 1] = rb1.x; cdb[2 * q + 1] = rb1.y; cw_a[2 * q + 1] = wg1.x; cg_a[2 * q + 1] = wg1.y;
+                uint ct = gc_topo[pc.c_off + ci];
+                e_sub[q] = (ct >> 16) & 0xFu;
+                s_sub[q] = (ct >> 20) & 0xFu;
+            }
+        }
+
+        int dad[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        int qa_arr[4] = {0, 2, 0, 1}, qb_arr[4] = {1, 3, 2, 3};
+        uint m_arr[4] = {e_sub[0], e_sub[2], s_sub[0], s_sub[1]};
+        for (int p = 0; p < 4; ++p) {
+            for (int sa = 0; sa < 2; ++sa) {
+                for (int sb = 0; sb < 2; ++sb) {
+                    if ((m_arr[p] & (1u << uint(sa * 2 + sb))) != 0u) {
+                        int a = 2 * qa_arr[p] + sa, b = 2 * qb_arr[p] + sb;
+                        if (cw_a[a] > 0.0f && cw_a[b] > 0.0f) {
+                            int ra = a; while (dad[ra] != ra) ra = dad[ra];
+                            int rb = b; while (dad[rb] != rb) rb = dad[rb];
+                            if (ra != rb) dad[max(ra, rb)] = min(ra, rb);
+                        }
+                    }
+                }
+            }
+        }
+
+        int roots[8]; float comp_w[8], comp_dr[8], comp_db[8], comp_g[8];
+        int lane_comp[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        int n_comp = 0;
+        for (int i = 0; i < 8; ++i) {
+            ex_dr[i] = cdr[i]; ex_db[i] = cdb[i];
+            if (cw_a[i] <= 0.0f) continue;
+            int r = i; while (dad[r] != r) r = dad[r];
+            int ci = -1;
+            for (int k = 0; k < n_comp; ++k) if (roots[k] == r) { ci = k; break; }
+            if (ci < 0) {
+                ci = n_comp++;
+                roots[ci] = r; comp_w[ci] = 0.0f; comp_dr[ci] = 0.0f; comp_db[ci] = 0.0f; comp_g[ci] = 0.0f;
+            }
+            lane_comp[i] = ci;
+            comp_w[ci] += cw_a[i];
+            comp_dr[ci] += cw_a[i] * cdr[i];
+            comp_db[ci] += cw_a[i] * cdb[i];
+            comp_g[ci]  += cw_a[i] * cg_a[i];
+        }
+        for (int k = 0; k < n_comp; ++k) {
+            float iw = 1.0f / max(1e-20f, comp_w[k]);
+            comp_dr[k] *= iw; comp_db[k] *= iw; comp_g[k] *= iw;
+        }
+        int order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        for (int i = 0; i < n_comp; ++i) {
+            for (int j = i + 1; j < n_comp; ++j) {
+                int ci = order[i], cj = order[j];
+                if (comp_w[cj] > comp_w[ci] || (comp_w[cj] == comp_w[ci] && roots[cj] < roots[ci])) {
+                    order[i] = cj; order[j] = ci;
+                }
+            }
+        }
+        int comp_code[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int rk = 0; rk < n_comp; ++rk) comp_code[order[rk]] = (rk == 0) ? 1 : ((rk == 1) ? 2 : 3);
+
+        float2 prb0 = float2(0.0f), pwg0 = float2(0.0f), prb1 = float2(0.0f), pwg1 = float2(0.0f);
+        if (n_comp >= 1) { int c0 = order[0]; prb0 = float2(comp_dr[c0], comp_db[c0]); pwg0 = float2(0.25f * comp_w[c0], comp_g[c0]); }
+        if (n_comp >= 2) { int c1 = order[1]; prb1 = float2(comp_dr[c1], comp_db[c1]); pwg1 = float2(0.25f * comp_w[c1], comp_g[c1]); }
+        uint t16 = 0u;
+        for (int i = 0; i < 8; ++i) {
+            int ci = lane_comp[i];
+            uint cd = (ci >= 0) ? uint(comp_code[ci]) : 0u;
+            t16 |= (cd << uint(2 * i));
+            if (cd == 3u && ci >= 0) { ex_dr[i] = comp_dr[ci]; ex_db[i] = comp_db[ci]; }
+        }
+        int pi = pc.p_off + py * pc.pw + px;
+        gc_cells[pi] = uint4(as_type<uint>(half2(prb0)), as_type<uint>(half2(pwg0)),
+                             as_type<uint>(half2(prb1)), as_type<uint>(half2(pwg1)));
+        gc_topo[pi] = t16;
+
+        for (int q = 0; q < 4; ++q) {
+            int cy = 2 * py + (q >> 1), cx = 2 * px + (q & 1);
+            if (cy >= pc.ch || cx >= pc.cw) continue;
+            int ci = cy * pc.cw + cx;
+            if (pc.lv == 0) {
+                if (((t16 >> uint(4 * q)) & 3u) == 3u) {
+                    gc_fine[n_1x + ci] = as_type<uint>(half2(half(ex_dr[2 * q]), half(ex_db[2 * q])));
+                }
+            } else {
+                uint k0 = (t16 >> uint(4 * q + 0)) & 3u;
+                uint k1 = (t16 >> uint(4 * q + 2)) & 3u;
+                if (k0 == 3u || k1 == 3u) {
+                    uint4 u = gc_cells[pc.c_off + ci];
+                    if (k0 == 3u) u.x = as_type<uint>(half2(half(ex_dr[2 * q + 0]), half(ex_db[2 * q + 0])));
+                    if (k1 == 3u) u.z = as_type<uint>(half2(half(ex_dr[2 * q + 1]), half(ex_db[2 * q + 1])));
+                    gc_cells[pc.c_off + ci] = u;
+                }
+            }
+        }
+        return;
+    }
+
+    int pi = pc.p_off + py * pc.pw + px;
+    uint tp = gc_topo[pi] & 0xFFFFu;
+    uint emask = 0u, smask = 0u;
+    if (px + 1 < pc.pw) {
+        uint te = gc_topo[pi + 1] & 0xFFFFu;
+        for (int row = 0; row < 2; ++row) {
+            int cy = 2 * py + row, cx_l = 2 * px + 1, cx_r = 2 * px + 2;
+            if (cy >= pc.ch || cx_r >= pc.cw) continue;
+            int ci_l = cy * pc.cw + cx_l;
+            uint sub_e = (pc.lv == 0)
+                ? ((float2(as_type<half2>(gc_fine[ci_l])).x > pc.open_thr) ? 1u : 0u)
+                : ((gc_topo[pc.c_off + ci_l] >> 16) & 0xFu);
+            int q_l = row * 2 + 1, q_r = row * 2 + 0;
+            for (int sl = 0; sl < 2; ++sl) {
+                uint kl = (tp >> uint(2 * (2 * q_l + sl))) & 3u;
+                if (kl != 1u && kl != 2u) continue;
+                for (int sr = 0; sr < 2; ++sr) {
+                    if ((sub_e & (1u << uint(sl * 2 + sr))) == 0u) continue;
+                    uint kr = (te >> uint(2 * (2 * q_r + sr))) & 3u;
+                    if (kr == 1u || kr == 2u) emask |= (1u << ((kl - 1u) * 2u + (kr - 1u)));
+                }
+            }
+        }
+    }
+    if (py + 1 < pc.ph) {
+        uint ts = gc_topo[pi + pc.pw] & 0xFFFFu;
+        for (int col = 0; col < 2; ++col) {
+            int cx = 2 * px + col, cy_t = 2 * py + 1, cy_b = 2 * py + 2;
+            if (cx >= pc.cw || cy_b >= pc.ch) continue;
+            int ci_t = cy_t * pc.cw + cx;
+            uint sub_s = (pc.lv == 0)
+                ? ((float2(as_type<half2>(gc_fine[ci_t])).y > pc.open_thr) ? 1u : 0u)
+                : ((gc_topo[pc.c_off + ci_t] >> 20) & 0xFu);
+            int q_t = 2 + col, q_b = col;
+            for (int st_i = 0; st_i < 2; ++st_i) {
+                uint kt = (tp >> uint(2 * (2 * q_t + st_i))) & 3u;
+                if (kt != 1u && kt != 2u) continue;
+                for (int sb_i = 0; sb_i < 2; ++sb_i) {
+                    if ((sub_s & (1u << uint(st_i * 2 + sb_i))) == 0u) continue;
+                    uint kb = (ts >> uint(2 * (2 * q_b + sb_i))) & 3u;
+                    if (kb == 1u || kb == 2u) smask |= (1u << ((kt - 1u) * 2u + (kb - 1u)));
+                }
+            }
+        }
+    }
+    gc_topo[pi] = tp | (emask << 16) | (smask << 20);
+}
+
+kernel void k_gc2s_diffuse(
+    device const uint4* src_cells [[buffer(0)]],
+    device const uint* topo_buf [[buffer(1)]],
+    device uint4* dst_cells [[buffer(2)]],
+    constant PC_Gc2sDiffuse& pc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int px = int(gid.x), py = int(gid.y);
+    if (px >= pc.pw || py >= pc.ph) return;
+    int idx0 = py * pc.pw + px;
+    uint4 u0 = src_cells[pc.src_off + idx0];
+    float2 rb_s[2] = {float2(as_type<half2>(u0.x)), float2(as_type<half2>(u0.z))};
+    float2 wg_s[2] = {float2(as_type<half2>(u0.y)), float2(as_type<half2>(u0.w))};
+    float2 out_rb[2] = {rb_s[0], rb_s[1]};
+    uint t_self = topo_buf[pc.topo_off + idx0];
+
+    int nys[4] = {py, py, py + 1, py - 1};
+    int nxs[4] = {px + 1, px - 1, px, px};
+    bool firsts[4] = {true, false, true, false};
+    uint masks[4] = {
+        (px + 1 < pc.pw) ? ((t_self >> 16) & 0xFu) : 0u,
+        (px - 1 >= 0)    ? ((topo_buf[pc.topo_off + idx0 - 1] >> 16) & 0xFu) : 0u,
+        (py + 1 < pc.ph) ? ((t_self >> 20) & 0xFu) : 0u,
+        (py - 1 >= 0)    ? ((topo_buf[pc.topo_off + idx0 - pc.pw] >> 20) & 0xFu) : 0u
+    };
+
+    for (int s = 0; s < 2; ++s) {
+        if (wg_s[s].x <= 0.0f) continue;
+        float acc_w = wg_s[s].x;
+        float2 acc_rb = wg_s[s].x * rb_s[s];
+        for (int d = 0; d < 4; ++d) {
+            if (masks[d] == 0u || nys[d] < 0 || nys[d] >= pc.ph || nxs[d] < 0 || nxs[d] >= pc.pw) continue;
+            uint4 un = src_cells[pc.src_off + nys[d] * pc.pw + nxs[d]];
+            float2 nrb[2] = {float2(as_type<half2>(un.x)), float2(as_type<half2>(un.z))};
+            float2 nwg[2] = {float2(as_type<half2>(un.y)), float2(as_type<half2>(un.w))};
+            for (int ns = 0; ns < 2; ++ns) {
+                if (nwg[ns].x <= 0.0f) continue;
+                uint bit = firsts[d] ? (1u << uint(s * 2 + ns)) : (1u << uint(ns * 2 + s));
+                if ((masks[d] & bit) == 0u) continue;
+                float dg = nwg[ns].y - wg_s[s].y;
+                float wg = exp(-dg * dg * pc.lum_barrier_inv2s2);
+                float2 dd = nrb[ns] - rb_s[s];
+                float dmag = length(dd);
+                float hub = (dmag > pc.hub_thr && dmag > 1e-12f) ? (pc.hub_thr / dmag) : 1.0f;
+                float wn = 0.5f * nwg[ns].x * wg * hub;
+                acc_w += wn;
+                acc_rb += wn * nrb[ns];
+            }
+        }
+        out_rb[s] = acc_rb / max(1e-20f, acc_w);
+    }
+    dst_cells[pc.dst_off + idx0] = uint4(as_type<uint>(half2(out_rb[0])), u0.y,
+                                         as_type<uint>(half2(out_rb[1])), u0.w);
+}
+
+inline bool gc2s_fetch_open_h(int ry, int x_from, int dir_x, int s_from, int ph, int pw,
+                              int p_off, int topo_off, device const uint* p_cells_u32, device const uint* p_topo,
+                              thread float2& rb_out, thread int& s_out) {
+    int x_to = x_from + dir_x;
+    if (ry < 0 || ry >= ph || x_to < 0 || x_to >= pw) return false;
+    uint mask4 = (dir_x > 0) ? ((p_topo[topo_off + ry * pw + x_from] >> 16) & 0xFu)
+                             : ((p_topo[topo_off + ry * pw + x_to]   >> 16) & 0xFu);
+    int b = 4 * (p_off + ry * pw + x_to);
+    float2 nrb[2] = {float2(as_type<half2>(p_cells_u32[b + 0])), float2(as_type<half2>(p_cells_u32[b + 2]))};
+    float nw[2]   = {float2(as_type<half2>(p_cells_u32[b + 1])).x, float2(as_type<half2>(p_cells_u32[b + 3])).x};
+    float sw = 0.0f; float2 srb = float2(0.0f);
+    int best_s = -1; float best_w = -1.0f;
+    for (int ns = 0; ns < 2; ++ns) {
+        if (nw[ns] <= 0.0f) continue;
+        uint bit = (dir_x > 0) ? (1u << uint(s_from * 2 + ns)) : (1u << uint(ns * 2 + s_from));
+        if ((mask4 & bit) != 0u) {
+            sw += nw[ns]; srb += nw[ns] * nrb[ns];
+            if (nw[ns] > best_w) { best_w = nw[ns]; best_s = ns; }
+        }
+    }
+    if (sw <= 0.0f) return false;
+    rb_out = srb / sw; s_out = best_s;
+    return true;
+}
+
+inline bool gc2s_fetch_open_v(int y_from, int cx_p, int dir_y, int s_from, int ph, int pw,
+                              int p_off, int topo_off, device const uint* p_cells_u32, device const uint* p_topo,
+                              thread float2& rb_out, thread int& s_out) {
+    int y_to = y_from + dir_y;
+    if (cx_p < 0 || cx_p >= pw || y_to < 0 || y_to >= ph) return false;
+    uint mask4 = (dir_y > 0) ? ((p_topo[topo_off + y_from * pw + cx_p] >> 20) & 0xFu)
+                             : ((p_topo[topo_off + y_to   * pw + cx_p] >> 20) & 0xFu);
+    int b = 4 * (p_off + y_to * pw + cx_p);
+    float2 nrb[2] = {float2(as_type<half2>(p_cells_u32[b + 0])), float2(as_type<half2>(p_cells_u32[b + 2]))};
+    float nw[2]   = {float2(as_type<half2>(p_cells_u32[b + 1])).x, float2(as_type<half2>(p_cells_u32[b + 3])).x};
+    float sw = 0.0f; float2 srb = float2(0.0f);
+    int best_s = -1; float best_w = -1.0f;
+    for (int ns = 0; ns < 2; ++ns) {
+        if (nw[ns] <= 0.0f) continue;
+        uint bit = (dir_y > 0) ? (1u << uint(s_from * 2 + ns)) : (1u << uint(ns * 2 + s_from));
+        if ((mask4 & bit) != 0u) {
+            sw += nw[ns]; srb += nw[ns] * nrb[ns];
+            if (nw[ns] > best_w) { best_w = nw[ns]; best_s = ns; }
+        }
+    }
+    if (sw <= 0.0f) return false;
+    rb_out = srb / sw; s_out = best_s;
+    return true;
+}
+
+inline float2 gc2s_prolong_slot(int cy, int cx, int ph, int pw, int ps, int p_off, int topo_off,
+                                device const uint* p_cells_u32, device const uint* p_topo) {
+    int py = cy >> 1, px = cx >> 1;
+    int pb = 4 * (p_off + py * pw + px);
+    float2 prb = float2(as_type<half2>(p_cells_u32[pb + 2 * ps]));
+    float2 acc = 0.5625f * prb;
+    int sx = (cx & 1) ? 1 : -1;
+    int sy = (cy & 1) ? 1 : -1;
+    float2 hrb = float2(0.0f), vrb = float2(0.0f), drb = float2(0.0f);
+    int hs = -1, vs = -1, ds = -1;
+    bool ok_h = gc2s_fetch_open_h(py, px, sx, ps, ph, pw, p_off, topo_off, p_cells_u32, p_topo, hrb, hs);
+    bool ok_v = gc2s_fetch_open_v(py, px, sy, ps, ph, pw, p_off, topo_off, p_cells_u32, p_topo, vrb, vs);
+    acc += 0.1875f * (ok_h ? hrb : prb);
+    acc += 0.1875f * (ok_v ? vrb : prb);
+    bool ok_d = false;
+    if (ok_h && hs >= 0) ok_d = gc2s_fetch_open_v(py, px + sx, sy, hs, ph, pw, p_off, topo_off, p_cells_u32, p_topo, drb, ds);
+    if (!ok_d && ok_v && vs >= 0) ok_d = gc2s_fetch_open_h(py + sy, px, sx, vs, ph, pw, p_off, topo_off, p_cells_u32, p_topo, drb, ds);
+    acc += 0.0625f * (ok_d ? drb : prb);
+    return acc;
+}
+
+kernel void k_gc2s_prolong(
+    device const uint* p_cells_u32 [[buffer(0)]],
+    device const uint* p_topo [[buffer(1)]],
+    device const float4* guide_half [[buffer(2)]],
+    device uint* child_u32 [[buffer(3)]],
+    device float* out_dR [[buffer(4)]],
+    device float* out_dB [[buffer(5)]],
+    constant PC_Gc2sProlong& pc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int cx = int(gid.x), cy = int(gid.y);
+    if (cx >= pc.cw || cy >= pc.ch) return;
+    int py = cy >> 1, px = cx >> 1;
+    int q = ((cy & 1) * 2) + (cx & 1);
+    uint tp = p_topo[pc.topo_p_off + py * pc.pw + px];
+    int ci = cy * pc.cw + cx;
+
+    int H1_est = max(1, pc.Hh * 2), W1_est = max(1, pc.Wh * 2);
+    int y1_rep = min(H1_est - 1, cy << (pc.lv - 1));
+    int x1_rep = min(W1_est - 1, cx << (pc.lv - 1));
+    float3 c00 = gc2s_local_c00(y1_rep, x1_rep, pc.Hh, pc.Wh, guide_half,
+                                pc.wb_r2_eta, pc.wb_b2_eta, pc.var_g_rel, pc.var_gm_rel, pc.cov_g_gm_rel);
+
+    if (pc.lv == 1) {
+        float2 frb = float2(as_type<half2>(child_u32[pc.n_1x + ci]));
+        uint code = (tp >> uint(4 * q)) & 3u;
+        float2 orb = frb;
+        bool use_bg_slot0 = false;
+        if (pc.heal_dg >= 0 && code == 2u) {
+            int pb = 4 * (pc.p_off + py * pc.pw + px);
+            float2 pwg0 = float2(as_type<half2>(p_cells_u32[pb + 1]));
+            float2 pwg1 = float2(as_type<half2>(p_cells_u32[pb + 3]));
+            if (pwg1.y < 0.80 && pwg1.x <= 0.50 && abs(pwg1.y - pwg0.y) <= pc.heal_dg) {
+                    int tbase = pc.topo_p_off + py * pc.pw + px;
+                    bool open_e = (px + 1 < pc.pw) && (((tp >> 16) & 0xCu) != 0u);
+                    bool open_w = (px > 0) && (((p_topo[tbase - 1] >> 16) & 0xAu) != 0u);
+                    bool open_s = (py + 1 < pc.ph) && (((tp >> 20) & 0xCu) != 0u);
+                    bool open_n = (py > 0) && (((p_topo[tbase - pc.pw] >> 20) & 0xAu) != 0u);
+                    use_bg_slot0 = !(open_e || open_w || open_s || open_n);
+            }
+        }
+        if (code == 1u || code == 2u || use_bg_slot0) {
+            int ps = use_bg_slot0 ? 0 : int(code - 1u);
+            float tau_eff = use_bg_slot0 ? 6.0f : pc.shrink_tau;
+            float2 prb = gc2s_prolong_slot(cy, cx, pc.ph, pc.pw, ps, pc.p_off, pc.topo_p_off, p_cells_u32, p_topo);
+            float2 det = frb - prb;
+            float3 cd = pc.gamma_det * c00;
+            float q_amp = (cd.x + cd.z > 1e-30f)
+                ? sqrt(max(0.0f, gc2s_psd2x2_quad_inv(cd.x, cd.y, cd.z, pc.rank_rel, det.x, det.y, det.x, det.y)))
+                : 1e30f;
+            float gain = (q_amp > tau_eff) ? (1.0f - tau_eff / q_amp) : 0.0f;
+            orb = prb + gain * det;
+        }
+        out_dR[ci] = orb.x;
+        out_dB[ci] = orb.y;
+        return;
+    }
+
+    int cb = 4 * (pc.c_off + ci);
+    float2 crb[2] = {float2(as_type<half2>(child_u32[cb + 0])), float2(as_type<half2>(child_u32[cb + 2]))};
+    float2 cwg[2] = {float2(as_type<half2>(child_u32[cb + 1])), float2(as_type<half2>(child_u32[cb + 3]))};
+    for (int s = 0; s < 2; ++s) {
+        if (cwg[s].x <= 0.0f) continue;
+        uint code = (tp >> uint(2 * (2 * q + s))) & 3u;
+        bool heal_c3 = pc.heal_dg >= 0 && code == 3u && cwg[s].y < 0.80;
+        if (heal_c3) heal_c3 = abs(cwg[s].y - float2(as_type<half2>(p_cells_u32[4*(pc.p_off + py*pc.pw + px) + 1])).y) <= pc.heal_dg;
+        if (code == 1u || code == 2u || heal_c3) {
+            int ps = heal_c3 ? 0 : int(code - 1u);
+            float tau_eff = heal_c3 ? (1.35f * pc.shrink_tau) : pc.shrink_tau;
+            float2 prb = gc2s_prolong_slot(cy, cx, pc.ph, pc.pw, ps, pc.p_off, pc.topo_p_off, p_cells_u32, p_topo);
+            float2 det = crb[s] - prb;
+            float3 cd = (pc.gamma_det / max(0.125f, cwg[s].x)) * c00;
+            float q_amp = (cd.x + cd.z > 1e-30f)
+                ? sqrt(max(0.0f, gc2s_psd2x2_quad_inv(cd.x, cd.y, cd.z, pc.rank_rel, det.x, det.y, det.x, det.y)))
+                : 1e30f;
+            float gain = (q_amp > tau_eff) ? (1.0f - tau_eff / q_amp) : 0.0f;
+            crb[s] = prb + gain * det;
+        }
+    }
+    child_u32[cb + 0] = as_type<uint>(half2(crb[0]));
+    child_u32[cb + 2] = as_type<uint>(half2(crb[1]));
+}
+
+// The upper halves are immutable, exposure-disjoint R/B pilots. Only the native
+// output sample owned by this invocation is written.
+kernel void k_gc2s_resolve(device uint* ra [[buffer(0)]], device uint* bb [[buffer(1)]],
+        device const float* green [[buffer(2)]], device const float4* guide [[buffer(3)]],
+        constant PC_Gc2sFineInit& pc [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
+    int x=int(gid.x), y=int(gid.y), w=pc.W1, h=pc.H1;
+    if (x>=w || y>=h) return;
+    int i=y*w+x, n=w*h;
+    float2 krb=float2(as_type<half2>(as_type<uint>(pc.hub1)));
+    float2 out=float2(as_type<float>(ra[i]),as_type<float>(bb[i]))+krb*green[i];
+    if (pc.sqrt_fa_fb>0.0f) {
+        float2 a0=float2(as_type<half2>(ra[n+i])), b0=float2(as_type<half2>(bb[n+i]));
+        if (all(isfinite(a0)) && all(isfinite(b0))) {
+            float2 diff=0.5f*(a0+b0)-out, hd=0.5f*(a0-b0);
+            float2 agree=max(0.0f,1.0f-hd*hd/(diff*diff+1e-20f));
+            if (all(agree*diff==0.0f)) { ra[i]=as_type<uint>(out.x); bb[i]=as_type<uint>(out.y); return; }
+            float mass=0.0f, mass2=0.0f, gm=0.0f, g2=0.0f;
+            float2 ma=0.0f, mb=0.0f, cross_ab=0.0f, noise=0.0f;
+            for(int dy=-4;dy<=4;dy+=2) for(int dx=-4;dx<=4;dx+=2) {
+                int yy=y+dy, xx=x+dx;
+                if(yy<0 || yy>=h || xx<0 || xx>=w) continue;
+                int j=yy*w+xx;
+                float2 a=float2(as_type<half2>(ra[n+j])), b=float2(as_type<half2>(bb[n+j]));
+                if(!all(isfinite(a)) || !all(isfinite(b))) continue;
+                float wt=float((3-abs(dy/2))*(3-abs(dx/2))), dg=green[j]-green[i];
+                float2 da=a-a0, db=b-b0, hn=0.5f*(a-b);
+                mass+=wt; mass2+=wt*wt; gm+=wt*dg; g2+=wt*dg*dg;
+                ma+=wt*da; mb+=wt*db; cross_ab+=wt*da*db; noise+=wt*hn*hn;
+            }
+            if(mass>9.0f) {
+                float inv=1.0f/mass;
+                float vg=max(0.0f,g2*inv-(gm*inv)*(gm*inv));
+                float3 c00=gc2s_local_c00(y,x,pc.Hh,pc.Wh,guide,pc.wb_r2_eta,pc.wb_b2_eta,
+                    pc.var_g_rel,pc.var_gm_rel,pc.cov_g_gm_rel);
+                float2 vn=max(noise*inv,c00.xz*inv);
+                float2 signal=max(0.0f,cross_ab*inv-(ma*inv)*(mb*inv)-(2.0f*sqrt(mass2)*inv)*vn);
+                out+=signal/(signal+vn+vg+1e-20f)*agree*diff;
+            }
+        }
+    }
+    ra[i]=as_type<uint>(out.x); bb[i]=as_type<uint>(out.y);
+}
 )MSL";
 
 enum KernelId {
@@ -4827,6 +6501,11 @@ enum KernelId {
     K_C13_HP97,
     K_C13_SENSOR_RES,
     K_C13_HOT_MAP,
+    K_GC2S_FINE_INIT,
+    K_GC2S_RESTRICT,
+    K_GC2S_DIFFUSE,
+    K_GC2S_PROLONG,
+    K_GC2S_RESOLVE,
     K_COUNT
 };
 
@@ -4842,11 +6521,12 @@ static const char* kKernelNames[K_COUNT] = {
     "k_m5a_zero_u32", "k_m5a_scatter", "k_m5a_update", "k_m5a_jacobian",
     "k_m5b_fft64", "k_m5b_clamp",
     "k_c13_warp_rgb", "k_c13_scene", "k_c13_med_4ph", "k_c13_hp97",
-    "k_c13_sensor_res", "k_c13_hot_map"
+    "k_c13_sensor_res", "k_c13_hot_map",
+    "k_gc2s_fine_init", "k_gc2s_restrict", "k_gc2s_diffuse", "k_gc2s_prolong", "k_gc2s_resolve"
 };
 
 struct MetalContext {
-    static constexpr int kArenaSlots = 38;
+    static constexpr int kArenaSlots = 41;
     std::mutex mtx;
     std::mutex run_mtx;
     bool inited = false;
@@ -4857,14 +6537,28 @@ struct MetalContext {
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> pipes[K_COUNT] = {};
     id<MTLBuffer> stage45_arena[kArenaSlots] = {};
+    std::atomic<uint64_t> peak_alloc_bytes{0};
+
+    void record_arena_footprint(uint64_t extra_bytes = 0) noexcept {
+        uint64_t cur_sum = extra_bytes;
+        for (int i = 0; i < kArenaSlots; ++i) {
+            if (stage45_arena[i]) cur_sum += static_cast<uint64_t>(stage45_arena[i].length);
+        }
+        uint64_t prev = peak_alloc_bytes.load(std::memory_order_relaxed);
+        while (cur_sum > prev && !peak_alloc_bytes.compare_exchange_weak(prev, cur_sum, std::memory_order_relaxed)) {}
+    }
 
     id<MTLBuffer> acquire_buf(int slot, size_t bytes) {
         const size_t req = std::max<size_t>(16, bytes);
         id<MTLBuffer> cur = stage45_arena[slot];
-        if (cur && cur.length >= req) return cur;
+        if (cur && cur.length >= req) {
+            record_arena_footprint();
+            return cur;
+        }
         stage45_arena[slot] = nil;
         id<MTLBuffer> nb = [dev newBufferWithLength:req options:MTLResourceStorageModeShared];
         stage45_arena[slot] = nb;
+        record_arena_footprint();
         return nb;
     }
 
@@ -5161,7 +6855,8 @@ static bool run_stage45_gpu_full(Stage45GpuJob& job) {
                               job.is_xtrans ? 1 : 0, cfa_w[0], cfa_w[1], cfa_w[2],
                               (float)job.pg_sig0_sq, (float)job.pg_gain, job.wb_r, job.wb_b,
                               job.lca_r_k1, job.lca_r_k2, job.lca_b_k1, job.lca_b_k2,
-                              odry, odrx, odby, odbx, job.full_H1, job.full_W1, job.origin_y, job.origin_x,
+                              odry, odrx, odby, odbx,
+                              job.eff_opt_full_H1(), job.eff_opt_full_W1(), job.eff_opt_origin_y(), job.eff_opt_origin_x(),
                               job.q_chroma_var, job.q_nlt_s0, job.q_nlt_s1, job.q_nlt_s2};
             enc_2d(enc, K_CHROMA_ACCUM, {b_frame[s], b_flow_mw[s], b_icov, b_plane0, b_canc, b_plane1}, &pc, sizeof(pc), W1, H1);
             if (n == job.N - 1) {
@@ -5353,9 +7048,10 @@ static bool run_stage45_gpu_full(Stage45GpuJob& job) {
                 if (job.glint_desat) {
                     PC_Gauss1D g25h = make_gauss_pc(H1, W1, 0, 2.5f);
                     PC_Gauss1D g25v = make_gauss_pc(H1, W1, 1, 2.5f);
+                    PC_GlintDesat pcgd{H1, W1, 1.0f / std::max(1e-4f, job.wb_r), 1.0f / std::max(1e-4f, job.wb_b)};
                     enc_2d(enc, K_GAUSS_1D, {b_gquad, b_tmpR}, &g25h, sizeof(g25h), W1, H1);
                     enc_2d(enc, K_GAUSS_1D, {b_tmpR, b_tmpB}, &g25v, sizeof(g25v), W1, H1);
-                    enc_2d(enc, K_GLINT_DESAT, {b_gquad, b_tmpB, b_dR, b_dB}, &pcs1, sizeof(pcs1), W1, H1);
+                    enc_2d(enc, K_GLINT_DESAT, {b_gquad, b_tmpB, b_dR, b_dB}, &pcgd, sizeof(pcgd), W1, H1);
                 }
 
                 float chroma_sig = gpu_stage5_chroma_sigma(job, eta_eff, mean_g_pos);
@@ -5519,7 +7215,6 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         const int eta_shift = (out_scale == 2) ? 3 : 2;
         const int inv_out_s = (out_scale == 2) ? 1 : 0;
         const int full_H1 = (job.full_H1 > 0) ? job.full_H1 : H1;
-        const int full_W1 = (job.full_W1 > 0) ? job.full_W1 : W1;
         const size_t n_half = size_t(Hh) * Wh;
         const size_t n_1x   = size_t(H1) * W1;
         const size_t n_out  = size_t(H_out) * W_out;
@@ -5542,6 +7237,8 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         auto t_s4 = std::chrono::steady_clock::now();
         job.out_device_label = "Metal (" + ctx.dev_name + ")";
 
+        const bool use_gc2s = (job.chroma_pyr_levels >= 5);
+        const bool emit_fold_pilots = use_gc2s && (job.N >= 2);
         const size_t guides_elems = size_t(4 + 3 * job.N) + 2 * std::max<size_t>(1, peak_half);
         id<MTLBuffer> b_green0     = ctx.acquire_buf(0,  peak_out * sizeof(float));
         id<MTLBuffer> b_fcomp_eta  = ctx.acquire_buf(3,  fcomp_eta_bytes);
@@ -5552,8 +7249,8 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         id<MTLBuffer> b_canc       = ctx.acquire_buf(8,  peak_1x * sizeof(float));
         id<MTLBuffer> b_g0ha       = ctx.acquire_buf(9,  peak_1x * sizeof(float));
         id<MTLBuffer> b_boost      = ctx.acquire_buf(10, std::max<size_t>(1, peak_half) * sizeof(float));
-        id<MTLBuffer> b_dR         = ctx.acquire_buf(11, peak_1x * sizeof(float));
-        id<MTLBuffer> b_dB         = ctx.acquire_buf(12, peak_1x * sizeof(float));
+        id<MTLBuffer> b_dR         = ctx.acquire_buf(11, (emit_fold_pilots ? 2 : 1) * peak_1x * sizeof(float));
+        id<MTLBuffer> b_dB         = ctx.acquire_buf(12, (emit_fold_pilots ? 2 : 1) * peak_1x * sizeof(float));
 
         if (!b_green0 || !b_fcomp_eta || !b_frames_all || !b_flows_all ||
             !b_guides || !b_icov || !b_canc || !b_g0ha || !b_boost || !b_dR || !b_dB) {
@@ -5690,10 +7387,10 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
             id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-            PC_V3Chroma pcc{H1, W1, Hh, Wh, job.N, out_scale, full_H1, full_W1,
-                            job.origin_y, job.origin_x, is_bayer ? 1 : 0, job.is_xtrans ? 1 : 0,
+            PC_V3Chroma pcc{H1, W1, Hh, Wh, job.N, out_scale, job.eff_opt_full_H1(), job.eff_opt_full_W1(),
+                            job.eff_opt_origin_y(), job.eff_opt_origin_x(), is_bayer ? 1 : 0, job.is_xtrans ? 1 : 0,
                             job.is_virtual_nd ? 1 : 0, is_aeb ? 1 : 0, any_rob ? 1 : 0, job.is_astro ? 1 : 0,
-                            cfa_w[0], cfa_w[1], cfa_w[2]};
+                            cfa_w[0], cfa_w[1], cfa_w[2], emit_fold_pilots ? 1 : 0};
             enc_2d(enc, K_V3_CHROMA, {b_frames_all, b_flows_all, b_guides, b_green0, b_dR, b_dB}, &pcc, sizeof(pcc), W1, H1);
 
             [enc endEncoding];
@@ -5707,13 +7404,20 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         }
         b_frames_all = nil;
         b_flows_all = nil;
+        if (job.low_mem_arena) {
+            ctx.stage45_arena[1] = nil;
+            ctx.stage45_arena[2] = nil;
+        }
         cost_mark(2);
 
         const double dt_s4 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s4).count();
         if (job.on_stage4_done) job.on_stage4_done(eta_eff, dt_s4, job.out_device_label);
 
-        id<MTLBuffer> b_z    = ctx.acquire_buf(1, peak_out * sizeof(float));
-        id<MTLBuffer> b_den  = ctx.acquire_buf(2, peak_out * sizeof(float));
+        const auto gc2s_lay = heraw_gc2s::Gc2sLayout::make(H1, W1);
+        const size_t slot1_req = std::max(peak_out * sizeof(float), use_gc2s ? (2 * peak_1x * sizeof(uint32_t)) : size_t(0));
+        const size_t slot2_req = std::max(peak_out * sizeof(float), use_gc2s ? std::max(gc2s_lay.coarse_cells_bytes, 2 * peak_1x * sizeof(float)) : size_t(0));
+        id<MTLBuffer> b_z    = ctx.acquire_buf(1, slot1_req);
+        id<MTLBuffer> b_den  = ctx.acquire_buf(2, slot2_req);
         id<MTLBuffer> b_outR = ctx.acquire_buf(37, peak_out * sizeof(float));
         if (!b_z || !b_den || !b_outR) {
             job.out_err = "Metal V3 Stage 5 output buffer allocation failed";
@@ -5745,7 +7449,7 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
             }
         }
 
-        const bool has_luma_noise = (sig2 + gain * std::max(0.0, j5.global_mean_g)) > 1e-16;
+        const bool has_luma_noise = (sig2 + gain * std::max(0.0, j5.global_mean_g)) > 1e-20;
         if (job.denoise_strength > 1e-4f && has_luma_noise) {
             const int full_H_out = full_H1 * out_scale;
             const int origin_out_y = job.origin_y * out_scale;
@@ -5811,10 +7515,8 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         }
         b_boost = nil;
 
-        const bool is_subtile = (job.direct_stitch_rgb2x != nullptr || job.origin_y != 0 || job.origin_x != 0 ||
-                                 H1 != full_H1 || W1 != full_W1);
         double mean_g = 0.0;
-        if (is_subtile && job.global_mean_g >= 0.0) {
+        if (job.global_mean_g >= 0.0) {
             mean_g = job.global_mean_g;
         } else {
             const float* pg = (const float*)[b_green0 contents];
@@ -5832,36 +7534,64 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         id<MTLBuffer> b_outB = b_den;
 
         {
-            const bool run_chroma = (job.chroma_denoise > 1e-4f && sigma_c_base > 1e-7f);
+            const bool run_chroma = (job.chroma_denoise > 1e-4f && sigma_c_base > 1e-9f);
             id<MTLBuffer> b_mR = nil, b_mB = nil;
+            id<MTLBuffer> b_drb_in = nil, b_drb_out = nil, b_cov_lut = nil;
+            id<MTLBuffer> b_gc_topo = nil;
             id<MTLBuffer> b_gpyr[4] = {};
             id<MTLBuffer> b_rlap[4] = {}, b_blap[4] = {};
             id<MTLBuffer> b_r_aux[4] = {}, b_b_aux[4] = {};
             int lh[4] = {H1, 0, 0, 0}, lw[4] = {W1, 0, 0, 0};
+            float host_cov_lut[v3_host::kStage5bCovTableFloats] = {};
 
             if (run_chroma) {
-                b_mR = ctx.acquire_buf(14, peak_1x * sizeof(float));
-                b_mB = ctx.acquire_buf(15, peak_1x * sizeof(float));
+                b_mR = ctx.acquire_buf(14, std::max(peak_1x * sizeof(float), std::max<size_t>(1, peak_half) * sizeof(float) * 4));
+                b_mB = ctx.acquire_buf(15, std::max(peak_1x * sizeof(float), use_gc2s ? gc2s_lay.coarse_ping_bytes : size_t(0)));
+                b_cov_lut = ctx.acquire_buf(40, v3_host::kStage5bCovTableFloats * sizeof(float));
                 b_gpyr[0] = (out_scale == 2) ? ctx.acquire_buf(17, peak_1x * sizeof(float)) : b_green0;
-                for (int lv = 0; lv < 4; ++lv) {
-                    if (lv > 0) {
-                        lh[lv] = std::max(1, (lh[lv - 1] + 1) / 2);
-                        lw[lv] = std::max(1, (lw[lv - 1] + 1) / 2);
-                    }
-                    const size_t sz_lv = std::max<size_t>(size_t(lh[lv]) * lw[lv], peak_1x >> (2 * lv));
-                    if (lv > 0) b_gpyr[lv] = ctx.acquire_buf(17 + lv, sz_lv * sizeof(float));
-                    b_rlap[lv]  = ctx.acquire_buf(21 + lv, sz_lv * sizeof(float));
-                    b_blap[lv]  = ctx.acquire_buf(25 + lv, sz_lv * sizeof(float));
-                    b_r_aux[lv] = ctx.acquire_buf(29 + lv, sz_lv * sizeof(float));
-                    b_b_aux[lv] = ctx.acquire_buf(33 + lv, sz_lv * sizeof(float));
-                    if (!b_gpyr[lv] || !b_rlap[lv] || !b_blap[lv] || !b_r_aux[lv] || !b_b_aux[lv]) {
-                        job.out_err = "Metal V3 chroma pyramid allocation failed";
+                if (!b_mR || !b_mB || !b_cov_lut || !b_gpyr[0]) {
+                    job.out_err = "Metal V3 chroma base allocation failed";
+                    return false;
+                }
+                v3_host::build_v3_stage5b_cov_table(job, eta_eff, host_cov_lut);
+                if (!emit_fold_pilots) host_cov_lut[434] = 0.0f;
+                std::memcpy([b_cov_lut contents], host_cov_lut, sizeof(host_cov_lut));
+
+                if (use_gc2s) {
+                    b_gc_topo = ctx.acquire_buf(21, gc2s_lay.coarse_topo_bytes);
+                    if (!b_gc_topo) {
+                        job.out_err = "Metal V3 GC2S topology allocation failed";
                         return false;
                     }
-                }
-                if (!b_mR || !b_mB) {
-                    job.out_err = "Metal V3 chroma median allocation failed";
-                    return false;
+                    job.out_gc2s_logical_bytes = gc2s_lay.total_gc2s_bytes;
+                    const size_t extra1 = (slot1_req > peak_out * sizeof(float)) ? (slot1_req - peak_out * sizeof(float)) : 0;
+                    const size_t extra2 = (slot2_req > peak_out * sizeof(float)) ? (slot2_req - peak_out * sizeof(float)) : 0;
+                    const size_t extra_mb = (gc2s_lay.coarse_ping_bytes > peak_1x * sizeof(float))
+                        ? (gc2s_lay.coarse_ping_bytes - peak_1x * sizeof(float)) : 0;
+                    job.out_gc2s_net_new_bytes = gc2s_lay.coarse_topo_bytes + extra1 + extra2 + extra_mb;
+                } else {
+                    b_drb_in = ctx.acquire_buf(38, 2 * peak_1x * sizeof(float));
+                    b_drb_out = ctx.acquire_buf(39, 2 * peak_1x * sizeof(float));
+                    for (int lv = 0; lv < 4; ++lv) {
+                        if (lv > 0) {
+                            lh[lv] = std::max(1, (lh[lv - 1] + 1) / 2);
+                            lw[lv] = std::max(1, (lw[lv - 1] + 1) / 2);
+                        }
+                        const size_t sz_lv = std::max<size_t>(size_t(lh[lv]) * lw[lv], peak_1x >> (2 * lv));
+                        if (lv > 0) b_gpyr[lv] = ctx.acquire_buf(17 + lv, sz_lv * sizeof(float));
+                        b_rlap[lv]  = ctx.acquire_buf(21 + lv, sz_lv * sizeof(float));
+                        b_blap[lv]  = ctx.acquire_buf(25 + lv, sz_lv * sizeof(float));
+                        b_r_aux[lv] = ctx.acquire_buf(29 + lv, sz_lv * sizeof(float));
+                        b_b_aux[lv] = ctx.acquire_buf(33 + lv, sz_lv * sizeof(float));
+                        if (!b_gpyr[lv] || !b_rlap[lv] || !b_blap[lv] || !b_r_aux[lv] || !b_b_aux[lv]) {
+                            job.out_err = "Metal V3 chroma pyramid allocation failed";
+                            return false;
+                        }
+                    }
+                    if (!b_drb_in || !b_drb_out) {
+                        job.out_err = "Metal V3 chroma median/cov allocation failed";
+                        return false;
+                    }
                 }
             }
 
@@ -5874,72 +7604,186 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
                     enc_2d(enc, K_V3_UP2_LAP, {b_green0, b_green0, b_gpyr[0]}, &pcext, sizeof(pcext), W1, H1);
                 }
 
-                PC_Size2D pcs1{H1, W1};
-                PC_V3ImpClamp pcic{H1, W1, 4.0f * sigma_c_base + 0.002f, 0.0f};
+                PC_V3ImpClamp pcic{H1, W1, 4.0f * sigma_c_base + 0.01f * float(std::max(1e-7, mean_g)), 0.0f};
                 enc_2d(enc, K_V3_IMPULSE_CLAMP, {b_dR, b_dB, b_mR, b_mB}, &pcic, sizeof(pcic), W1, H1);
-                std::swap(b_dR, b_mR);
-                std::swap(b_dB, b_mB);
+                if (emit_fold_pilots) {
+                    PC_V3Up2Lap pccpy{H1, W1, H1, W1, 7};
+                    enc_2d(enc, K_V3_UP2_LAP, {b_mR, b_mR, b_dR}, &pccpy, sizeof(pccpy), W1, H1);
+                    enc_2d(enc, K_V3_UP2_LAP, {b_mB, b_mB, b_dB}, &pccpy, sizeof(pccpy), W1, H1);
+                } else {
+                    std::swap(b_dR, b_mR);
+                    std::swap(b_dB, b_mB);
+                }
 
                 if (job.glint_desat) {
                     PC_Gauss1D g2h = make_gauss_pc(H1, W1, 0, 2.0f);
                     PC_Gauss1D g2v = make_gauss_pc(H1, W1, 1, 2.0f);
+                    PC_GlintDesat pcgd{H1, W1, 1.0f / std::max(1e-4f, job.wb_r), 1.0f / std::max(1e-4f, job.wb_b)};
                     enc_2d(enc, K_GAUSS_1D, {b_gpyr[0], b_mR}, &g2h, sizeof(g2h), W1, H1);
                     enc_2d(enc, K_GAUSS_1D, {b_mR, b_mB}, &g2v, sizeof(g2v), W1, H1);
-                    enc_2d(enc, K_GLINT_DESAT, {b_gpyr[0], b_mB, b_dR, b_dB}, &pcs1, sizeof(pcs1), W1, H1);
+                    enc_2d(enc, K_GLINT_DESAT, {b_gpyr[0], b_mB, b_dR, b_dB}, &pcgd, sizeof(pcgd), W1, H1);
                 }
 
-                id<MTLBuffer> r_cur = b_dR;
-                id<MTLBuffer> b_cur = b_dB;
-                for (int lv = 0; lv < 3; ++lv) {
-                    PC_V3Down2 pcd{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1]};
-                    enc_2d(enc, K_V3_DOWN2, {b_gpyr[lv], b_gpyr[lv + 1]}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+                // Populate half-resolution float4 guide buffer in b_mR ({g_mean, beta_r, beta_b, var_scale})
+                const int cov_off_g = 4 + 3 * job.N;
+                const int anc_off_g = cov_off_g + Hh * Wh;
+                PC_V3Up2Lap pcgh{Hh, Wh, cov_off_g, anc_off_g, 6};
+                enc_2d(enc, K_V3_UP2_LAP, {b_guides, b_cov_lut, b_mR}, &pcgh, sizeof(pcgh), Wh, Hh);
 
-                    id<MTLBuffer> r_next = (lv < 2) ? b_r_aux[lv + 1] : b_rlap[3];
-                    id<MTLBuffer> b_next = (lv < 2) ? b_b_aux[lv + 1] : b_blap[3];
-                    enc_2d(enc, K_V3_DOWN2, {r_cur, r_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
-                    enc_2d(enc, K_V3_DOWN2, {b_cur, b_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+                heraw_gpu::ensure_v3_global_chroma_stats(job);
+                const float edge_base = heraw_gpu::compute_v3_gc2s_edge_base(job, mean_g, sigma_c_base);
 
-                    PC_V3Up2Lap pclap{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 0};
-                    enc_2d(enc, K_V3_UP2_LAP, {r_cur, r_next, b_rlap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
-                    enc_2d(enc, K_V3_UP2_LAP, {b_cur, b_next, b_blap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
-                    r_cur = r_next;
-                    b_cur = b_next;
-                }
+                if (use_gc2s) {
+                    id<MTLBuffer> b_gc_fine  = b_z;   // reuses Stage 5A slot 1
+                    id<MTLBuffer> b_gc_cells = b_den; // reuses Stage 5A slot 2 (before K_V3_ASSEMBLE_RGB writes b_outB)
+                    id<MTLBuffer> b_gc_ping  = b_mB;  // reuses slot 15
 
-                const float edge_base = (job.global_edge_p80 >= 0.0f)
-                    ? std::max(job.is_astro ? 0.14f : 3.0f * std::max(1e-4f, 0.5f * sigma_c_base),
-                               2.2f * job.global_edge_p80 + 0.006f)
-                    : std::max(0.015f, 4.0f * sigma_c_base);
+                    const uint32_t krb_packed = heraw_gc2s::pack_f16x2(job.global_kr_neutral, job.global_kb_neutral);
+                    float kr_q = 0.0f, kb_q = 0.0f;
+                    heraw_gc2s::unpack_f16x2(krb_packed, kr_q, kb_q);
 
-                for (int lv = 3; lv >= 0; --lv) {
-                    if (lh[lv] >= 2 && lw[lv] >= 2) {
-                        const float sig_lv = sigma_c_base * std::pow(0.55f, float(lv)) * 0.85f;
-                        const float edge_lv = std::max(1e-4f, edge_base * std::pow(0.85f, float(lv)));
-                        const float thr_z = (lv < 3) ? (1.25f * sig_lv) : 0.0f;
-                        PC_V3OddHuber pcoh{lh[lv], lw[lv], std::max(1e-6f, 2.2f * sig_lv),
-                                           1.0f / (2.0f * edge_lv * edge_lv), thr_z};
-                        enc_2d(enc, K_V3_ODD_HUBER, {b_rlap[lv], b_gpyr[lv], b_r_aux[lv]}, &pcoh, sizeof(pcoh), lw[lv], lh[lv]);
-                        enc_2d(enc, K_V3_ODD_HUBER, {b_blap[lv], b_gpyr[lv], b_b_aux[lv]}, &pcoh, sizeof(pcoh), lw[lv], lh[lv]);
-                    } else {
-                        b_r_aux[lv] = b_rlap[lv];
-                        b_b_aux[lv] = b_blap[lv];
+                    PC_Gc2sFineInit pcfi{};
+                    pcfi.H1 = H1; pcfi.W1 = W1; pcfi.Hh = Hh; pcfi.Wh = Wh;
+                    pcfi.wb_r2_eta    = host_cov_lut[436 + 0];
+                    pcfi.wb_b2_eta    = host_cov_lut[436 + 1];
+                    pcfi.var_g_rel    = host_cov_lut[436 + 2];
+                    pcfi.var_gm_rel   = host_cov_lut[436 + 3];
+                    pcfi.cov_g_gm_rel = host_cov_lut[436 + 4];
+                    pcfi.sqrt_fa_fb   = host_cov_lut[434];
+                    pcfi.tau_luma_hard = 1.65f * edge_base;
+                    pcfi.lum_barrier_inv2s2 = 1.0f / std::max(1e-12f, 2.0f * edge_base * edge_base);
+                    pcfi.sdelta_scale = 1.25f;
+                    pcfi.hub1 = heraw_gc2s::u32_as_f32(krb_packed);
+                    pcfi.hub2 = 2.448f;
+                    pcfi.rank_rel = 1.0e-6f;
+                    enc_2d(enc, K_GC2S_FINE_INIT, {b_dR, b_dB, b_gpyr[0], b_mR, b_gc_fine}, &pcfi, sizeof(pcfi), W1, H1);
+
+                    for (int lv = 0; lv < heraw_gc2s::kGc2sLevels; ++lv) {
+                        const int ch = gc2s_lay.lh[lv], cw = gc2s_lay.lw[lv];
+                        const int ph = gc2s_lay.lh[lv + 1], pw = gc2s_lay.lw[lv + 1];
+                        const int c_off = (lv > 0) ? int(gc2s_lay.c_off[lv]) : 0;
+                        const int p_off = int(gc2s_lay.c_off[lv + 1]);
+                        PC_Gc2sRestrict pcr0{lv, 0, ch, cw, ph, pw, c_off, p_off, 0.25f, 0.0f, 0.0f, 0.0f};
+                        enc_2d(enc, K_GC2S_RESTRICT, {b_gc_fine, b_gpyr[0], b_gc_cells, b_gc_topo}, &pcr0, sizeof(pcr0), pw, ph);
+                        PC_Gc2sRestrict pcr1{lv, 1, ch, cw, ph, pw, c_off, p_off, 0.25f, 0.0f, 0.0f, 0.0f};
+                        enc_2d(enc, K_GC2S_RESTRICT, {b_gc_fine, b_gpyr[0], b_gc_cells, b_gc_topo}, &pcr1, sizeof(pcr1), pw, ph);
                     }
-                }
 
-                id<MTLBuffer> r_rec = b_r_aux[3];
-                id<MTLBuffer> b_rec = b_b_aux[3];
-                for (int lv = 2; lv >= 0; --lv) {
-                    id<MTLBuffer> dst_r = (lv == 0) ? b_dR : b_rlap[lv];
-                    id<MTLBuffer> dst_b = (lv == 0) ? b_dB : b_blap[lv];
-                    PC_V3Up2Lap pcrec{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 1};
-                    enc_2d(enc, K_V3_UP2_LAP, {b_r_aux[lv], r_rec, dst_r}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
-                    enc_2d(enc, K_V3_UP2_LAP, {b_b_aux[lv], b_rec, dst_b}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
-                    r_rec = dst_r;
-                    b_rec = dst_b;
+                    for (int lv = heraw_gc2s::kGc2sLevels; lv >= 1; --lv) {
+                        const int ph = gc2s_lay.lh[lv], pw = gc2s_lay.lw[lv];
+                        const int ch = gc2s_lay.lh[lv - 1], cw = gc2s_lay.lw[lv - 1];
+                        const int p_off = int(gc2s_lay.c_off[lv]);
+                        const int c_off = (lv >= 2) ? int(gc2s_lay.c_off[lv - 1]) : 0;
+                        const float edge_lv = std::max(1e-6f, edge_base * std::pow(0.85f, float(lv)));
+                        const float lum_inv = 1.0f / std::max(1e-12f, 2.0f * edge_lv * edge_lv);
+                        const float hub_thr = 2.2f * sigma_c_base * std::sqrt(3.2f / float(1 << (2 * lv)));
+
+                        id<MTLBuffer> p_src_buf = nil;
+                        int p_src_off = 0;
+                        const int n_diff = (lv == heraw_gc2s::kGc2sLevels) ? 2 : 1;
+                        if ((n_diff & 1) == 0) {
+                            for (int dp = 0; dp < n_diff; dp += 2) {
+                                PC_Gc2sDiffuse pcd0{ph, pw, p_off, 0, p_off, 0, lum_inv, hub_thr};
+                                enc_2d(enc, K_GC2S_DIFFUSE, {b_gc_cells, b_gc_topo, b_gc_ping}, &pcd0, sizeof(pcd0), pw, ph);
+                                PC_Gc2sDiffuse pcd1{ph, pw, 0, p_off, p_off, 0, lum_inv, hub_thr};
+                                enc_2d(enc, K_GC2S_DIFFUSE, {b_gc_ping, b_gc_topo, b_gc_cells}, &pcd1, sizeof(pcd1), pw, ph);
+                            }
+                            p_src_buf = b_gc_cells;
+                            p_src_off = p_off;
+                        } else {
+                            PC_Gc2sDiffuse pcd0{ph, pw, p_off, 0, p_off, 0, lum_inv, hub_thr};
+                            enc_2d(enc, K_GC2S_DIFFUSE, {b_gc_cells, b_gc_topo, b_gc_ping}, &pcd0, sizeof(pcd0), pw, ph);
+                            p_src_buf = b_gc_ping;
+                            p_src_off = 0;
+                        }
+
+                        PC_Gc2sProlong pcpr{};
+                        pcpr.lv = lv; pcpr.ch = ch; pcpr.cw = cw; pcpr.ph = ph;
+                        pcpr.pw = pw; pcpr.Hh = Hh; pcpr.Wh = Wh; pcpr.p_off = p_src_off;
+                        pcpr.topo_p_off = p_off; pcpr.c_off = c_off; pcpr.n_1x = int(n_1x);
+                        pcpr.heal_dg = job.is_astro ? -1.0f : 1.65f * edge_lv;
+                        pcpr.wb_r2_eta    = host_cov_lut[436 + 0];
+                        pcpr.wb_b2_eta    = host_cov_lut[436 + 1];
+                        pcpr.var_g_rel    = host_cov_lut[436 + 2];
+                        pcpr.var_gm_rel   = host_cov_lut[436 + 3];
+                        pcpr.cov_g_gm_rel = host_cov_lut[436 + 4];
+                        pcpr.gamma_det    = heraw_gc2s::kGc2sGammaDet[size_t(lv)];
+                        pcpr.shrink_tau   = heraw_gc2s::kGc2sShrinkTau[size_t(lv)];
+                        pcpr.rank_rel     = 1.0e-6f;
+                        id<MTLBuffer> b_child = (lv == 1) ? b_gc_fine : b_gc_cells;
+                        enc_2d(enc, K_GC2S_PROLONG, {p_src_buf, b_gc_topo, b_mR, b_child, b_dR, b_dB}, &pcpr, sizeof(pcpr), cw, ch);
+                    }
+
+                    if (job.is_astro || !emit_fold_pilots) pcfi.sqrt_fa_fb = 0.0f;
+                    if (pcfi.sqrt_fa_fb > 0.0f || kr_q != 0.0f || kb_q != 0.0f) {
+                        enc_2d(enc, K_GC2S_RESOLVE, {b_dR,b_dB,b_gpyr[0],b_mR}, &pcfi, sizeof(pcfi), W1,H1);
+                    }
+                } else {
+                    id<MTLBuffer> r_cur = b_dR;
+                    id<MTLBuffer> b_cur = b_dB;
+                    for (int lv = 0; lv < 3; ++lv) {
+                        PC_V3Down2 pcd{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1]};
+                        enc_2d(enc, K_V3_DOWN2, {b_gpyr[lv], b_gpyr[lv + 1]}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+
+                        id<MTLBuffer> r_next = (lv < 2) ? b_r_aux[lv + 1] : b_rlap[3];
+                        id<MTLBuffer> b_next = (lv < 2) ? b_b_aux[lv + 1] : b_blap[3];
+                        enc_2d(enc, K_V3_DOWN2, {r_cur, r_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+                        enc_2d(enc, K_V3_DOWN2, {b_cur, b_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+
+                        PC_V3Up2Lap pclap{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 0};
+                        enc_2d(enc, K_V3_UP2_LAP, {r_cur, r_next, b_rlap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
+                        enc_2d(enc, K_V3_UP2_LAP, {b_cur, b_next, b_blap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
+                        r_cur = r_next;
+                        b_cur = b_next;
+                    }
+
+                    for (int lv = 3; lv >= 0; --lv) {
+                        if (lh[lv] >= 2 && lw[lv] >= 2) {
+                            const float edge_lv = std::max(1e-7f, edge_base * std::pow(0.85f, float(lv)));
+                            PC_V3Up2Lap pc_in{lh[lv], lw[lv], lh[lv], lw[lv], 3};
+                            enc_2d(enc, K_V3_UP2_LAP, {b_rlap[lv], b_blap[lv], b_drb_in}, &pc_in, sizeof(pc_in), lw[lv], lh[lv]);
+
+                            PC_V3OddHuberV2 pcoh{};
+                            pcoh.H = lh[lv];
+                            pcoh.W = lw[lv];
+                            pcoh.Hh = Hh;
+                            pcoh.Wh = Wh;
+                            pcoh.lv = lv;
+                            pcoh.apply_zero_shrink = (lv < 3) ? 1 : 0;
+                            pcoh.parity_mode = 0;
+                            pcoh.flags = 1;
+                            pcoh.rank_rel = 1.0e-6f;
+                            pcoh.hub1 = 1.96f;
+                            pcoh.hub2 = 2.448f;
+                            pcoh.shrink_tau_z = 1.25f;
+                            pcoh.lum_barrier_inv2s2 = 1.0f / (2.0f * edge_lv * edge_lv);
+                            enc_2d(enc, K_V3_ODD_HUBER, {b_drb_in, b_drb_out, b_gpyr[lv], b_mR, b_cov_lut, b_cov_lut}, &pcoh, sizeof(pcoh), lw[lv], lh[lv]);
+
+                            PC_V3Up2Lap pc_or{lh[lv], lw[lv], lh[lv], lw[lv], 4};
+                            PC_V3Up2Lap pc_ob{lh[lv], lw[lv], lh[lv], lw[lv], 5};
+                            enc_2d(enc, K_V3_UP2_LAP, {b_drb_out, b_drb_out, b_r_aux[lv]}, &pc_or, sizeof(pc_or), lw[lv], lh[lv]);
+                            enc_2d(enc, K_V3_UP2_LAP, {b_drb_out, b_drb_out, b_b_aux[lv]}, &pc_ob, sizeof(pc_ob), lw[lv], lh[lv]);
+                        } else {
+                            b_r_aux[lv] = b_rlap[lv];
+                            b_b_aux[lv] = b_blap[lv];
+                        }
+                    }
+
+                    id<MTLBuffer> r_rec = b_r_aux[3];
+                    id<MTLBuffer> b_rec = b_b_aux[3];
+                    for (int lv = 2; lv >= 0; --lv) {
+                        id<MTLBuffer> dst_r = (lv == 0) ? b_dR : b_rlap[lv];
+                        id<MTLBuffer> dst_b = (lv == 0) ? b_dB : b_blap[lv];
+                        PC_V3Up2Lap pcrec{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 1};
+                        enc_2d(enc, K_V3_UP2_LAP, {b_r_aux[lv], r_rec, dst_r}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
+                        enc_2d(enc, K_V3_UP2_LAP, {b_b_aux[lv], b_rec, dst_b}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
+                        r_rec = dst_r;
+                        b_rec = dst_b;
+                    }
                 }
             }
 
-            const float sig_g_up = std::max(0.018f, 3.5f * job.out_resid_noise_2x);
+            const float sig_g_up = std::max(0.06f * float(std::max(1e-7, mean_g)), 3.5f * job.out_resid_noise_2x);
             PC_V3Assemble pca{H1, W1, H_out, W_out, out_scale, Hh, Wh, 4 + 3 * job.N + Hh * Wh,
                               1.0f / std::max(1e-4f, job.wb_r), 1.0f / std::max(1e-4f, job.wb_b),
                               0.5f / (sig_g_up * sig_g_up), 0.0f};
@@ -6215,10 +8059,15 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
         const int scale = job.out_scale;
         const int H_out = H1 * scale, W_out = W1 * scale;
         const int tile = job.tile > 0 ? std::max(16, std::min(128, job.tile))
-            : std::min(96, std::max(16, std::min(H_out, W_out) / 2));
+            : std::min(64, std::max(16, std::min(H_out, W_out) / 2));
         const int nr = (H_out + tile - 1) / tile;
         const int nc = (W_out + tile - 1) / tile;
-        const int iterations = std::max(0, job.iterations);
+        const int iterations = std::max(0, std::min(8, job.iterations));
+        job.out_gls_active_tiles = 0;
+        job.out_gls_total_tiles = 0;
+        if (job.retain_tile_stats) {
+            job.out_tile_stats_it0.assign(size_t(nr) * nc * heraw_m5a::kM5aTileStatsStride, 0u);
+        }
 
         std::vector<std::array<float, 4>> bounds((size_t)N, {0.0f, 0.0f, 0.0f, 0.0f});
         std::vector<uint8_t> is_const_shift((size_t)N, 1);
@@ -6285,13 +8134,13 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
 
         const size_t max_ssbo = std::min<size_t>(ctx.dev.maxBufferLength, 256ULL << 20);
         const int max_rows_gm = std::max(tile, int(max_ssbo / size_t(std::max(1, W_out * 24))));
-        const int nr_band_cap = std::max(1, std::min({nr, 8, max_rows_gm / tile}));
+        const int nr_band_cap = std::max(1, std::min({nr, (W_out <= 4096 ? 64 : 8), max_rows_gm / tile}));
         const int max_band_h = std::min(H_out, nr_band_cap * tile);
         const int max_rgb_in_h = std::min(H_out, max_band_h + 12);
         const size_t gm_bytes = size_t(max_band_h) * W_out * 6 * sizeof(int32_t);
-        const size_t rgb_in_bytes = size_t(max_rgb_in_h) * W_out * 3 * sizeof(float);
+        const size_t rgb_in_bytes = size_t(max_rgb_in_h + max_band_h) * W_out * 3 * sizeof(float);
         const size_t rgb_out_bytes = size_t(max_band_h) * W_out * 3 * sizeof(float);
-        const size_t tile_stats_bytes = size_t(nr_band_cap) * nc * 136 * sizeof(uint32_t);
+        const size_t tile_stats_bytes = size_t(nr_band_cap) * nc * heraw_m5a::kM5aTotalU32PerTile * sizeof(uint32_t);
         const size_t params_bytes = size_t(48 + N * 16) * sizeof(float);
         const size_t raw_full_bytes = size_t(H1) * W1 * sizeof(float);
         const size_t flow_full_bytes = size_t(std::max(1, Hh)) * std::max(1, Wh) * 4 * sizeof(float);
@@ -6329,8 +8178,11 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
         uint32_t q_div = 1u;
         while (q_div * 16u < uint32_t(std::max(1, N))) q_div <<= 1;
         const float q_scale = 1.0f / float(q_div);
-        const float cy_opt = 0.5f * float(H1), cx_opt = 0.5f * float(W1);
-        const float inv_ropt = 1.0f / std::max(1.0f, std::max(cy_opt, cx_opt));
+        const int eff_fh = (job.full_H1 > 0) ? job.full_H1 : H1;
+        const int eff_fw = (job.full_W1 > 0) ? job.full_W1 : W1;
+        const float cy_opt = 0.5f * float(eff_fh) - float(job.origin_y);
+        const float cx_opt = 0.5f * float(eff_fw) - float(job.origin_x);
+        const float inv_ropt = 1.0f / std::max(1.0f, 0.5f * float(std::max(eff_fh, eff_fw)));
 
         {
             float* p = (float*)[b_params contents];
@@ -6400,12 +8252,11 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
             sy1 = std::max(sy0, std::min(H1 - 1, int(std::ceil(yb_hi + bounds[n][1])) + 2));
         };
 
-        auto run_scatter_band = [&](int band_y0, int band_h, int tr_b0, int nr_band,
-                                    int rgb_in_y0, int rgb_in_h, bool is_it0, bool zero_gm_only) -> bool {
-            std::memset([b_tstats contents], 0, size_t(nr_band) * nc * 136 * sizeof(uint32_t));
-            if (!zero_gm_only) std::memset([b_gm contents], 0, size_t(band_h) * W_out * 6 * sizeof(int32_t));
-
+        auto run_scatter_parity = [&](int band_y0, int band_h, int tr_b0, int nr_band,
+                                      int rgb_in_y0, int rgb_in_h, int parity_sel,
+                                      bool is_it0, bool zero_gm_only, bool eval_gls_mode, float t_sh) -> bool {
             for (int n = 0; n < N; ++n) {
+                if (parity_sel >= 0 && (((n + 1) >> 1) & 1) != parity_sel) continue;
                 int sy0, sy1, hy0, hy1;
                 slice_bounds(n, band_y0, band_h, sy0, sy1, hy0, hy1);
                 const int sy_cnt = sy1 - sy0 + 1;
@@ -6442,8 +8293,8 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
                 PC_M5aScatter pc{
                     H1, W1, Hh, Wh, H_out, W_out, scale, tile,
                     nr, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, rgb_in_h,
-                    sy0, sy_cnt, hy0, hy_cnt, n, is_it0 ? 1 : 0, zero_gm_only ? 1 : 0, 0,
-                    v_scale, job.quad, q_scale, 0.0f
+                    sy0, sy_cnt, hy0, hy_cnt, n, is_it0 ? 1 : 0, zero_gm_only ? 1 : 0, eval_gls_mode ? 1 : 0,
+                    v_scale, job.quad, q_scale, t_sh
                 };
                 [enc setBytes:&pc length:sizeof(pc) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((W1 + 15) / 16, (sy_cnt + 15) / 16, 1)
@@ -6456,11 +8307,24 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
             return true;
         };
 
+        auto run_scatter_band = [&](int band_y0, int band_h, int tr_b0, int nr_band,
+                                    int rgb_in_y0, int rgb_in_h, bool is_it0, bool zero_gm_only) -> bool {
+            std::memset([b_tstats contents], 0, size_t(nr_band) * nc * heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t));
+            if (!zero_gm_only) std::memset([b_gm contents], 0, size_t(band_h) * W_out * 6 * sizeof(int32_t));
+            return run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, -1, is_it0, zero_gm_only, false, 0.0f);
+        };
+
         const float dof_factor = (N >= 2) ? (float(N - 1) / float(N)) : 0.35f;
         const float tau_morozov = dof_factor * job.morozov_target;
         const float k_pi_g = (scale == 1) ? 0.12f : 0.10f;
         const float k_pi_c_coarse = (scale == 1) ? 0.08f : 0.03f;
         const float k_pi_c = (scale == 1) ? 0.45f : 0.20f;
+        int m_prop_cnt = 0;
+        for (int n = 0; n < N; ++n) if ((((n + 1) >> 1) & 1) == 0) ++m_prop_cnt;
+        const float prop_ratio = (N >= 2) ? (float(m_prop_cnt) / float(N)) : 1.0f;
+        const float n_eff_mod = (N >= 2) ? std::clamp((float(N) - 1.0f) / 1.5f, 0.0f, 1.0f) : 0.0f;
+        const float k_gls = heraw_m5a::kM5aGlsGateK * ((job.morozov_target > 1.5f) ? std::sqrt(job.morozov_target) : 1.0f);
+        const float t_shared = heraw_m5a::kM5aSharedVarRatio;
 
         double total_rms_sq = 0.0;
         size_t total_chg = 0, before_cnt = 0;
@@ -6485,7 +8349,7 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
                 }
                 const uint32_t* ts = (const uint32_t*)[b_tstats contents];
                 for (int t = 0; t < nr_band * nc; ++t) {
-                    const uint32_t* tp = ts + t * 136;
+                    const uint32_t* tp = ts + size_t(t) * heraw_m5a::kM5aTileStatsStride;
                     if (tp[5] > 0) {
                         before_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
                         before_cnt += tp[5];
@@ -6508,55 +8372,126 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
                     const int wg_y = (band_h + 15) / 16;
 
                     load_rgb_band(band_y0, rgb_in_y0, rgb_in_h, seam_rows);
-                    if (!run_scatter_band(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, it == 0, false)) {
-                        job.out_err = "Metal M5-A scatter failed";
-                        return false;
+                    std::memset([b_tstats contents], 0, size_t(nr_band) * nc * heraw_m5a::kM5aTotalU32PerTile * sizeof(uint32_t));
+                    if (N >= 2) {
+                        std::memset([b_gm contents], 0, size_t(band_h) * W_out * 6 * sizeof(int32_t));
+                        if (!run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, 0, it == 0, false, false, t_shared)) {
+                            job.out_err = "Metal M5-A even scatter failed";
+                            return false;
+                        }
+                        {
+                            id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:ctx.pipes[K_M5A_UPDATE]];
+                            [enc setBuffer:b_rgb_in offset:0 atIndex:0];
+                            [enc setBuffer:b_gm offset:0 atIndex:1];
+                            [enc setBuffer:b_tstats offset:0 atIndex:2];
+                            [enc setBuffer:b_rgb_out offset:0 atIndex:3];
+                            [enc setBuffer:b_wstats offset:0 atIndex:4];
+                            PC_M5aUpdate p_pc{
+                                H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
+                                tau_morozov, v_scale, job.read_variance, job.shot, job.quad,
+                                k_pi_g * prop_ratio, k_pi_c_coarse * prop_ratio, k_pi_c * prop_ratio,
+                                sat0_m5a, job.wb_r, job.wb_b, 1, k_gls, t_shared, n_eff_mod
+                            };
+                            [enc setBytes:&p_pc length:sizeof(p_pc) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(wg_x, wg_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                            [enc endEncoding];
+                            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                            [blit copyFromBuffer:b_rgb_out
+                                    sourceOffset:0
+                                        toBuffer:b_rgb_in
+                               destinationOffset:size_t(rgb_in_h) * row_floats * sizeof(float)
+                                            size:size_t(band_h) * row_floats * sizeof(float)];
+                            [blit endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            if (cb.status == MTLCommandBufferStatusError) {
+                                job.out_err = "Metal M5-A propose failed";
+                                return false;
+                            }
+                        }
+                        if (!run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, 1, it == 0, false, true, t_shared)) {
+                            job.out_err = "Metal M5-A odd scatter failed";
+                            return false;
+                        }
+                        {
+                            id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
+                            id<MTLComputeCommandEncoder> enc_f = [cb computeCommandEncoder];
+                            [enc_f setComputePipelineState:ctx.pipes[K_M5A_UPDATE]];
+                            [enc_f setBuffer:b_rgb_in offset:0 atIndex:0];
+                            [enc_f setBuffer:b_gm offset:0 atIndex:1];
+                            [enc_f setBuffer:b_tstats offset:0 atIndex:2];
+                            [enc_f setBuffer:b_rgb_out offset:0 atIndex:3];
+                            [enc_f setBuffer:b_wstats offset:0 atIndex:4];
+                            PC_M5aUpdate f_pc{
+                                H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
+                                tau_morozov, v_scale, job.read_variance, job.shot, job.quad, k_pi_g, k_pi_c_coarse, k_pi_c,
+                                sat0_m5a, job.wb_r, job.wb_b, 2, k_gls, t_shared, n_eff_mod
+                            };
+                            [enc_f setBytes:&f_pc length:sizeof(f_pc) atIndex:6];
+                            [enc_f dispatchThreadgroups:MTLSizeMake(nr_band * nc, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                            [enc_f endEncoding];
+
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:ctx.pipes[K_M5A_UPDATE]];
+                            [enc setBuffer:b_rgb_in offset:0 atIndex:0];
+                            [enc setBuffer:b_gm offset:0 atIndex:1];
+                            [enc setBuffer:b_tstats offset:0 atIndex:2];
+                            [enc setBuffer:b_rgb_out offset:0 atIndex:3];
+                            [enc setBuffer:b_wstats offset:0 atIndex:4];
+                            PC_M5aUpdate u_pc{
+                                H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
+                                tau_morozov, v_scale, job.read_variance, job.shot, job.quad, k_pi_g, k_pi_c_coarse, k_pi_c,
+                                sat0_m5a, job.wb_r, job.wb_b, 0, k_gls, t_shared, n_eff_mod
+                            };
+                            [enc setBytes:&u_pc length:sizeof(u_pc) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(wg_x, wg_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            if (cb.status == MTLCommandBufferStatusError) {
+                                job.out_err = "Metal M5-A update failed";
+                                return false;
+                            }
+                        }
+
+                        const int next_seam = std::min(6, band_h);
+                        std::memcpy(seam_prev4.data(),
+                                    job.rgb + size_t(band_y0 + band_h - next_seam) * row_floats,
+                                    size_t(next_seam) * row_floats * sizeof(float));
+                        seam_rows = next_seam;
+                        std::memcpy(job.rgb + size_t(band_y0) * row_floats, [b_rgb_out contents], size_t(band_h) * row_floats * sizeof(float));
+
+                        const float* wgs = (const float*)[b_wstats contents];
+                        for (int w = 0; w < wg_x * wg_y; ++w) {
+                            total_rms_sq += double(wgs[w * 2 + 0]);
+                            const size_t dc = size_t(wgs[w * 2 + 1] + 0.5f);
+                            total_chg += dc;
+                            iter_chg += dc;
+                        }
+                    } else {
+                        if (!run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, -1, it == 0, true, false, 0.0f)) {
+                            job.out_err = "Metal M5-A single-frame scatter failed";
+                            return false;
+                        }
                     }
 
-                    id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:ctx.pipes[K_M5A_UPDATE]];
-                    [enc setBuffer:b_rgb_in offset:0 atIndex:0];
-                    [enc setBuffer:b_gm offset:0 atIndex:1];
-                    [enc setBuffer:b_tstats offset:0 atIndex:2];
-                    [enc setBuffer:b_rgb_out offset:0 atIndex:3];
-                    [enc setBuffer:b_wstats offset:0 atIndex:4];
-                    PC_M5aUpdate u_pc{
-                        H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
-                        tau_morozov, v_scale, job.read_variance, job.shot, job.quad, k_pi_g, k_pi_c_coarse, k_pi_c,
-                        sat0_m5a, job.wb_r, job.wb_b
-                    };
-                    [enc setBytes:&u_pc length:sizeof(u_pc) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(wg_x, wg_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
-                    if (cb.status == MTLCommandBufferStatusError) {
-                        job.out_err = "Metal M5-A update failed";
-                        return false;
-                    }
-
-                    const int next_seam = std::min(6, band_h);
-                    std::memcpy(seam_prev4.data(),
-                                job.rgb + size_t(band_y0 + band_h - next_seam) * row_floats,
-                                size_t(next_seam) * row_floats * sizeof(float));
-                    seam_rows = next_seam;
-                    std::memcpy(job.rgb + size_t(band_y0) * row_floats, [b_rgb_out contents], size_t(band_h) * row_floats * sizeof(float));
-
-                    const float* wgs = (const float*)[b_wstats contents];
-                    for (int w = 0; w < wg_x * wg_y; ++w) {
-                        total_rms_sq += double(wgs[w * 2 + 0]);
-                        const size_t dc = size_t(wgs[w * 2 + 1] + 0.5f);
-                        total_chg += dc;
-                        iter_chg += dc;
-                    }
                     if (it == 0) {
                         const uint32_t* ts = (const uint32_t*)[b_tstats contents];
                         for (int t = 0; t < nr_band * nc; ++t) {
-                            const uint32_t* tp = ts + t * 136;
+                            const uint32_t* tp = ts + size_t(t) * heraw_m5a::kM5aTileStatsStride;
                             if (tp[5] > 0) {
                                 before_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
                                 before_cnt += tp[5];
+                            }
+                            if (tp[140] > 0) {
+                                ++job.out_gls_total_tiles;
+                                if (tp[141] > 0) ++job.out_gls_active_tiles;
+                            }
+                            if (job.retain_tile_stats) {
+                                std::memcpy(job.out_tile_stats_it0.data() + size_t(tr_b0 * nc + t) * heraw_m5a::kM5aTileStatsStride,
+                                            tp, heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t));
                             }
                         }
                     }
@@ -6644,7 +8579,7 @@ bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
                 }
                 const uint32_t* ts = (const uint32_t*)[b_tstats contents];
                 for (int t = 0; t < nr_band * nc; ++t) {
-                    const uint32_t* tp = ts + t * 136;
+                    const uint32_t* tp = ts + size_t(t) * heraw_m5a::kM5aTileStatsStride;
                     if (tp[5] > 0) {
                         after_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
                         after_cnt += tp[5];
@@ -6699,9 +8634,11 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
         std::lock_guard<std::mutex> run_lk(ctx.run_mtx);
 
         const int H = job.H, W = job.W;
-        constexpr int CORE = 40;
-        const int nr = (H + CORE - 1) / CORE;
-        const int nc = (W + CORE - 1) / CORE;
+        constexpr int STEP = heraw_m5b::kPouStep;
+        const int n_strips = (H + STEP - 1) / STEP;
+        const int nr = n_strips + 1;
+        const int nc = (W + STEP - 1) / STEP + 1;
+        const int nc_40 = (W + 39) / 40;
         const float sig_tgt = (job.out_scale == 2) ? 0.50f : 0.36f;
         const float psf_sigma_tile = (job.out_scale == 2) ? job.psf_sigma_2x : (0.5f * job.psf_sigma_2x);
         const float max_boost = 1.0f + 0.24f * std::sqrt(float(job.psf_iters)) * str;
@@ -6713,19 +8650,20 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
 
         const size_t max_ssbo = std::min<size_t>(ctx.dev.maxBufferLength, 128ULL << 20);
         const int max_in_rows = std::max(64, int(max_ssbo / size_t(std::max(1, W * 12))));
-        const int nr_band_cap = std::max(1, std::min({nr, 16, std::max(1, (max_in_rows - 24) / CORE)}));
-        const int max_band_h = std::min(H, nr_band_cap * CORE);
-        const int max_in_h = std::min(H, std::max(64, max_band_h + 24));
+        const int nq_band_cap = std::max(1, std::min({n_strips, (W <= 4096 ? 64 : 16), std::max(1, (max_in_rows - 64) / STEP)}));
+        const int max_band_h = std::min(H, nq_band_cap * STEP);
+        const int max_in_h = std::min(H, std::max(64, max_band_h + 64));
         const size_t row_floats = size_t(W) * 3;
         const size_t in_bytes = size_t(max_in_h) * row_floats * sizeof(float);
         const size_t out_bytes = size_t(max_band_h) * row_floats * sizeof(float);
+        const int eff_full_h = (job.full_H > 0) ? job.full_H : H;
         const size_t otf_floats = has_complex_otf ? zones.size() * kZoneOtfFloats : 0;
-        const size_t fb_zone_off = 132 + zones.size() * 8 + otf_floats;
+        const size_t fb_zone_off = 134 + zones.size() * 8 + otf_floats;
         const size_t tile_meta_off = fb_zone_off + fb_zones.size() * 8;
         const size_t params_bytes = (tile_meta_off + size_t(nr) * size_t(nc) * 2) * sizeof(float);
         const size_t focus_bytes = (job.focus_half && job.focus_h > 0 && job.focus_w > 0)
             ? size_t(job.focus_h) * job.focus_w * sizeof(float) : 64;
-        const size_t tact_bytes = size_t(nr_band_cap) * nc * sizeof(float);
+        const size_t tact_bytes = size_t(nq_band_cap + 1) * nc * sizeof(float);
         const int wg_x = (W + 15) / 16, max_wg_y = (max_band_h + 15) / 16;
         const size_t wg_bytes = size_t(wg_x) * max_wg_y * 2 * sizeof(float);
 
@@ -6753,14 +8691,16 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
                 p[64 + k] = float(std::sin(two_pi_64 * k));
             }
             for (int k = 0; k < 4; ++k) p[128 + k] = job.dir_ident_gate[(size_t)k];
+            p[132] = float(eff_full_h);
+            p[133] = float(job.origin_y);
             for (size_t z = 0; z < zones.size(); ++z) {
-                float* zp = p + 132 + z * 8;
+                float* zp = p + 134 + z * 8;
                 zp[0] = zones[z].cx; zp[1] = zones[z].cy;
                 zp[2] = zones[z].sigma_major_px; zp[3] = zones[z].sigma_minor_px;
                 zp[4] = zones[z].angle_rad;
                 zp[5] = zones[z].sigma_rgb_px[0]; zp[6] = zones[z].sigma_rgb_px[1]; zp[7] = zones[z].sigma_rgb_px[2];
                 if (has_complex_otf) {
-                    float* dst_otf = p + 132 + zones.size() * 8 + z * kZoneOtfFloats;
+                    float* dst_otf = p + 134 + zones.size() * 8 + z * kZoneOtfFloats;
                     for (int ch = 0; ch < 3; ++ch) {
                         const float* sre = zones[z].otf_re64 + ch * 4096;
                         const float* sim = zones[z].otf_im64 + ch * 4096;
@@ -6788,9 +8728,13 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
             const float f_scale_x = has_half_grid ? (float(job.focus_w) / float(W)) : 0.0f;
             float* tm = p + tile_meta_off;
             for (int tr = 0; tr < nr; ++tr) {
-                const int core_top = tr * CORE, core_bot = std::min(H, core_top + CORE);
+                const int tile_y0 = tr * STEP - STEP;
+                const int core_top = std::clamp(tile_y0 + 12, 0, H - 1);
+                const int core_bot = std::clamp(tile_y0 + 52, core_top + 1, H);
                 for (int tc = 0; tc < nc; ++tc) {
-                    const int core_left = tc * CORE, core_right = std::min(W, core_left + CORE);
+                    const int tile_x0 = tc * STEP - STEP;
+                    const int core_left = std::clamp(tile_x0 + 12, 0, W - 1);
+                    const int core_right = std::clamp(tile_x0 + 52, core_left + 1, W);
                     float tile_n_eff = (job.n_eff_burst >= 0.0f) ? job.n_eff_burst : 8.0f;
                     float tile_phi = 1.0f;
                     if (has_half_grid && (job.n_eff_half != nullptr || job.phi_half != nullptr)) {
@@ -6818,8 +8762,10 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
                     const float ph_gate = (job.out_scale == 2 && job.phi_half != nullptr)
                         ? std::clamp(tile_phi * (1.0f / 0.35f), 0.0f, 1.0f) : 1.0f;
                     const size_t g_ti = size_t(tr) * size_t(nc) + size_t(tc);
+                    const int tr40 = std::clamp(job.origin_y + (core_top + core_bot) / 2, 0, eff_full_h - 1) / 40;
+                    const int tc40 = std::clamp((core_left + core_right) / 2, 0, W - 1) / 40;
                     tm[2 * g_ti + 0] = job.photo_shelf_k * ne_gate * ph_gate;
-                    tm[2 * g_ti + 1] = (!job.nlens_tile_mask || job.nlens_tile_mask[g_ti] != 0) ? 1.0f : 0.0f;
+                    tm[2 * g_ti + 1] = (!job.nlens_tile_mask || job.nlens_tile_mask[size_t(tr40) * nc_40 + tc40] != 0) ? 1.0f : 0.0f;
                 }
             }
             if (job.focus_half && job.focus_h > 0 && job.focus_w > 0) {
@@ -6828,7 +8774,7 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
         }
 
         const int has_focus = (job.focus_half && job.focus_h > 0 && job.focus_w > 0 && !job.is_astro) ? 1 : 0;
-        const int n_batches = (nr + nr_band_cap - 1) / nr_band_cap;
+        const int n_batches = (n_strips + nq_band_cap - 1) / nq_band_cap;
         auto refl_y_fn = [&](int i) {
             if (H <= 1) return 0;
             while (i < 0 || i >= H) {
@@ -6837,34 +8783,43 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
             }
             return i;
         };
-        std::vector<float> seam_prev52(52 * row_floats, 0.0f);
+        std::vector<float> seam_prev64(64 * row_floats, 0.0f);
         int seam_rows = 0;
         double total_rms_sq = 0.0;
         size_t total_chg = 0;
 
         for (int b = 0; b < n_batches; ++b) {
-            const int tr_b0 = b * nr_band_cap, tr_b1 = std::min(nr, tr_b0 + nr_band_cap);
-            const int nr_band = tr_b1 - tr_b0;
-            const int band_y0 = tr_b0 * CORE;
-            const int band_h = std::min(H - band_y0, nr_band * CORE);
-            const int last_tile_top = band_y0 + (nr_band - 1) * CORE;
-            const int refl_y = (last_tile_top + 51 >= H) ? refl_y_fn(last_tile_top + 51) : band_y0;
-            const int in_y0 = std::max(0, std::min(band_y0 - 12, refl_y));
-            const int in_h = std::min(H, band_y0 + band_h + 12) - in_y0;
+            const int qb0 = b * nq_band_cap;
+            const int nq_band = std::min(n_strips - qb0, nq_band_cap);
+            const int nr_band = nq_band + 1;
+            const int tr_b0 = qb0;
+            const int band_y0 = qb0 * STEP;
+            const int band_h = std::min(H - band_y0, nq_band * STEP);
+            int min_gy = std::max(0, band_y0 - 32);
+            int max_gy = std::min(H - 1, band_y0 + band_h - 1);
+            for (int y = band_y0 - 32; y <= band_y0 + nq_band * STEP + 31; ++y) {
+                const int ry = refl_y_fn(y);
+                min_gy = std::min(min_gy, ry);
+                max_gy = std::max(max_gy, ry);
+            }
+            const int in_y0 = min_gy;
+            const int in_h = max_gy - min_gy + 1;
             const int wg_y = (band_h + 15) / 16;
 
             float* dst_in = (float*)[b_in contents];
-            const int seam_copy = std::min(seam_rows, band_y0 - in_y0);
+            const int seam_copy = std::min(seam_rows, std::max(0, band_y0 - in_y0));
             if (seam_copy > 0) {
                 const int src_row = std::max(0, seam_rows - seam_copy);
-                std::memcpy(dst_in, seam_prev52.data() + size_t(src_row) * row_floats, size_t(seam_copy) * row_floats * sizeof(float));
+                std::memcpy(dst_in, seam_prev64.data() + size_t(src_row) * row_floats, size_t(seam_copy) * row_floats * sizeof(float));
             }
             const int tail_rows = in_h - seam_copy;
             if (tail_rows > 0) {
                 std::memcpy(dst_in + size_t(seam_copy) * row_floats,
-                            job.rgb + size_t(band_y0) * row_floats,
+                            job.rgb + size_t(in_y0 + seam_copy) * row_floats,
                             size_t(tail_rows) * row_floats * sizeof(float));
             }
+            std::memset([b_dec contents], 0, size_t(band_h) * row_floats * sizeof(float));
+            std::memset([b_tact contents], 0, size_t(nr_band) * nc * sizeof(float));
 
             id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -6874,17 +8829,26 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
             [enc setBuffer:b_focus offset:0 atIndex:2];
             [enc setBuffer:b_dec offset:0 atIndex:3];
             [enc setBuffer:b_tact offset:0 atIndex:4];
-            PC_M5bFft fpc{
-                H, W, band_y0, band_h, in_y0, in_h, nr_band, nc,
-                job.out_scale, job.olpf_mode, job.is_astro ? 1 : 0, int(zones.size()),
-                has_focus ? job.focus_h : 0, has_focus ? job.focus_w : 0, job.psf_iters, has_complex_otf ? 1 : 0,
-                str, psf_sigma_tile, job.read_variance, job.shot, job.quad, max_boost, sig_tgt, job.m5a_gamma,
-                job.photo_shelf_k, job.includes_pix_ap ? 1 : 0,
-                tr_b0, int(fb_zones.size()),
-                job.wb_r, job.wb_b
-            };
-            [enc setBytes:&fpc length:sizeof(fpc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(nr_band * nc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            for (int py = 0; py < 2; ++py) {
+                for (int px = 0; px < 2; ++px) {
+                    const int pr_cnt = (nr_band - py + 1) / 2;
+                    const int pc_cnt = (nc - px + 1) / 2;
+                    const int p_tot = pr_cnt * pc_cnt;
+                    if (p_tot <= 0) continue;
+                    PC_M5bFft fpc{
+                        H, W, band_y0, band_h, in_y0, in_h, nr_band, nc,
+                        job.out_scale, job.olpf_mode, job.is_astro ? 1 : 0, int(zones.size()),
+                        has_focus ? job.focus_h : 0, has_focus ? job.focus_w : 0, job.psf_iters, has_complex_otf ? 1 : 0,
+                        str, psf_sigma_tile, job.read_variance, job.shot, job.quad, max_boost, sig_tgt, job.m5a_gamma,
+                        job.photo_shelf_k, job.includes_pix_ap ? 1 : 0,
+                        tr_b0, int(fb_zones.size()),
+                        job.wb_r, job.wb_b,
+                        (py << 1) | px, job.m5a_alpha
+                    };
+                    [enc setBytes:&fpc length:sizeof(fpc) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(p_tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
 
             [enc setComputePipelineState:ctx.pipes[K_M5B_CLAMP]];
             [enc setBuffer:b_in offset:0 atIndex:0];
@@ -6895,7 +8859,8 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
             PC_M5bClamp cpc{
                 H, W, band_y0, band_h, in_y0, in_h, nr_band, nc,
                 has_focus ? job.focus_h : 0, has_focus ? job.focus_w : 0, has_focus, wg_x,
-                job.read_variance, job.shot, job.quad, job.wb_r, job.wb_b, job.sat0
+                job.read_variance, job.shot, job.quad, job.wb_r, job.wb_b, job.sat0,
+                psf_sigma_tile, str, job.out_scale, job.is_astro ? 1 : 0
             };
             [enc setBytes:&cpc length:sizeof(cpc) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(wg_x, wg_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -6908,15 +8873,16 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
                 return false;
             }
 
-            const int keep_old = std::max(0, std::min(seam_rows, 52 - band_h));
+            const int keep_old = std::max(0, std::min(seam_rows, 64 - band_h));
             if (keep_old > 0) {
-                std::memmove(seam_prev52.data(),
-                             seam_prev52.data() + size_t(seam_rows - keep_old) * row_floats,
+                std::memmove(seam_prev64.data(),
+                             seam_prev64.data() + size_t(seam_rows - keep_old) * row_floats,
                              size_t(keep_old) * row_floats * sizeof(float));
             }
-            const int copy_cur = std::min(52 - keep_old, band_h);
-            std::memcpy(seam_prev52.data() + size_t(keep_old) * row_floats,
-                        job.rgb + size_t(band_y0 + band_h - copy_cur) * row_floats,
+            const int copy_cur = std::min(64 - keep_old, band_h);
+            const int src_in_y = std::clamp(band_y0 + band_h - copy_cur - in_y0, 0, in_h - copy_cur);
+            std::memcpy(seam_prev64.data() + size_t(keep_old) * row_floats,
+                        dst_in + size_t(src_in_y) * row_floats,
                         size_t(copy_cur) * row_floats * sizeof(float));
             seam_rows = keep_old + copy_cur;
 
@@ -7361,6 +9327,80 @@ bool run_silicon_cleanup_gpu(SiliconCleanupGpuJob& job) {
         job.out_peak_scratch_bytes = (size_t(n_half) * 3 + size_t(N) * (n_1x + 4 * H1 + 4 * W1) + n_1x) * sizeof(float);
         return true;
     }
+}
+
+bool run_v3_odd_huber_v2_diag_gpu(V3OddHuberDiagGpuJob& job) {
+    @autoreleasepool {
+        auto& ctx = global_metal();
+        if (!ctx.ensure_init()) { job.out_err = ctx.init_err; return false; }
+        std::lock_guard<std::mutex> run_lk(ctx.run_mtx);
+        if (job.pc.H <= 0 || job.pc.W <= 0 || job.pc.Hh <= 0 || job.pc.Wh <= 0 ||
+            !job.in_dRB_interleaved || !job.in_G || !job.guide_half_f4 || !job.cov_lut || !job.out_dRB_interleaved) {
+            job.out_err = "Invalid V3OddHuberDiagGpuJob inputs";
+            return false;
+        }
+        const size_t n_px = size_t(job.pc.H) * size_t(job.pc.W);
+        const size_t n_half = size_t(job.pc.Hh) * size_t(job.pc.Wh);
+        const size_t n_lut = std::max<size_t>(108, job.cov_lut_floats);
+        id<MTLBuffer> b_in   = [ctx.dev newBufferWithBytes:job.in_dRB_interleaved length:n_px * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_out  = [ctx.dev newBufferWithLength:n_px * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_g    = [ctx.dev newBufferWithBytes:job.in_G length:n_px * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gh   = [ctx.dev newBufferWithBytes:job.guide_half_f4 length:n_half * 4 * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_lut  = [ctx.dev newBufferWithBytes:job.cov_lut length:n_lut * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_diag = [ctx.dev newBufferWithLength:n_px * 8 * sizeof(float) options:MTLResourceStorageModeShared];
+        if (!b_in || !b_out || !b_g || !b_gh || !b_lut || !b_diag) {
+            job.out_err = "Metal V3OddHuberDiagGpuJob allocation failed";
+            return false;
+        }
+        PC_V3OddHuberV2 pc = job.pc;
+        if (job.out_diag_f8) pc.parity_mode = 1;
+        id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipes[K_V3_ODD_HUBER]];
+        [enc setBuffer:b_in   offset:0 atIndex:0];
+        [enc setBuffer:b_out  offset:0 atIndex:1];
+        [enc setBuffer:b_g    offset:0 atIndex:2];
+        [enc setBuffer:b_gh   offset:0 atIndex:3];
+        [enc setBuffer:b_lut  offset:0 atIndex:4];
+        [enc setBuffer:b_diag offset:0 atIndex:5];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((job.pc.W + 15) / 16, (job.pc.H + 15) / 16, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            job.out_err = "Metal k_v3_odd_huber diagnostic dispatch failed";
+            return false;
+        }
+        std::memcpy(job.out_dRB_interleaved, [b_out contents], n_px * 2 * sizeof(float));
+        if (job.out_diag_f8) {
+            std::memcpy(job.out_diag_f8, [b_diag contents], n_px * 8 * sizeof(float));
+        }
+        job.out_device_label = "Metal (" + ctx.dev_name + ")";
+        job.out_kernel_name = kKernelNames[K_V3_ODD_HUBER];
+        return true;
+    }
+}
+
+void release_gpu_transient_arenas() {
+    @autoreleasepool {
+        auto& ctx = global_metal();
+        std::lock_guard<std::mutex> lk(ctx.run_mtx);
+        ctx.clear_arena();
+    }
+}
+
+void reset_gpu_peak_alloc_bytes() {
+    auto& ctx = global_metal();
+    ctx.peak_alloc_bytes.store(0, std::memory_order_relaxed);
+    ctx.record_arena_footprint();
+}
+
+uint64_t query_gpu_peak_alloc_bytes() {
+    auto& ctx = global_metal();
+    ctx.record_arena_footprint();
+    return ctx.peak_alloc_bytes.load(std::memory_order_relaxed);
 }
 
 } // namespace heraw_gpu

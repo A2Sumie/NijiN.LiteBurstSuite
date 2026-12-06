@@ -16,6 +16,8 @@ layout(push_constant) uniform PC {
     int focus_h, focus_w, has_focus, wg_x;
     float rv, sh, quad, wb_r;
     float wb_b, sat0;
+    float psf_sigma_tile, str;
+    int out_scale, is_astro;
 } pc;
 
 shared float sb0[20][20], sb1[20][20], sb2[20][20];
@@ -40,6 +42,420 @@ vec2 eval_prom_ch(int ch, float wbk, int ry, int cx) {
                 max(0.0, max(max(v_h, v_v), max(v_d, v_a))));
 }
 
+vec2 eval_prom_ch_r12(int ch, float wbk, int ry, int cx) {
+    float y0 = read_sb(ch, ry, cx) * wbk;
+    float yh0_1 = read_sb(ch, ry, cx - 1) * wbk, yh1_1 = read_sb(ch, ry, cx + 1) * wbk;
+    float yv0_1 = read_sb(ch, ry - 1, cx) * wbk, yv1_1 = read_sb(ch, ry + 1, cx) * wbk;
+    float yd0_1 = read_sb(ch, ry - 1, cx - 1) * wbk, yd1_1 = read_sb(ch, ry + 1, cx + 1) * wbk;
+    float ya0_1 = read_sb(ch, ry - 1, cx + 1) * wbk, ya1_1 = read_sb(ch, ry + 1, cx - 1) * wbk;
+    float p_h1 = min(y0 - yh0_1, y0 - yh1_1), v_h1 = min(yh0_1 - y0, yh1_1 - y0);
+    float p_v1 = min(y0 - yv0_1, y0 - yv1_1), v_v1 = min(yv0_1 - y0, yv1_1 - y0);
+    float p_d1 = min(y0 - yd0_1, y0 - yd1_1), v_d1 = min(yd0_1 - y0, yd1_1 - y0);
+    float p_a1 = min(y0 - ya0_1, y0 - ya1_1), v_a1 = min(ya0_1 - y0, ya1_1 - y0);
+    float out_p = max(0.0, max(max(p_h1, p_v1), max(p_d1, p_a1)));
+    float out_v = max(0.0, max(max(v_h1, v_v1), max(v_d1, v_a1)));
+    float yh0_2 = read_sb(ch, ry, cx - 2) * wbk, yh1_2 = read_sb(ch, ry, cx + 2) * wbk;
+    float yv0_2 = read_sb(ch, ry - 2, cx) * wbk, yv1_2 = read_sb(ch, ry + 2, cx) * wbk;
+    float yd0_2 = read_sb(ch, ry - 2, cx - 2) * wbk, yd1_2 = read_sb(ch, ry + 2, cx + 2) * wbk;
+    float ya0_2 = read_sb(ch, ry - 2, cx + 2) * wbk, ya1_2 = read_sb(ch, ry + 2, cx - 2) * wbk;
+    float p_h2 = (p_h1 > 0.0) ? min(4.0 * p_h1, max(0.0, min(y0 - yh0_2, y0 - yh1_2))) : 0.0;
+    float p_v2 = (p_v1 > 0.0) ? min(4.0 * p_v1, max(0.0, min(y0 - yv0_2, y0 - yv1_2))) : 0.0;
+    float p_d2 = (p_d1 > 0.0) ? min(4.0 * p_d1, max(0.0, min(y0 - yd0_2, y0 - yd1_2))) : 0.0;
+    float p_a2 = (p_a1 > 0.0) ? min(4.0 * p_a1, max(0.0, min(y0 - ya0_2, y0 - ya1_2))) : 0.0;
+    float v_h2 = (v_h1 > 0.0) ? min(4.0 * v_h1, max(0.0, min(yh0_2 - y0, yh1_2 - y0))) : 0.0;
+    float v_v2 = (v_v1 > 0.0) ? min(4.0 * v_v1, max(0.0, min(yv0_2 - y0, yv1_2 - y0))) : 0.0;
+    float v_d2 = (v_d1 > 0.0) ? min(4.0 * v_d1, max(0.0, min(yd0_2 - y0, yd1_2 - y0))) : 0.0;
+    float v_a2 = (v_a1 > 0.0) ? min(4.0 * v_a1, max(0.0, min(ya0_2 - y0, ya1_2 - y0))) : 0.0;
+    return vec2(max(out_p, max(max(p_h2, p_v2), max(p_d2, p_a2))),
+                max(out_v, max(max(v_h2, v_v2), max(v_d2, v_a2))));
+}
+
+float sstep_c1(float a, float b, float x) {
+    if (b <= a) return (x >= b) ? 1.0 : 0.0;
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+void proj_wsimplex_33(float u[33], float col[33], float mass, out float out_v[33]) {
+    if (mass <= 0.0) {
+        for (int i = 0; i < 33; ++i) out_v[i] = 0.0;
+        return;
+    }
+    float mu_lo = 1e30, mu_hi = -1e30;
+    for (int i = 0; i < 33; ++i) {
+        float ci = max(1e-6, col[i]);
+        mu_lo = min(mu_lo, (u[i] - mass / ci) / ci);
+        mu_hi = max(mu_hi, u[i] / ci);
+    }
+    float mu = 0.5 * (mu_lo + mu_hi);
+    for (int it = 0; it < 28; ++it) {
+        float f = -mass, df = 0.0;
+        for (int i = 0; i < 33; ++i) {
+            float ci = max(1e-6, col[i]);
+            float vi = u[i] - mu * ci;
+            if (vi > 0.0) {
+                f += ci * vi;
+                df -= ci * ci;
+            }
+        }
+        if (abs(f) <= 1e-6 * max(1.0, mass)) break;
+        if (f > 0.0) mu_lo = mu;
+        else mu_hi = mu;
+        float nxt = (df < -1e-12) ? (mu - f / df) : (0.5 * (mu_lo + mu_hi));
+        if (!(nxt > mu_lo && nxt < mu_hi)) nxt = 0.5 * (mu_lo + mu_hi);
+        mu = nxt;
+    }
+    for (int i = 0; i < 33; ++i) {
+        float ci = max(1e-6, col[i]);
+        out_v[i] = max(0.0, u[i] - mu * ci);
+    }
+}
+
+float sample_lum_in(int gy_base, int gx_base, float dy_f, float dx_f, float wb_r_eff, float wb_b_eff) {
+    float fy_fl = floor(dy_f), fx_fl = floor(dx_f);
+    int y0 = gy_base + int(fy_fl), x0 = gx_base + int(fx_fl);
+    float ty = dy_f - fy_fl, tx = dx_f - fx_fl;
+    int y1 = y0 + 1, x1 = x0 + 1;
+    if (y0 < 0) { y0 = 0; y1 = 0; ty = 0.0; }
+    else if (y0 >= pc.H - 1) { y0 = pc.H - 1; y1 = pc.H - 1; ty = 0.0; }
+    if (x0 < 0) { x0 = 0; x1 = 0; tx = 0.0; }
+    else if (x0 >= pc.W - 1) { x0 = pc.W - 1; x1 = pc.W - 1; tx = 0.0; }
+    int sy0 = clamp(y0 - pc.in_y0, 0, pc.in_h - 1);
+    int sy1 = clamp(y1 - pc.in_y0, 0, pc.in_h - 1);
+    int o00 = (sy0 * pc.W + x0) * 3, o01 = (sy0 * pc.W + x1) * 3;
+    int o10 = (sy1 * pc.W + x0) * 3, o11 = (sy1 * pc.W + x1) * 3;
+    float v00 = 0.25 * (rgb_in[o00] * wb_r_eff + 2.0 * rgb_in[o00 + 1] + rgb_in[o00 + 2] * wb_b_eff);
+    float v01 = 0.25 * (rgb_in[o01] * wb_r_eff + 2.0 * rgb_in[o01 + 1] + rgb_in[o01 + 2] * wb_b_eff);
+    float v10 = 0.25 * (rgb_in[o10] * wb_r_eff + 2.0 * rgb_in[o10 + 1] + rgb_in[o10 + 2] * wb_b_eff);
+    float v11 = 0.25 * (rgb_in[o11] * wb_r_eff + 2.0 * rgb_in[o11 + 1] + rgb_in[o11 + 2] * wb_b_eff);
+    return mix(mix(v00, v01, tx), mix(v10, v11, tx), ty);
+}
+
+void pava_31(float v[31], out float out_v[31]) {
+    int b_start[31];
+    int b_len[31];
+    float b_sum[31];
+    int nb = 0;
+    for (int i = 0; i < 31; ++i) {
+        b_start[nb] = i;
+        b_len[nb] = 1;
+        b_sum[nb] = v[i];
+        ++nb;
+        while (nb >= 2 && b_sum[nb - 2] * float(b_len[nb - 1]) >= b_sum[nb - 1] * float(b_len[nb - 2])) {
+            b_sum[nb - 2] += b_sum[nb - 1];
+            b_len[nb - 2] += b_len[nb - 1];
+            --nb;
+        }
+    }
+    for (int b = 0; b < nb; ++b) {
+        float val = b_sum[b] / float(b_len[b]);
+        for (int i = b_start[b]; i < b_start[b] + b_len[b]; ++i) out_v[i] = val;
+    }
+}
+
+float stage_b2_ray_delta(float y_in[33], float sig_y, out float out_g_qual) {
+    out_g_qual = 0.0;
+    float lo0 = 0.25 * (y_in[0] + y_in[1] + y_in[2] + y_in[3]);
+    float hi0 = 0.25 * (y_in[29] + y_in[30] + y_in[31] + y_in[32]);
+    float scale_ref = max(1e-5, max(abs(lo0), abs(hi0)));
+
+    {
+        float el[4] = float[4](y_in[0], y_in[1], y_in[2], y_in[3]);
+        float er[4] = float[4](y_in[29], y_in[30], y_in[31], y_in[32]);
+        float ends[8] = float[8](el[0], el[1], el[2], el[3], er[0], er[1], er[2], er[3]);
+        for (int i = 1; i < 4; ++i) {
+            float vl = el[i], vr = er[i];
+            int jl = i - 1, jr = i - 1;
+            while (jl >= 0 && el[jl] > vl) { el[jl + 1] = el[jl]; --jl; }
+            el[jl + 1] = vl;
+            while (jr >= 0 && er[jr] > vr) { er[jr + 1] = er[jr]; --jr; }
+            er[jr + 1] = vr;
+        }
+        for (int i = 1; i < 8; ++i) {
+            float v = ends[i];
+            int j = i - 1;
+            while (j >= 0 && ends[j] > v) { ends[j + 1] = ends[j]; --j; }
+            ends[j + 1] = v;
+        }
+        float bg = 0.5 * (ends[3] + ends[4]);
+        float med_l = 0.5 * (el[1] + el[2]);
+        float med_r = 0.5 * (er[1] + er[2]);
+        float z_pos = -1e30, z_neg = -1e30;
+        for (int i = 9; i <= 23; ++i) {
+            float d = y_in[i] - bg;
+            z_pos = max(z_pos, d);
+            z_neg = max(z_neg, -d);
+        }
+        float sgn_l = (z_pos >= z_neg) ? 1.0 : -1.0;
+        float z_l[33];
+        float peak_l = 0.0, neg_l = 0.0, mass_l = 0.0;
+        int peak_idx = 16;
+        for (int i = 0; i < 33; ++i) {
+            float zv = sgn_l * (y_in[i] - bg);
+            z_l[i] = zv;
+            if (i >= 9 && i <= 23 && zv > peak_l) { peak_l = zv; peak_idx = i; }
+            neg_l = max(neg_l, -zv);
+            mass_l += zv;
+        }
+        float lim_pk = max(6.0 * sig_y, 0.025 * scale_ref);
+        float lim_neg = max(3.0 * sig_y, 0.10 * peak_l);
+        float lim_ep = max(3.0 * sig_y, 0.05 * peak_l);
+        float g_dist = 1.0 - sstep_c1(4.5, 6.5, float(abs(peak_idx - 16)));
+        float g_pk = sstep_c1(0.85 * lim_pk, 1.15 * lim_pk, peak_l);
+        float g_neg = 1.0 - sstep_c1(0.90 * lim_neg, 1.25 * lim_neg, neg_l);
+        float g_ep = 1.0 - sstep_c1(0.90 * lim_ep, 1.30 * lim_ep, abs(med_l - med_r));
+        float fl_l = 0.5 * (max(0.0, z_l[max(0, peak_idx - 5)]) + max(0.0, z_l[max(0, peak_idx - 6)]));
+        float fl_r = 0.5 * (max(0.0, z_l[min(32, peak_idx + 5)]) + max(0.0, z_l[min(32, peak_idx + 6)]));
+        float ext_mx = 0.0;
+        for (int i = 0; i < 33; ++i) {
+            if (abs(i - peak_idx) >= 6) ext_mx = max(ext_mx, z_l[i]);
+        }
+        float flank_mx = max(max(fl_l, fl_r), 0.80 * ext_mx);
+        float lim_fl = max(2.5 * sig_y, 0.16 * peak_l);
+        float g_flank = 1.0 - sstep_c1(0.85 * lim_fl, 1.20 * lim_fl, flank_mx);
+        float g_line = g_dist * g_pk * g_neg * g_ep * g_flank;
+        if (g_line > 1e-4 && mass_l > 1e-6) {
+            float m_loc = 0.0, m_loc_signed = 0.0;
+            int k0 = max(0, peak_idx - 6), k1 = min(32, peak_idx + 6);
+            for (int i = k0; i <= k1; ++i) {
+                m_loc += max(0.0, z_l[i]);
+                m_loc_signed += z_l[i];
+            }
+            float target_mass = max(1e-6, m_loc_signed);
+            float sig_tgt2_l = (pc.out_scale == 2) ? 0.25 : 0.1296;
+            float sig_base = clamp(sqrt(max(0.16, pc.psf_sigma_tile * pc.psf_sigma_tile - sig_tgt2_l)), 0.45, 2.20);
+            float sig_cap = min(1.60, 2.3 * pc.psf_sigma_tile + 0.40);
+            float sig_l = clamp(0.37 * (m_loc / max(1e-6, peak_l)), sig_base, max(sig_base, sig_cap));
+            float inv_2s2_l = 0.5 / (sig_l * sig_l);
+            float hk_l[9], col_h[33];
+            for (int i = 0; i < 33; ++i) col_h[i] = 0.0;
+            float hsum_l = 0.0;
+            for (int d = 0; d < 9; ++d) {
+                float td = float(d - 4);
+                hk_l[d] = exp(-td * td * inv_2s2_l);
+                hsum_l += hk_l[d];
+            }
+            float inv_hs_l = 1.0 / hsum_l;
+            for (int d = 0; d < 9; ++d) hk_l[d] *= inv_hs_l;
+            for (int r = 0; r < 33; ++r) {
+                for (int d = 0; d < 9; ++d) col_h[clamp(r + d - 4, 0, 32)] += hk_l[d];
+            }
+            float ns_r = sig_y / max(1e-6, peak_l);
+            float lam_l = min(0.05, ns_r * ns_r) + 0.0002;
+            float step_l = 1.0 / (1.12 + 16.0 * lam_l);
+            float s_l[33], z_cur[33], tmp_h[33], grad_l[33], nxt_l[33];
+            float init_dot = 0.0;
+            for (int i = 0; i < 33; ++i) {
+                s_l[i] = (i >= k0 && i <= k1) ? max(0.0, z_l[i]) : 0.0;
+                init_dot += col_h[i] * s_l[i];
+            }
+            float sc_i = (init_dot > 1e-12) ? (target_mass / init_dot) : (target_mass * (1.0 / 33.0));
+            for (int i = 0; i < 33; ++i) {
+                s_l[i] = (init_dot > 1e-12) ? (s_l[i] * sc_i) : sc_i;
+                z_cur[i] = s_l[i];
+            }
+            float t_l = 1.0;
+            for (int it = 0; it < 32; ++it) {
+                for (int r = 0; r < 33; ++r) {
+                    float hz = 0.0;
+                    for (int d = 0; d < 9; ++d) hz += hk_l[d] * z_cur[clamp(r + d - 4, 0, 32)];
+                    tmp_h[r] = hz - z_l[r];
+                    grad_l[r] = 0.0;
+                }
+                for (int r = 0; r < 33; ++r) {
+                    float rv = tmp_h[r];
+                    for (int d = 0; d < 9; ++d) grad_l[clamp(r + d - 4, 0, 32)] += hk_l[d] * rv;
+                }
+                for (int r = 0; r < 32; ++r) {
+                    float d1 = lam_l * (z_cur[r + 1] - z_cur[r]);
+                    grad_l[r] -= d1;
+                    grad_l[r + 1] += d1;
+                }
+                for (int i = 0; i < 33; ++i) tmp_h[i] = z_cur[i] - step_l * grad_l[i];
+                proj_wsimplex_33(tmp_h, col_h, target_mass, nxt_l);
+                float rdot = 0.0;
+                for (int i = 0; i < 33; ++i) rdot += (z_cur[i] - nxt_l[i]) * (nxt_l[i] - s_l[i]);
+                if (rdot > 0.0) t_l = 1.0;
+                float nt = 0.5 * (1.0 + sqrt(1.0 + 4.0 * t_l * t_l));
+                float mom = (t_l - 1.0) / nt;
+                for (int i = 0; i < 33; ++i) {
+                    z_cur[i] = nxt_l[i] + mom * (nxt_l[i] - s_l[i]);
+                    s_l[i] = nxt_l[i];
+                }
+                t_l = nt;
+            }
+            float u_line_16 = bg + sgn_l * s_l[16];
+            out_g_qual = 2.5 * g_line;
+            return 0.72 * (u_line_16 - y_in[16]);
+        }
+    }
+
+    float sign_f = (hi0 >= lo0) ? 1.0 : -1.0;
+    float span = abs(hi0 - lo0);
+    float span_thr = max(6.0 * sig_y, 0.08 * scale_ref);
+    if (span <= span_thr) return 0.0;
+
+    float y[33];
+    for (int i = 0; i < 33; ++i) y[i] = sign_f * y_in[i];
+    float lo = sign_f * ((hi0 >= lo0) ? lo0 : hi0);
+    float hi = lo + span;
+    float t_span = clamp((span - span_thr) / (4.0 * sig_y + 0.6 * span_thr), 0.0, 1.0);
+
+    float over_sh = 0.0;
+    float f_tr = 0.0;
+    float tr_lo0 = lo + 0.09 * span, tr_lo1 = lo + 0.15 * span;
+    float tr_hi0 = hi - 0.15 * span, tr_hi1 = hi - 0.09 * span;
+    for (int i = 0; i < 33; ++i) {
+        over_sh = max(over_sh, max(y[i] - hi, lo - y[i]));
+        f_tr += sstep_c1(tr_lo0, tr_lo1, y[i]) * (1.0 - sstep_c1(tr_hi0, tr_hi1, y[i]));
+    }
+    float neg_tv = 0.0;
+    for (int i = 0; i < 32; ++i) neg_tv += max(0.0, (y[i] - y[i + 1]) - 1.5 * sig_y);
+
+    float sh_lim = 0.012 * span + 2.8 * sig_y;
+    if (over_sh >= sh_lim) {
+        float sh_veto_lim = 0.025 * span + 4.0 * sig_y;
+        if (over_sh >= sh_veto_lim && neg_tv < 0.25 * span) {
+            float g_shv = t_span * sstep_c1(sh_veto_lim, 1.50 * sh_veto_lim, over_sh) *
+                          (1.0 - sstep_c1(0.18 * span, 0.25 * span, neg_tv));
+            out_g_qual = 2.5 * g_shv;
+        }
+        return 0.0;
+    }
+
+    float tv_lim = 0.06 * span;
+    if (neg_tv >= tv_lim) return 0.0;
+
+    float tr_lim = (pc.out_scale == 2)
+        ? max(7.0, 3.4 * pc.psf_sigma_tile + 2.5)
+        : max(5.0, 3.4 * pc.psf_sigma_tile + 2.2);
+    if (f_tr > tr_lim) {
+        out_g_qual = 2.5 * t_span * sstep_c1(tr_lim, tr_lim + 2.5, f_tr);
+        return 0.0;
+    }
+
+    float ep_err = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        ep_err = max(ep_err, abs(y[i] - lo));
+        ep_err = max(ep_err, abs(y[27 + i] - hi));
+    }
+    float ep_lim = 0.025 * span + 3.0 * sig_y;
+    if (ep_err >= ep_lim) return 0.0;
+
+    float t_ep = clamp((ep_lim - ep_err) / max(1e-6, 0.4 * ep_lim), 0.0, 1.0);
+    float t_sh = clamp((sh_lim - over_sh) / max(1e-6, 0.4 * sh_lim), 0.0, 1.0);
+    float t_tv = clamp((tv_lim - neg_tv) / max(1e-6, 0.4 * tv_lim), 0.0, 1.0);
+    float g_lin = t_span * t_ep * t_sh * t_tv;
+    float g_qual = g_lin * g_lin * (3.0 - 2.0 * g_lin);
+    if (g_qual <= 1e-5) return 0.0;
+
+    float sig_tgt2 = (pc.out_scale == 2) ? 0.25 : 0.1296;
+    float sig_eff = clamp(sqrt(max(0.16, pc.psf_sigma_tile * pc.psf_sigma_tile - sig_tgt2)), 0.45, 2.20);
+    float inv_2s2 = 0.5 / (sig_eff * sig_eff);
+    float hk[9];
+    float hsum = 0.0;
+    for (int d = 0; d < 9; ++d) {
+        float td = float(d - 4);
+        hk[d] = exp(-td * td * inv_2s2);
+        hsum += hk[d];
+    }
+    float inv_hs = 1.0 / hsum, h2_sum = 0.0;
+    for (int d = 0; d < 9; ++d) { hk[d] *= inv_hs; h2_sum += hk[d] * hk[d]; }
+    float ck2_sum = 0.0;
+    for (int b = -8; b <= 8; ++b) {
+        float c_b = 0.0;
+        for (int d = 0; d < 9; ++d) {
+            int d2 = d + b;
+            if (d2 >= 0 && d2 < 9) c_b += hk[d] * hk[d2];
+        }
+        ck2_sum += c_b * c_b;
+    }
+
+    float ratio_ns = (sig_y / max(1e-6, span)) / 0.004;
+    float lam = 0.0025 * max(1.0, pow(max(1e-6, ratio_ns), 1.35));
+    float step_f = 1.0 / (1.12 + 16.0 * lam);
+
+    float s_f[33], z_f[33], tmp_h[33], grad[33], p_in[31], iso_mid[31];
+    s_f[0] = lo; z_f[0] = lo;
+    s_f[32] = hi; z_f[32] = hi;
+    for (int i = 1; i < 32; ++i) p_in[i - 1] = clamp(y[i], lo, hi);
+    pava_31(p_in, iso_mid);
+    for (int i = 0; i < 31; ++i) {
+        float v = clamp(iso_mid[i], lo, hi);
+        s_f[i + 1] = v;
+        z_f[i + 1] = v;
+    }
+
+    float t_f = 1.0;
+    for (int it = 0; it < 16; ++it) {
+        for (int r = 0; r < 33; ++r) {
+            float hz = 0.0;
+            for (int d = 0; d < 9; ++d) hz += hk[d] * z_f[clamp(r + d - 4, 0, 32)];
+            tmp_h[r] = hz - y[r];
+            grad[r] = 0.0;
+        }
+        for (int r = 0; r < 33; ++r) {
+            float rv = tmp_h[r];
+            for (int d = 0; d < 9; ++d) grad[clamp(r + d - 4, 0, 32)] += hk[d] * rv;
+        }
+        for (int r = 0; r < 31; ++r) {
+            float d2 = lam * (z_f[r] - 2.0 * z_f[r + 1] + z_f[r + 2]);
+            grad[r] += d2; grad[r + 1] -= 2.0 * d2; grad[r + 2] += d2;
+        }
+        for (int i = 1; i < 32; ++i) p_in[i - 1] = z_f[i] - step_f * grad[i];
+        pava_31(p_in, iso_mid);
+        float nt = 0.5 * (1.0 + sqrt(1.0 + 4.0 * t_f * t_f));
+        float mom = (t_f - 1.0) / nt;
+        z_f[0] = lo; s_f[0] = lo;
+        z_f[32] = hi; s_f[32] = hi;
+        for (int i = 0; i < 31; ++i) {
+            float nxv = clamp(iso_mid[i], lo, hi);
+            z_f[i + 1] = nxv + mom * (nxv - s_f[i + 1]);
+            s_f[i + 1] = nxv;
+        }
+        t_f = nt;
+    }
+
+    for (int r = 0; r < 33; ++r) {
+        float hs = 0.0;
+        for (int d = 0; d < 9; ++d) hs += hk[d] * s_f[clamp(r + d - 4, 0, 32)];
+        tmp_h[r] = y[r] - hs;
+        grad[r] = 0.0;
+    }
+    for (int r = 0; r < 33; ++r) {
+        float rv = tmp_h[r];
+        for (int d = 0; d < 9; ++d) grad[clamp(r + d - 4, 0, 32)] += hk[d] * rv;
+    }
+    float t_val = 0.0;
+    for (int i = 0; i < 33; ++i) t_val += grad[i] * grad[i];
+    float sig_mod = 0.006 * span;
+    float var_ref = sig_y * sig_y + sig_mod * sig_mod;
+    float e0 = var_ref * (33.0 * h2_sum);
+    float sd0 = var_ref * sqrt(66.0 * ck2_sum);
+    float alpha_bg = (t_val > e0 + 2.6 * sd0)
+        ? clamp((t_val - e0 - 2.6 * sd0) / max(1e-12, t_val - e0), 0.0, 1.0)
+        : 0.0;
+
+    float bg_16 = 0.0;
+    if (alpha_bg > 0.0) {
+        float mu_bg = max(0.08, 12.0 * lam) / max(0.05, alpha_bg);
+        const float norm_b = 0.24618298;
+        for (int m = 1; m < 4; m += 2) {
+            float wm = 3.14159265 * float(m + 1) * (1.0 / 33.0);
+            float proj_m = 0.0;
+            for (int i = 0; i < 33; ++i) proj_m += norm_b * cos(wm * (float(i) + 0.5)) * tmp_h[i];
+            float gm = exp(-0.5 * sig_eff * sig_eff * wm * wm);
+            float cm = 2.0 - 2.0 * cos(wm);
+            float theta_m = (gm * proj_m) / (gm * gm + mu_bg * cm * cm + 1.0e-4);
+            bg_16 += norm_b * ((m == 1) ? -1.0 : 1.0) * theta_m;
+        }
+    }
+    float w_h = alpha_bg * alpha_bg * (3.0 - 2.0 * alpha_bg);
+    float u_center = sign_f * (s_f[16] + w_h * bg_16);
+    out_g_qual = g_qual;
+    return pc.str * (u_center - y_in[16]);
+}
+
 void main() {
     int tid = int(gl_LocalInvocationIndex);
     int wgx = int(gl_WorkGroupID.x), wgy = int(gl_WorkGroupID.y);
@@ -47,10 +463,10 @@ void main() {
     int gy = wgy * 16 + int(gl_LocalInvocationID.y);
 
     if (tid == 0) {
-        int tr0 = clamp((wgy * 16) / 40, 0, pc.nr_band - 1);
-        int tr1 = clamp((min(pc.band_h - 1, wgy * 16 + 15)) / 40, 0, pc.nr_band - 1);
-        int tc0 = clamp((wgx * 16) / 40, 0, pc.nc - 1);
-        int tc1 = clamp((min(pc.W - 1, wgx * 16 + 15)) / 40, 0, pc.nc - 1);
+        int tr0 = clamp((wgy * 16) / 32, 0, pc.nr_band - 1);
+        int tr1 = clamp((min(pc.band_h - 1, wgy * 16 + 15)) / 32 + 1, 0, pc.nr_band - 1);
+        int tc0 = clamp((wgx * 16) / 32, 0, pc.nc - 1);
+        int tc1 = clamp((min(pc.W - 1, wgx * 16 + 15)) / 32 + 1, 0, pc.nc - 1);
         uint aa = 0u;
         for (int tr = tr0; tr <= tr1; ++tr) {
             for (int tc = tc0; tc <= tc1; ++tc) {
@@ -86,11 +502,21 @@ void main() {
     for (int idx = tid; idx < 400; idx += 256) {
         int sy = idx / 20, sx = idx % 20;
         int ny_g = pc.band_y0 + wy_base + sy - 2;
-        if (ny_g < 0) ny_g = -ny_g;
-        if (ny_g >= pc.H) ny_g = max(0, 2 * pc.H - 2 - ny_g);
+        if (pc.H <= 1) ny_g = 0;
+        else {
+            while (ny_g < 0 || ny_g >= pc.H) {
+                if (ny_g < 0) ny_g = -ny_g;
+                if (ny_g >= pc.H) ny_g = 2 * pc.H - 2 - ny_g;
+            }
+        }
         int nx_g = wx_base + sx - 2;
-        if (nx_g < 0) nx_g = -nx_g;
-        if (nx_g >= pc.W) nx_g = max(0, 2 * pc.W - 2 - nx_g);
+        if (pc.W <= 1) nx_g = 0;
+        else {
+            while (nx_g < 0 || nx_g >= pc.W) {
+                if (nx_g < 0) nx_g = -nx_g;
+                if (nx_g >= pc.W) nx_g = 2 * pc.W - 2 - nx_g;
+            }
+        }
         int in_off = (clamp(ny_g - pc.in_y0, 0, pc.in_h - 1) * pc.W + nx_g) * 3;
         sb0[sy][sx] = rgb_in[in_off + 0];
         sb1[sy][sx] = rgb_in[in_off + 1];
@@ -100,18 +526,70 @@ void main() {
 
     float pix_rms = 0.0, pix_chg = 0.0;
     if (gx < pc.W && gy < pc.band_h) {
-        int ti = (gy / 40) * pc.nc + (gx / 40);
+        int qy = gy / 32, qx = gx / 32;
+        int qy1 = min(pc.nr_band - 1, qy + 1), qx1 = min(pc.nc - 1, qx + 1);
+        bool px_act = (tile_act[qy * pc.nc + qx] > 1e-4) ||
+                      (tile_act[qy * pc.nc + qx1] > 1e-4) ||
+                      (tile_act[qy1 * pc.nc + qx] > 1e-4) ||
+                      (tile_act[qy1 * pc.nc + qx1] > 1e-4);
         int sy = int(gl_LocalInvocationID.y) + 2;
         int sx = int(gl_LocalInvocationID.x) + 2;
         float o_arr[3] = float[3](sb0[sy][sx], sb1[sy][sx], sb2[sy][sx]);
         int out_off = (gy * pc.W + gx) * 3;
 
-        if (tile_act[ti] <= 1e-4) {
+        if (!px_act) {
             rgb_dec[out_off + 0] = o_arr[0];
             rgb_dec[out_off + 1] = o_arr[1];
             rgb_dec[out_off + 2] = o_arr[2];
         } else {
             float d_arr[3] = float[3](rgb_dec[out_off + 0], rgb_dec[out_off + 1], rgb_dec[out_off + 2]);
+            if (pc.is_astro == 0 && pc.psf_sigma_tile >= 0.40 && pc.H >= 36 && pc.W >= 36) {
+                float y_c0 = 0.25 * (o_arr[0] * wb_r_eff + 2.0 * o_arr[1] + o_arr[2] * wb_b_eff);
+                float y_l = 0.25 * (sb0[sy][sx - 1] * wb_r_eff + 2.0 * sb1[sy][sx - 1] + sb2[sy][sx - 1] * wb_b_eff);
+                float y_r = 0.25 * (sb0[sy][sx + 1] * wb_r_eff + 2.0 * sb1[sy][sx + 1] + sb2[sy][sx + 1] * wb_b_eff);
+                float y_u = 0.25 * (sb0[sy - 1][sx] * wb_r_eff + 2.0 * sb1[sy - 1][sx] + sb2[sy - 1][sx] * wb_b_eff);
+                float y_d = 0.25 * (sb0[sy + 1][sx] * wb_r_eff + 2.0 * sb1[sy + 1][sx] + sb2[sy + 1][sx] * wb_b_eff);
+                float y_ul = 0.25 * (sb0[sy - 1][sx - 1] * wb_r_eff + 2.0 * sb1[sy - 1][sx - 1] + sb2[sy - 1][sx - 1] * wb_b_eff);
+                float y_ur = 0.25 * (sb0[sy - 1][sx + 1] * wb_r_eff + 2.0 * sb1[sy - 1][sx + 1] + sb2[sy - 1][sx + 1] * wb_b_eff);
+                float y_dl = 0.25 * (sb0[sy + 1][sx - 1] * wb_r_eff + 2.0 * sb1[sy + 1][sx - 1] + sb2[sy + 1][sx - 1] * wb_b_eff);
+                float y_dr = 0.25 * (sb0[sy + 1][sx + 1] * wb_r_eff + 2.0 * sb1[sy + 1][sx + 1] + sb2[sy + 1][sx + 1] * wb_b_eff);
+                float gx_y = 0.5 * (y_r - y_l), gy_y = 0.5 * (y_d - y_u);
+                float hxx = 0.5 * (y_r - 2.0 * y_c0 + y_l);
+                float hyy = 0.5 * (y_d - 2.0 * y_c0 + y_u);
+                float hxy = 0.125 * (y_dr - y_dl - y_ur + y_ul);
+                float txx = gx_y * gx_y + hxx * hxx + hxy * hxy;
+                float txy = gx_y * gy_y + (hxx + hyy) * hxy;
+                float tyy = gy_y * gy_y + hxy * hxy + hyy * hyy;
+                float df_t = txx - tyy;
+                float disc_t = sqrt(max(0.0, df_t * df_t + 4.0 * txy * txy));
+                float feat2 = 0.5 * (txx + tyy + disc_t);
+                float yp = max(0.0, y_c0);
+                float var_y = max(1e-12, (pc.rv + yp * (pc.sh + pc.quad * yp)) * 0.375);
+                float g2_thr = max(25.0 * var_y, 1e-4 * yp * yp + 1e-12);
+                if (feat2 > g2_thr) {
+                    float vx_t = (df_t >= 0.0) ? (df_t + disc_t) : (2.0 * txy);
+                    float vy_t = (df_t >= 0.0) ? (2.0 * txy) : (disc_t - df_t);
+                    float inv_gn = 1.0 / sqrt(max(1e-20, vx_t * vx_t + vy_t * vy_t));
+                    float nx = vx_t * inv_gn, ny = vy_t * inv_gn;
+                    int gy_g = pc.band_y0 + gy;
+                    float y_ray[33];
+                    for (int kr = 0; kr < 33; ++kr) {
+                        float tr_s = float(kr - 16);
+                        y_ray[kr] = sample_lum_in(gy_g, gx, tr_s * ny, tr_s * nx, wb_r_eff, wb_b_eff);
+                    }
+                    float g_qual_b2 = 0.0;
+                    float dy_cert = stage_b2_ray_delta(y_ray, sqrt(var_y), g_qual_b2);
+                    if (g_qual_b2 > 0.0) {
+                        float t_g2 = clamp((feat2 - g2_thr) / g2_thr, 0.0, 1.0);
+                        float w_b2 = min(0.95, 0.38 * g_qual_b2) * (t_g2 * t_g2 * (3.0 - 2.0 * t_g2));
+                        float dy_w = 0.25 * ((d_arr[0] - o_arr[0]) * wb_r_eff + 2.0 * (d_arr[1] - o_arr[1]) + (d_arr[2] - o_arr[2]) * wb_b_eff);
+                        float adj_wb = w_b2 * (dy_cert - dy_w);
+                        d_arr[0] += adj_wb * inv_wb3[0];
+                        d_arr[1] += adj_wb;
+                        d_arr[2] += adj_wb * inv_wb3[2];
+                    }
+                }
+            }
             float g_focus = 1.0;
             if (pc.has_focus != 0) {
                 float fy_c = clamp((float(pc.band_y0 + gy) + 0.5) * (float(pc.focus_h) / float(pc.H)) - 0.5, 0.0, float(pc.focus_h - 1));
@@ -138,19 +616,19 @@ void main() {
                 float wbk = wb3[k];
                 float vc = o_arr[k];
                 float v0_wb = vc * wbk;
+                vec2 pv0 = eval_prom_ch_r12(k, wbk, sy, sx);
                 float gx_d = 0.5 * (read_sb(k, sy, sx + 1) - read_sb(k, sy, sx - 1)) * wbk;
                 float gy_d = 0.5 * (read_sb(k, sy + 1, sx) - read_sb(k, sy - 1, sx)) * wbk;
                 float lx_d = 0.5 * (read_sb(k, sy, sx + 1) - 2.0 * vc + read_sb(k, sy, sx - 1)) * wbk;
                 float ly_d = 0.5 * (read_sb(k, sy + 1, sx) - 2.0 * vc + read_sb(k, sy - 1, sx)) * wbk;
-                float energy_wb = gx_d * gx_d + gy_d * gy_d + 0.5 * (lx_d * lx_d + ly_d * ly_d);
+                float energy_wb = gx_d * gx_d + gy_d * gy_d + 0.5 * (lx_d * lx_d + ly_d * ly_d + pv0.x * pv0.x + pv0.y * pv0.y);
                 float vp = max(0.0, v0_wb);
                 float var_wb = max(1e-12, pc.rv + vp * (pc.sh + pc.quad * vp));
                 float gate_k = g_focus * (max(0.0, energy_wb - 2.4 * var_wb) / (energy_wb + 5.5 * var_wb + 1e-12));
                 float sig_k = sqrt(var_wb);
-                float sig_dk = 1.2247449 * sig_k;
+                float sig_dk = max(1.2247449 * sig_k, 1e-4 * max(1e-3, abs(v0_wb)));
                 sig_wb[k] = sig_k;
 
-                vec2 pv0 = eval_prom_ch(k, wbk, sy, sx);
                 float mn3 = v0_wb, mx3 = v0_wb, nb_p = 0.0, nb_v = 0.0;
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
@@ -163,19 +641,20 @@ void main() {
                         nb_v = max(nb_v, pvn.y);
                     }
                 }
-                float lk = 0.0, hk = 0.0;
-                if (pv0.x > 2.5 * sig_dk && pv0.y <= 1.5 * sig_dk) {
-                    lk = 0.0;
-                    hk = 0.36 * pv0.x + 1.5 * sig_k;
-                } else if (pv0.y > 2.5 * sig_dk && pv0.x <= 1.5 * sig_dk) {
-                    lk = -(0.36 * pv0.y + 1.5 * sig_k);
-                    hk = 0.0;
-                } else {
-                    lk = (mn3 - v0_wb) - 0.5 * sig_k;
-                    hk = (mx3 - v0_wb) + 0.5 * sig_k;
-                    if (nb_p > 3.0 * sig_dk && pv0.y <= 2.5 * sig_dk) lk = max(lk, -0.15 * sig_k);
-                    if (nb_v > 3.0 * sig_dk && pv0.x <= 2.5 * sig_dk) hk = min(hk, 0.15 * sig_k);
-                }
+                float w_pk = sstep_c1(1.8 * sig_dk, 3.0 * sig_dk, pv0.x) * (1.0 - sstep_c1(1.0 * sig_dk, 2.0 * sig_dk, pv0.y));
+                float w_vl = sstep_c1(1.8 * sig_dk, 3.0 * sig_dk, pv0.y) * (1.0 - sstep_c1(1.0 * sig_dk, 2.0 * sig_dk, pv0.x));
+                float w_nb_p = sstep_c1(2.2 * sig_dk, 3.6 * sig_dk, nb_p) * (1.0 - sstep_c1(1.8 * sig_dk, 3.0 * sig_dk, pv0.y));
+                float w_nb_v = sstep_c1(2.2 * sig_dk, 3.6 * sig_dk, nb_v) * (1.0 - sstep_c1(1.8 * sig_dk, 3.0 * sig_dk, pv0.x));
+                float w_nb_any = w_nb_p + w_nb_v - w_nb_p * w_nb_v;
+                float lk_base = (1.0 - w_nb_v) * (mn3 - v0_wb) - (1.0 - 0.85 * w_nb_any) * 0.5 * sig_k;
+                float hk_base = (1.0 - w_nb_p) * (mx3 - v0_wb) + (1.0 - 0.85 * w_nb_any) * 0.5 * sig_k;
+                float hk_pk = 1.65 * pv0.x + 1.5 * sig_k;
+                float lk_vl = -min(1.65 * pv0.y, max(0.0, v0_wb)) - 1.5 * sig_k;
+                float w_sum = max(1.0, w_pk + w_vl);
+                float a_pk = w_pk / w_sum, a_vl = w_vl / w_sum;
+                float a_bs = max(0.0, 1.0 - a_pk - a_vl);
+                float lk = a_bs * lk_base + a_vl * lk_vl;
+                float hk = a_bs * hk_base + a_pk * hk_pk;
                 lo_wb[k] = lk;
                 hi_wb[k] = hk;
                 delta_wb[k] = clamp(gate_k * hl_mul * ((d_arr[k] - vc) * wbk), lk, hk);
@@ -206,16 +685,14 @@ void main() {
             }
             vr *= inv9; vg *= inv9; vb *= inv9; crg *= inv9; cbg *= inv9;
             float var_g_nse = sig_wb[1] * sig_wb[1];
-            float w_neut = 0.0;
-            if (vg > 2.5 * var_g_nse) {
-                float corr_min = min(crg, cbg) / max(1e-12, vg);
-                float ratio_max = max(vr, vb) / max(1e-12, vg);
-                w_neut = clamp((corr_min - 0.50) * 4.0, 0.0, 1.0) *
-                         clamp((2.20 - ratio_max) * (1.0 / 0.60), 0.0, 1.0);
-            } else {
-                float base_v = vg + var_g_nse;
-                w_neut = clamp((3.5 * base_v - max(vr, vb)) / max(1e-12, 1.5 * base_v), 0.0, 1.0);
-            }
+            float corr_min = min(crg, cbg) / max(1e-12, vg);
+            float ratio_max = max(vr, vb) / max(1e-12, vg);
+            float w_neut_edge = clamp((corr_min - 0.50) * 4.0, 0.0, 1.0) *
+                                clamp((2.20 - ratio_max) * (1.0 / 0.60), 0.0, 1.0);
+            float base_v = vg + var_g_nse;
+            float w_neut_flat = clamp((3.5 * base_v - max(vr, vb)) / max(1e-12, 1.5 * base_v), 0.0, 1.0);
+            float t_vg = sstep_c1(1.8 * var_g_nse, 3.6 * var_g_nse, vg);
+            float w_neut = w_neut_flat + t_vg * (w_neut_edge - w_neut_flat);
             if (w_neut > 1e-5) {
                 float c_lim = (0.08 * max(0.0, mx3_y - mn3_y) + 0.75 * sig_wb[1]) * hl_mul;
                 float dcr_n = clamp(delta_wb[0] - delta_wb[1], -c_lim, c_lim);

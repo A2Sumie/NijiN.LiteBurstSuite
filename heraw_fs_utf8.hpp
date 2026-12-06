@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -31,6 +32,14 @@ inline std::string replace_ext_utf8(std::string_view utf8_path, std::string_view
     auto p = from_utf8(utf8_path);
     p.replace_extension(from_utf8(new_ext));
     return to_utf8(p);
+}
+
+inline void ensure_parent_dir_utf8(std::string_view sv) {
+    const auto p = from_utf8(sv).parent_path();
+    if (!p.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
+    }
 }
 
 } // namespace heraw_fs

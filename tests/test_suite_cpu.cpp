@@ -414,6 +414,10 @@ static void unified_v3_test() {
     // 2. N=1 native anchor Green zero-self-blur on 1x
     {
         CpuFixture f1(64, 64, false, 1);
+        for (size_t i = 0; i < f1.cov.size() / 3; ++i) {
+            f1.cov[3 * i] = 6.575f;
+            f1.cov[3 * i + 2] = 6.575f;
+        }
         for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
             float v = 0.25f + 0.15f * std::sin(1.2f * x + 0.7f * y);
             f1.frames[0][size_t(y) * 64 + x] = v;
@@ -438,6 +442,10 @@ static void unified_v3_test() {
     // 3. Signed negative dark read-noise zero-mean preservation & Fisher complement causality
     {
         CpuFixture fn(96, 96, false, 6);
+        for (size_t i = 0; i < fn.cov.size() / 3; ++i) {
+            fn.cov[3 * i] = 2.2f;
+            fn.cov[3 * i + 2] = 2.2f;
+        }
         std::mt19937 rng(12345);
         const float sig_read = 0.004f;
         std::normal_distribution<float> nd(0.0f, sig_read);

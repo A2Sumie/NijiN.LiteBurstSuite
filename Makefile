@@ -25,7 +25,7 @@ WVDC_HOST_LIB := build/wvdc/libnijinWVDC.a
 LINUX_ZLIB_NATIVE := $(shell [ -f $(SVT_DIR)/zlib-linux64/libzs.a ] && echo $(SVT_DIR)/zlib-linux64/libzs.a || echo -lz)
 LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s $(LINUX_ZLIB_NATIVE) -ldl -lm -lpthread
 HOST_GPU_OBJ :=
-HOST_TARGETS := nijinLBS
+HOST_TARGETS := nijinLBS nijinLBS_observer build/nijinLBS_observer
 else
 CXX ?= clang++
 CODEC_HOST_INC := -I$(CODEC_DIR)/mac/include -I$(CODEC_DIR)/mac/include/openjpeg-2.5 $(CODEC_STATIC_DEFS)
@@ -37,7 +37,7 @@ WVDC_HOST_LIB := build/wvdc/libnijinWVDC.a
 LCMS2_MAC_LIB := $(shell [ -f /opt/homebrew/opt/little-cms2/lib/liblcms2.a ] && echo /opt/homebrew/opt/little-cms2/lib/liblcms2.a || echo -llcms2)
 LDFLAGS := $(LCMS2_MAC_LIB) -lz -lm -lpthread -framework Metal -framework Foundation
 HOST_GPU_OBJ := heraw_gpu_metal.o
-HOST_TARGETS := nijinLBS nijinLBS_gui nijinLBS.exe nijinLBS_gui.exe nijinLBS_linux
+HOST_TARGETS := nijinLBS nijinLBS_observer build/nijinLBS_observer nijinLBS_gui nijinLBS.exe nijinLBS_gui.exe nijinLBS_linux
 endif
 
 WIN_CXX ?= x86_64-w64-mingw32-g++
@@ -64,8 +64,9 @@ LINUX_WVDC_LIB := build/wvdc_linux/libnijinWVDC.a
 LINUX_ZLIB := $(SVT_DIR)/zlib-linux64/libzs.a
 LINUX_LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s -Wl,-z,noexecstack -ldl -lm -lpthread
 
-HDRS := heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
+HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_types.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
 	heraw_wvdc_router.hpp heraw_wavelet_noise.hpp heraw_stage4c_subspace.hpp heraw_preview2_modules.hpp \
+	heraw_hq_manifold.hpp heraw_motion_surface_ref.hpp \
 	heraw_gpu_backend.hpp heraw_gpu_vulkan.hpp heraw_gpu_spirv.hpp heraw_cpu_stage45.hpp $(wildcard heraw_suite_*.hpp)
 GUI_HDRS := heraw_fs_utf8.hpp heraw_brand_assets.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_gui_i18n.hpp
 VERSION := $(shell awk '$$2 == "NIJIN_VERSION" { gsub(/"/, "", $$3); print $$3 }' heraw_version.hpp)
@@ -93,12 +94,22 @@ build/wvdc_asan/%.o: $(WVDC_DIR)/src/%.cpp $(WVDC_DIR)/include/nijinWVDC.h $(WVD
 build/wvdc_asan/libnijinWVDC.a: $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_asan/%.o,$(WVDC_SRCS))
 	ar rcs $@ $^
 
-heraw_gpu_metal.o: heraw_gpu_metal.mm heraw_gpu_backend.hpp
+heraw_gpu_metal.o: heraw_gpu_metal.mm heraw_gpu_backend.hpp heraw_types.hpp
 	$(CXX) -std=c++20 -fobjc-arc -O3 -mcpu=apple-m1 $(PMAP_FLAGS) -Wall -Wextra -Werror -c heraw_gpu_metal.mm -o heraw_gpu_metal.o
 
 nijinLBS: heraw_sr2x.cpp $(HOST_GPU_OBJ) $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
 	$(CXX) $(CXXFLAGS) heraw_sr2x.cpp $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS
 	$(if $(filter Darwin,$(UNAME_S)),strip -x nijinLBS,)
+
+observer: nijinLBS_observer build/nijinLBS_observer
+
+nijinLBS_observer: heraw_sr2x.cpp $(HOST_GPU_OBJ) $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
+	$(CXX) $(CXXFLAGS) -DNIJIN_ENABLE_LOO_TAP heraw_sr2x.cpp $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_observer
+	$(if $(filter Darwin,$(UNAME_S)),strip -x nijinLBS_observer,)
+
+build/nijinLBS_observer: nijinLBS_observer
+	@mkdir -p build
+	cp -f nijinLBS_observer build/nijinLBS_observer
 
 nijinLBS_gui: heraw_sr2x_gui_mac.mm $(GUI_HDRS)
 	$(CXX) -std=c++20 -fobjc-arc -O2 $(PMAP_FLAGS) -Wall -Wextra -Werror heraw_sr2x_gui_mac.mm -framework Cocoa -o nijinLBS_gui
@@ -126,7 +137,12 @@ $(LINUX_WVDC_LIB): $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_linux/%.o,$(WVDC_
 nijinLBS_linux: heraw_sr2x.cpp $(HDRS) $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) heraw_sr2x.cpp $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
 
-.PHONY: all asan test-vulkan-lifetime preview2-module-cli dmg windows-zip linux-tar clean
+.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour preview2-module-cli dmg windows-zip linux-tar clean
+
+test-gc2s-fold-colour: tests/test_gc2s_fold_colour.cpp heraw_types.hpp heraw_gpu_backend.hpp
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror $< -o build/test_gc2s_fold_colour
+	./build/test_gc2s_fold_colour
 
 preview2-module-cli: build/preview2_module_cli
 
@@ -166,6 +182,6 @@ linux-tar: nijinLBS_linux
 	python3 scripts/build_linux_tar.py $(VERSION) release_dist/nijinLBS-v$(VERSION)-Linux-x64.tar.gz
 
 clean:
-	rm -rf build nijinLBS nijinLBS_gui nijinLBS.exe nijinLBS_gui.exe nijinLBS_linux nijinLBS_asan \
+	rm -rf build nijinLBS nijinLBS_observer nijinLBS_gui nijinLBS.exe nijinLBS_gui.exe nijinLBS_linux nijinLBS_asan \
 		heraw_gpu_metal.o heraw_gpu_metal_asan.o heraw_sr2x_gui_res.o \
 		NijiN.LiteBurstSuite.app NijiN.LiteBurstScaler.app *.dSYM shaders/*.spv

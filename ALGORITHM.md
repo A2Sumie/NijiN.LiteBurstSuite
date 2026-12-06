@@ -91,14 +91,14 @@ Log-luminance binning extracts flat micro-patches to blindly regress readout var
 
 ---
 
-### Stage 4: Curvature-Modulated Structure-Tensor Green Fusion, `±4 EV` AEB GLS & `1x` Huber Chroma Pyramid
+### Stage 4: Curvature-Modulated Structure-Tensor Green Fusion, `±4 EV` AEB GLS & Native-Grid Chroma
 
 1. **Smooth structure tensor, 4-DOF normal curvature & adaptive elliptical kernel (`2×` / `1×` Unified)**:
    - Computes $J = G_\rho * (\nabla I \nabla I^\top)$ eigenvectors, dominant tangent angle $\theta = \frac{1}{2}\arctan2(2J_{xy}, J_{xx}-J_{yy})$, and SNR-gated anisotropy $A \in [0, 1]$, stretching $\sigma_\parallel \to 0.64$ along edges and compressing $\sigma_\perp \to 0.28$ across edges, modulated by 4-DOF second-order normal curvature to stay tight around corners and fine line tips. For `2×` green reconstruction, a single-pass `2×2` subpixel batch evaluates all four quads simultaneously (`NEON` / `AVX2` / GPU) and outputs direct V3 `global_eta` without redundant post-pass recomputation.
 2. **Automatic `±4 EV` AEB native-variance GLS weighting & raised-cosine highlight taper**: Whenever burst exposures vary (EXIF EV span or scene-median ratio), per-frame native measurement noise weights combine inverse variance with relative exposure ratio $e_n$:
    $$w_n^{\text{GLS}}(y) = \frac{e_n^2}{\sigma_{0,n}^2 + g_n \cdot \max(0, y / e_n) + \sigma_{q,n}^2(y / e_n)} \cdot \tau_{\text{sat}}(y_n)$$
    where $\tau_{\text{sat}}$ smoothly tapers frames entering `[0.82, 0.99] * white_n` via raised cosine, extracting highlight headroom from `-4 EV` brackets and deep shadows from `+4 EV` brackets seamlessly in linear space while keeping exact noise variance tracking $\eta_{\text{eff}} = \langle \sum \alpha_k^2 / (\sum \alpha_k)^2 \rangle$.
-3. **`1×` sensor-grid chroma fusion + `L=3` odd-symmetric Huber pyramid**: Computes white-balanced $\Delta R = w_R R - G$, $\Delta B = w_B B - G$ directly on the `1×` native chroma carrier grid (cutting `2×` chroma fusion memory bandwidth by `4×`), smooths across `L = 3` odd-symmetric luma-edge-stopped Huber bilateral scales, and upsamples `2×` via signed dyadic interpolation before adding high-resolution $G_{\text{sr}}$, eliminating demosaicing zippering and false color.
+3. **Native chroma and five-level GC2S (Stage 5B)**: Both output scales fuse $\Delta R=w_R R-G$ and $\Delta B=w_B B-G$ on the native grid. Each coarse cell retains two connected components. A small isolated component can borrow a parent estimate only when their green levels agree at that scale; at the finest level, an overflow component keeps its own estimate. Two exposure folds supply an independent spatial contrast estimate per colour. Their agreement restores repeatable red or blue detail, including marks with little green contrast. The `2×` path interpolates this chroma onto its finer green grid. In photographic flux sharpening, proportional RGB plateaus share the brightness transport and its spatial weights; independently supported chromatic edges retain per-colour transport.
 
 ---
 
@@ -157,7 +157,7 @@ loss = (torch.abs(pred - gt) * pixel_weight).sum() / (pixel_weight.sum() * 3.0 +
 
 Unified V3 (`M0–M5` + full-GPU `C13` + `M5-A`/`M5-B` + fused Stage 6) runs natively across **`CPU`** (`ARM64 NEON` / `x86_64 AVX2+FMA`), **macOS `Metal`** (`49` native MSL kernels), and **Windows/Linux `Vulkan 1.0`** (`49` embedded SPIR-V shaders) for both `1×` and `2×` reconstruction:
 - **`C13` Sensor Cleanup (`6` kernels)**: Scene consensus median + radix-sorted `4`-phase row/column pattern removal + warm-pixel map (`1.28s`/`1.32s` GPU vs `2.28s`/`2.19s` CPU at 45.7 MP, `2.98e-8` parity).
-- **Stage 4+5 V3 (`12` kernels)**: Curvature-modulated structure-tensor green fusion (`±4 EV` AEB GLS) + direct `global_eta`, `1×` `L=3` odd-symmetric Huber chroma pyramid, 16-band exact-integral NLT-VST, shared-memory `64×64` Hermitian half-plane COLA 2D FFT 4-octave SURE with `tile_dv` energy conservation (`~8e-6` Stage 4+5 MAE vs CPU), and `fisher_comp_out` export.
+- **Stage 4+5 V3**: Curvature-modulated green fusion (`±4 EV` AEB GLS), direct `global_eta`, five-level native-grid GC2S chroma, exact-integral NLT-VST, `64×64` COLA FFT with four-octave SURE shrinkage, and `fisher_comp_out` export. CPU, Metal and Vulkan use the same component and two-fold colour rules.
 - **`M5-A` & `M5-B` (`6` kernels)**: `M5-A` Morozov GLS with `3×3` bilateral Schur-complement opponent preconditioner + optical PSF blur (`1.22s`/`2.75s` GPU vs `2.77s`/`5.10s` CPU) and `3×3` Color-Jacobian $\sigma_2$; `M5-B` packed `R2C` `64×64` (`40×40` core + `12`-px halo) 2D FFT optical deconvolution (`0.157s`/`0.474s` GPU vs `0.676s`/`2.443s` CPU, `2.38e-7` parity).
 - **45.7 MP 5-frame Nikon Z8 benchmarks (Apple M1 Max, end-to-end wall)**:
   - **`1×` (`8256×5504`)**: GPU `8.45s` (`5.89×` faster than pre-V3 CPU `49.76s`); V3 CPU `19.98s`; GPU/CPU 16-bit TIFF parity **`PSNR = 71.02 dB`**.
@@ -284,7 +284,7 @@ $$\text{Var}(I) = \sigma_0^2 + g \cdot I + q_{\text{wv}} \cdot s_{\text{NLT}}^2(
 
 ---
 
-### Stage 4：四自由度曲率调制结构张量双绿融合、`±4 EV` AEB GLS 与 `1×` Huber 色度金字塔
+### Stage 4：曲率调制双绿融合、`±4 EV` AEB GLS 与原生网格色度
 
 1. **四自由度法向曲率调制结构张量椭圆核（`2×` / `1×` Unified）**：
    计算平滑结构张量 $J = G_\rho * (\nabla I \nabla I^\top)$ 的主特征方向与信噪比门控各向异性度 $A \in [0,1]$，沿边拉伸 $\sigma_\parallel \to 0.64$ 并沿法向压缩 $\sigma_\perp \to 0.28$，结合局部二阶法向曲率（`4-DOF`）在转角与细线尖端自动收敛核宽；`2×` 绿色重建在单一批处理核内同步聚合 `2×2` 四个亚像素象限（`NEON` / `AVX2` / GPU），并直接导出 V3 `global_eta` 消除二次遍历开销。
@@ -292,8 +292,7 @@ $$\text{Var}(I) = \sigma_0^2 + g \cdot I + q_{\text{wv}} \cdot s_{\text{NLT}}^2(
    当序列内帧间曝光存在差异（EXIF EV 跨度或景物亮度中位比触发）时，按每帧原生传感器方差叠加相对曝光比 $e_n$ 分配精确最优 GLS 权重：
    $$w_n^{\text{GLS}}(y) = \frac{e_n^2}{\sigma_{0,n}^2 + g_n \cdot \max(0, y / e_n) + \sigma_{q,n}^2(y / e_n)} \cdot \tau_{\text{sat}}(y_n)$$
    当某帧局部接近满阱（`[0.82, 0.99] · white_n`），升余弦饱和过渡权重 $\tau_{\text{sat}}$ 自动平滑接力切换至欠曝 `-4 EV` 帧守住高光细节，同时从 `+4 EV` 帧汲取高信噪比暗部光子并精确追踪有效噪声比 $\eta_{\text{eff}} = \langle \sum \alpha_k^2 / (\sum \alpha_k)^2 \rangle$。
-3. **`1×` 传感器网格色度融合 + `L=3` 奇对称亮度边界 Huber 金字塔**：
-   直接在 `1×` 原始载波网格聚合白平衡色差残差 $\Delta R = w_R R - G,\; \Delta B = w_B B - G$（内存带宽降低为 `1/4`），经 3 层奇对称亮度边停 Huber 双边滤波后双进符号化重采样至 `2×` 并回加高清亮度 $G_{\text{sr}}$，从数学结构根除边缘锯齿与彩色摩尔伪影。
+3. **原生色度与五层 GC2S（Stage 5B）**：两个倍率都在 `1×` 格上融合 $\Delta R=w_R R-G$ 和 $\Delta B=w_B B-G$。每个粗单元保留两个连通分量。孤立次分量与父分量亮度相容时才可借色，最细层装不进父槽的分量保留自身估计。两组曝光分别测量每个原色的局部对比；两组都支持的红蓝细节可以恢复，包括绿色几乎无对比的细线。`2×` 输出再将色度延长至细绿网格。
 
 ---
 

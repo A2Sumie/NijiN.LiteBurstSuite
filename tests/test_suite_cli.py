@@ -94,17 +94,46 @@ def main() -> None:
 
     static = output / "static"
     static.mkdir(exist_ok=True)
-    copies = [static / f"frame_{i}.dng" for i in range(8)]
-    for path in copies:
+    dup_dir = output / "dup_exact"
+    dup_dir.mkdir(exist_ok=True)
+    exact_dups = [dup_dir / f"dup_{i}.dng" for i in range(6)]
+    for path in exact_dups:
         shutil.copyfile(files[0], path)
+    dup_plan = json.loads(run("dup-quarantine", ["--plan-json", "--policy", "auto-prune"],
+                              inputs=exact_dups).stdout)
+    assert dup_plan["total_groups"] == 0
+    assert any("DUPLICATE_EXPOSURE" in f["flags"] for f in dup_plan["clusters"][0]["frames"][1:])
+
+    def write_stationary_frame(src: Path, dst: Path, seed: int) -> None:
+        shutil.copyfile(src, dst)
+        if seed == 0:
+            return
+        with tifffile.TiffFile(dst) as tf:
+            pg = tf.pages[0]
+            assert int(pg.compression) == 1 and pg.dtype == np.uint16
+            white = float(pg.tags[50717].value) if 50717 in pg.tags else 16383.0
+            sigma_adu = max(8.0, 0.00045 * white)
+            offsets = list(pg.dataoffsets)
+            counts = list(pg.databytecounts)
+        rng = np.random.default_rng(2026112000 + seed)
+        buf = bytearray(dst.read_bytes())
+        for off, nbytes in zip(offsets, counts):
+            arr = np.frombuffer(buf, dtype="<u2", count=nbytes // 2, offset=off).astype(np.int32)
+            noisy = np.clip(arr + np.rint(rng.normal(0.0, sigma_adu, size=arr.shape)).astype(np.int32), 0, 65535)
+            buf[off : off + nbytes] = noisy.astype("<u2").tobytes()
+        dst.write_bytes(buf)
+
+    copies = [static / f"frame_{i}.dng" for i in range(8)]
+    for i, path in enumerate(copies):
+        write_stationary_frame(files[0], path, i)
     ninth = static / "frame_8.dng"
-    shutil.copyfile(files[0], ninth)
+    write_stationary_frame(files[0], ninth, 8)
     grouping_inputs = [*copies, ninth]
     auto9 = json.loads(run("group-auto-9", ["--plan-json", "--policy", "multi-group", "--group-size", "8"],
                            inputs=grouping_inputs).stdout)
     assert auto9["total_groups"] == 1
     tenth = static / "frame_9.dng"
-    shutil.copyfile(files[0], tenth)
+    write_stationary_frame(files[0], tenth, 9)
     auto10 = json.loads(run("group-auto-10", ["--plan-json", "--policy", "multi-group", "--group-size", "8"],
                             inputs=[*grouping_inputs, tenth]).stdout)
     assert auto10["total_groups"] == 2

@@ -135,7 +135,7 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"menu.clean_stray_fmt", "清理少帧散片 (<%d张)"},
         {"menu.perf", "性能"},
         {"menu.hw_detected_fmt", "已识别硬件: %s"},
-        {"menu.hw_hybrid_mac_fmt", "%d大核+%d小核 (共%d核)"},
+        {"menu.hw_hybrid_mac_fmt", "%d大核+%d小核 (%d核)"},
         {"menu.hw_cores_fmt", "%d核"},
         {"menu.metal_hdr", "Metal 显卡加速"},
         {"menu.metal_auto", "自动 (Metal GPU优先)"},
@@ -197,7 +197,7 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"dock.regroup", "重新分组"},
         {"dock.well_scanning", "正在静默剖析连拍簇与 AF 对焦点..."},
         {"dock.well_idle", "拖入 RAW 连拍或文件夹，或点击此处选择"},
-        {"dock.btn_add_files", "+文件"},
+        {"dock.btn_add_files", "+ RAW/目录"},
         {"dock.btn_add_dir", "+目录"},
         {"dock.btn_merge", "合并组"},
         {"dock.btn_clean", "清散片"},
@@ -289,7 +289,7 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"t1.outdir_cap", "输出目录"},
         {"t1.outdir_ph", "默认同目录 nijinLBS_out"},
         {"t1.browse", "浏览"},
-        {"t1.emit_raw", "2× RGGB 底片"},
+        {"t1.emit_raw", "RAW 合成底片"},
         {"t1.raw_dng", "DNG 16-bit 无损"},
         {"t1.raw_linear", "DNG 三通道线性 (Capture One 兼容)"},
         {"t1.raw_fp16", "DNG 16-bit 半精度浮点 (0.29×)"},
@@ -343,8 +343,8 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"t1.win_cores_cap", "核分配"},
         {"t1.win_prio_cap", "优先级"},
         {"t1.win_thr_cap", "线程"},
-        {"t1.engine_btn", "性能与引擎..."},
-        {"t1.engine_strip_fmt", "CPU: %s  ·  引擎: %s (%s)"},
+        {"t1.engine_btn", "引擎..."},
+        {"t1.engine_strip_fmt", "%s · %s%s"},
         {"t1.engine_select_cli", "请选择 nijinLBS 引擎"},
         {"t1.engine_ext_lr_fmt", "外部 %s"},
         {"t1.engine_builtin_lr", "内置 nijinWVDC + LibRaw 0.23-HE*"},
@@ -356,11 +356,11 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"t2.pose_middle", "中间帧"},
         {"t2.pose_follow", "跟随左栏指定帧"},
         {"t2.pose_locked_fmt", "指定帧 #%d"},
-        {"t2.clean", "零路人纯净空镜 (Clean Plate)"},
+        {"t2.clean", "零路人纯净空镜"},
         {"t2.clean_sens", "行人剔除灵敏度"},
-        {"t2.vnd", "手持虚拟慢门流水 (Virtual ND)"},
+        {"t2.vnd", "手持虚拟慢门流水"},
         {"t2.vnd_thresh", "流体识别阈值"},
-        {"t2.strobe", "运动频闪分身轨迹 (Strobe)"},
+        {"t2.strobe", "运动频闪分身轨迹"},
         {"t2.strobe_step", "抽帧步长"},
         {"t2.step_1", "每1帧"},
         {"t2.step_2", "每2帧"},
@@ -425,8 +425,12 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"t3.gate_measured_fmt", "实测条件场: %d/%d 可用 · 灰项保留输出选择"},
         {"t3.gate_idle", "条件场可先选择 · 执行时回显实测结果"},
         {"t3.c2_title", "Sci 机身专属自监督真值数据集工厂"},
-        {"t3.export_tiles", "同步切出配对训练块 (1× 带噪 RAW ↔ 2× 真值 + σ)"},
+        {"t3.export_tiles", "同步切出配对训练块 (1× 带噪 RAW ↔ 1×/2× 真值 + σ)"},
         {"t3.tile_size", "切片尺寸"},
+        {"t3.dsm_auto", "自动跟随尺度"},
+        {"t3.dsm_1x_rgb", "1× RGB 联合真值"},
+        {"t3.dsm_1x_cfa", "1× 原生 CFA 真值"},
+        {"t3.dsm_2x_rgb", "2× 超分 RGB 真值"},
         {"t3.tile_conf", "静态相位置信度门槛"},
 
         {"t4.traj_title", "防抖亚像素轨迹与四象限覆盖"},
@@ -710,7 +714,7 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"intake.reset", "恢复默认"},
         {"intake.apply", "应用并保存"},
         {"r3.jxs_bpp_cap", "码率(bpp)"},
-        {"t2.fstack", "景深焦点堆叠 (Focus Stack)"},
+        {"t2.fstack", "景深焦点堆叠"},
         {"t1.rgb_psf_cap", "RGB微反差RL"},
         {"t1.ibp_0", "IBP:关(0)"},
         {"t1.ibp_1", "IBP:1次"},
@@ -812,7 +816,12 @@ inline void populate_builtin_zh_cn(LangPack& p) {
         {"r1.verd_1x", "建议1×"},
         {"r1.verd_insuf", "样本不足"},
         {"r1.suit_pre_fmt", "[%s] %d/4象限 · Φ=%.2f · %+.1fdB"},
-        {"r1.suit_meas_fmt", "[%s] Φ=%.2f fL=%.2f (%.0fMP) %+.1fdB"}
+        {"r1.suit_meas_fmt", "[%s] Φ=%.2f fL=%.2f (%.0fMP) %+.1fdB"},
+        {"qmenu.export_topk", "筛出 Top-3 最锐原片拷贝..."},
+        {"t1.m5b_auto", "锐化:自动通量"},
+        {"t1.m5b_flux", "锐化:守恒通量"},
+        {"t1.m5b_fft", "锐化:传统FFT"},
+        {"t1.m5b_off", "锐化:关闭"}
     };
 }
 
@@ -854,7 +863,7 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"menu.clean_stray_fmt", "Clean Short/Stray Groups (<%d)"},
         {"menu.perf", "Performance"},
         {"menu.hw_detected_fmt", "Hardware: %s"},
-        {"menu.hw_hybrid_mac_fmt", "%dP+%dE (%d Cores)"},
+        {"menu.hw_hybrid_mac_fmt", "%dP+%dE (%dC)"},
         {"menu.hw_cores_fmt", "%d Cores"},
         {"menu.metal_hdr", "Metal GPU Acceleration"},
         {"menu.metal_auto", "Auto (Prefer Metal GPU)"},
@@ -916,7 +925,7 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"dock.regroup", "Regroup"},
         {"dock.well_scanning", "Scanning RAW bursts & AF sharpness..."},
         {"dock.well_idle", "Drop RAW files/folders here, or click to browse"},
-        {"dock.btn_add_files", "+Files"},
+        {"dock.btn_add_files", "+ RAW / Folder"},
         {"dock.btn_add_dir", "+Folder"},
         {"dock.btn_merge", "Merge"},
         {"dock.btn_clean", "Clean"},
@@ -1008,7 +1017,7 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"t1.outdir_cap", "Out Dir"},
         {"t1.outdir_ph", "Default: ./nijinLBS_out"},
         {"t1.browse", "Browse"},
-        {"t1.emit_raw", "2× RGGB Master"},
+        {"t1.emit_raw", "RAW Master DNG"},
         {"t1.raw_dng", "DNG 16-bit Lossless"},
         {"t1.raw_linear", "DNG 3-Ch Linear (Capture One)"},
         {"t1.raw_fp16", "DNG 16-bit Float FP16 (0.29×)"},
@@ -1062,8 +1071,8 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"t1.win_cores_cap", "Cores"},
         {"t1.win_prio_cap", "Prio"},
         {"t1.win_thr_cap", "Thr"},
-        {"t1.engine_btn", "Perf & Engine..."},
-        {"t1.engine_strip_fmt", "CPU: %s  ·  Engine: %s (%s)"},
+        {"t1.engine_btn", "Engine..."},
+        {"t1.engine_strip_fmt", "%s · %s%s"},
         {"t1.engine_select_cli", "Select nijinLBS CLI"},
         {"t1.engine_ext_lr_fmt", "Ext %s"},
         {"t1.engine_builtin_lr", "Built-in nijinWVDC + LibRaw 0.23-HE*"},
@@ -1073,7 +1082,7 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"t2.pose_auto", "Sharpest (AF)"},
         {"t2.pose_first", "First"},
         {"t2.pose_middle", "Middle"},
-        {"t2.pose_follow", "Follow Locked Frame"},
+        {"t2.pose_follow", "Locked Frame"},
         {"t2.pose_locked_fmt", "Frame #%d"},
         {"t2.clean", "Pedestrian-Free Clean Plate"},
         {"t2.clean_sens", "Rejection Sens"},
@@ -1144,8 +1153,12 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"t3.gate_measured_fmt", "Observable gated fields: %d/%d · Disabled keep check"},
         {"t3.gate_idle", "Conditional fields selectable · Physical gates evaluated on run"},
         {"t3.c2_title", "Self-Supervised Camera Dataset Tile Factory"},
-        {"t3.export_tiles", "Export Paired Tiles (1× Noisy RAW ↔ 2× Clean + σ)"},
+        {"t3.export_tiles", "Export Paired Tiles (1× Noisy RAW ↔ 1×/2× Clean + σ)"},
         {"t3.tile_size", "Tile Size"},
+        {"t3.dsm_auto", "Scale:Auto"},
+        {"t3.dsm_1x_rgb", "1× True RGB"},
+        {"t3.dsm_1x_cfa", "1× Native CFA"},
+        {"t3.dsm_2x_rgb", "2× SR RGB"},
         {"t3.tile_conf", "Min Confidence"},
 
         {"t4.traj_title", "Subpixel Drift Trajectory & 2×2 Quadrants"},
@@ -1294,7 +1307,7 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"t1.tier_sinc", "1×:Sinc"},
         {"t1.tier_fast", "1×:Fast"},
         {"t1.tier_joint", "1×:Joint"},
-        {"t1.hl_legacy", "HL:Legacy"},
+        {"t1.hl_legacy", "HL:Tanh"},
         {"t1.hl_oklab", "HL:OkLab"},
         {"t1.hl_clip", "HL:Clip"},
         {"t1.stream_auto", "Stream:Auto"},
@@ -1531,7 +1544,12 @@ inline void populate_builtin_en_us(LangPack& p) {
         {"r1.verd_1x", "REC 1×"},
         {"r1.verd_insuf", "INSUF"},
         {"r1.suit_pre_fmt", "[%s] %d/4Q · Φ=%.2f · %+.1fdB"},
-        {"r1.suit_meas_fmt", "[%s] Φ=%.2f fL=%.2f (%.0fMP) %+.1fdB"}
+        {"r1.suit_meas_fmt", "[%s] Φ=%.2f fL=%.2f (%.0fMP) %+.1fdB"},
+        {"qmenu.export_topk", "Export Top-3 Sharpest RAWs..."},
+        {"t1.m5b_auto", "Sharp:Auto(Flux)"},
+        {"t1.m5b_flux", "Sharp:Flux"},
+        {"t1.m5b_fft", "Sharp:FFT"},
+        {"t1.m5b_off", "Sharp:Off"}
     };
 }
 
@@ -1757,6 +1775,18 @@ private:
         parsed.source_path = heraw_fs::to_utf8(fp);
         parse_lng_content(buf, parsed);
         if (parsed.strings.empty()) return false;
+
+        for (const char* ver_key : {"app.window_title", "hdr.brand_tip", "menu.about", "about.title"}) {
+            auto it = parsed.strings.find(ver_key);
+            if (it != parsed.strings.end()) {
+                const std::string stale = "3.0.0-preview2";
+                size_t pos = 0;
+                while ((pos = it->second.find(stale, pos)) != std::string::npos) {
+                    it->second.replace(pos, stale.size(), NIJIN_VERSION);
+                    pos += std::strlen(NIJIN_VERSION);
+                }
+            }
+        }
 
         for (auto& existing : packs_) {
             if (iequals(existing.code, parsed.code)) {

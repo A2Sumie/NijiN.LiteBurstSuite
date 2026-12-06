@@ -89,7 +89,8 @@ void main() {
         }
     }
     float c_loc = mx3 - mn3;
-    float min_tv = max(0.012, 8.0 * sqrt(max(1e-12, sig0_ref + gain_ref * max(0.0, ha_c))));
+    float ha_pos = max(0.0, ha_c);
+    float min_tv = max(0.04 * ha_pos, 8.0 * sqrt(max(1e-12, sig0_ref + gain_ref * ha_pos)));
     float gm2x = ha_at(Y1, X1 - 2), gm1x = ha_at(Y1, X1 - 1), gp1x = ha_at(Y1, X1 + 1), gp2x = ha_at(Y1, X1 + 2);
     float gm2y = ha_at(Y1 - 2, X1), gm1y = ha_at(Y1 - 1, X1), gp1y = ha_at(Y1 + 1, X1), gp2y = ha_at(Y1 + 2, X1);
     float rho_hv = max(mono5(gm2x, gm1x, ha_c, gp1x, gp2x, min_tv), mono5(gm2y, gm1y, ha_c, gp1y, gp2y, min_tv));
@@ -136,8 +137,8 @@ void main() {
     }
     float nlt_sq = (q_luma_var > 0.0) ? eval_nlt_sq(q_nlt_s0, q_nlt_s1, q_nlt_s2, a_pos) : 0.0;
     float thr_base = (pc.is_aeb == 0 && pc.any_rob != 0)
-        ? (3.5 * sqrt(max(0.0, v_ref + q_luma_var * nlt_sq)) + 0.008) : 0.0;
-    float osc_slack_hi = 0.65 * c_loc + 0.35 * rho_hv * max(0.08, c_loc);
+        ? (3.5 * sqrt(max(0.0, v_ref + q_luma_var * nlt_sq)) + 0.025 * a_pos) : 0.0;
+    float osc_slack_hi = 0.65 * c_loc + 0.35 * rho_hv * max(0.25 * a_pos, c_loc);
     float osc_slack_lo = 0.15 * c_loc;
 
     int g_col0 = (cfa_at(0, 0) == 1u) ? 0 : 1;
@@ -203,7 +204,7 @@ void main() {
                 inv_var_rel = clamp(v_ref / v_n, 0.004, 64.0);
                 inv_wvar = 1.0 / inv_var_rel;
             }
-            if (use_rob) thr_n = 3.5 * sqrt(max(0.0, v_n + q_luma_var * nlt_sq)) + 0.008;
+            if (use_rob) thr_n = 3.5 * sqrt(max(0.0, v_n + q_luma_var * nlt_sq)) + 0.025 * a_pos;
         }
 
         float min_sy = 1e9, max_sy = -1e9, min_sx = 1e9, max_sx = -1e9;

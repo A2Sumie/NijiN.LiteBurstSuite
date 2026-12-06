@@ -197,21 +197,21 @@ void main() {
         barrier();
     }
 
-    // 6. Unpack 2D columns 0 and 32 from Z[ky] stored at col 0
-    if (tid < 64) {
-        int ky = tid;
-        int kc = (64 - ky) & 63;
-        float zax = s_re[ky][0], zay = s_im[ky][0];
-        float zbx = s_re[kc][0], zby = s_im[kc][0];
+    // All invocations reach the same barrier before any mirrored column is overwritten.
+    {
+        vec2 za=vec2(0.0), zb=vec2(0.0);
+        if (tid<64) {
+            int kc=(64-tid)&63;
+            za=vec2(s_re[tid][0],s_im[tid][0]);
+            zb=vec2(s_re[kc][0],s_im[kc][0]);
+        }
         barrier();
-        s_re[ky][0]  = 0.5 * (zax + zbx);
-        s_im[ky][0]  = 0.5 * (zay - zby);
-        s_re[ky][32] = 0.5 * (zay + zby);
-        s_im[ky][32] = 0.5 * (zbx - zax);
-    } else {
+        if (tid<64) {
+            s_re[tid][0]=0.5*(za.x+zb.x); s_im[tid][0]=0.5*(za.y-zb.y);
+            s_re[tid][32]=0.5*(za.y+zb.y); s_im[tid][32]=0.5*(zb.x-za.x);
+        }
         barrier();
     }
-    barrier();
 
     // 7. Compute nu_ana, 4-octave Parseval energies & oct3 median histogram
     int cy1 = clamp((py + 32) >> (1 + pc.inv_out_s), 0, max(0, pc.Hh - 1));
@@ -301,6 +301,7 @@ void main() {
     barrier();
 
     float nu_eff = s_tmp[0];
+    barrier(); // s_tmp will be reused by the subsequent reduction
     float oct_m[4];
     oct_m[0] = pc.oct_mul0; oct_m[1] = pc.oct_mul1; oct_m[2] = pc.oct_mul2; oct_m[3] = pc.oct_mul3;
 

@@ -728,16 +728,18 @@ struct StripePlan {
 inline StripePlan plan_streaming_execution(
     int N, int H1, int W1, int out_scale,
     int stream_pref, // 0=auto, 1=on, -1=off
-    int mem_budget_gb
+    double mem_budget_gb
 ) noexcept {
     StripePlan pl;
-    const uint64_t budget = static_cast<uint64_t>(std::max(1, mem_budget_gb)) * 1024ULL * 1024ULL * 1024ULL;
+    const double eff_gb = std::clamp(std::isfinite(mem_budget_gb) ? mem_budget_gb : 4.0, 0.0625, 256.0);
+    const uint64_t budget = static_cast<uint64_t>(eff_gb * (1024.0 * 1024.0 * 1024.0));
     const uint64_t p1 = static_cast<uint64_t>(std::max(1, H1)) * static_cast<uint64_t>(std::max(1, W1));
     const uint64_t p_out = p1 * static_cast<uint64_t>(out_scale * out_scale);
     const uint64_t active_rgb_b = p_out * 12ULL;
     pl.est_full_stack_bytes = static_cast<uint64_t>(std::max(1, N)) * p1 * 4ULL + active_rgb_b;
 
-    const bool auto_trigger = (N > 20) || (pl.est_full_stack_bytes > (3ULL * 1024ULL * 1024ULL * 1024ULL)) ||
+    const bool auto_trigger = (N > 20) ||
+                              (pl.est_full_stack_bytes > std::min<uint64_t>(budget, 3ULL * 1024ULL * 1024ULL * 1024ULL)) ||
                               (active_rgb_b > (budget * 55ULL) / 100ULL);
     if (stream_pref < 0) pl.use_streaming = false;
     else if (stream_pref > 0) pl.use_streaming = true;
@@ -761,8 +763,9 @@ inline StripePlan plan_streaming_execution(
     const uint64_t bytes_per_1x_row = static_cast<uint64_t>(std::max(1, W1)) *
         (4ULL * 2ULL + 12ULL * static_cast<uint64_t>(out_scale * out_scale) * 2ULL);
     const uint64_t max_total_rows = target_pix_budget / std::max<uint64_t>(1ULL, bytes_per_1x_row);
-    const uint64_t max_core_rows = (max_total_rows > 192ULL) ? (max_total_rows - 64ULL) : 128ULL;
-    if (static_cast<int>(max_core_rows) >= H1 && mem_budget_gb >= 4 && active_rgb_b <= (budget * 55ULL) / 100ULL) {
+    const uint64_t min_core_rows = (eff_gb < 1.0 && H1 >= 192) ? 96ULL : 128ULL;
+    const uint64_t max_core_rows = (max_total_rows > 192ULL) ? (max_total_rows - 64ULL) : min_core_rows;
+    if (static_cast<int>(max_core_rows) >= H1 && eff_gb >= 4.0 && active_rgb_b <= (budget * 55ULL) / 100ULL && stream_pref <= 0) {
         pl.use_stripe = false;
         pl.stripe_h1 = H1;
         pl.halo_h1 = 0;
@@ -773,7 +776,10 @@ inline StripePlan plan_streaming_execution(
         pl.est_total_resident_bytes = pl.est_working_bytes;
         pl.effective_tier = "streaming-2pass";
     } else {
-        int sh = std::max(128, std::min(H1, static_cast<int>(max_core_rows) & ~63));
+        int sh = std::max(static_cast<int>(min_core_rows), std::min(H1, static_cast<int>(max_core_rows) & ~63));
+        if (stream_pref > 0 && eff_gb < 1.0 && H1 >= 192 && sh >= H1) {
+            sh = std::max(96, ((H1 / 2) / 32) * 32);
+        }
         if (sh <= 0) sh = 128;
         pl.use_stripe = (sh < H1);
         pl.stripe_h1 = sh;

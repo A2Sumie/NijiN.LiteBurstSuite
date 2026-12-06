@@ -24,6 +24,12 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#include "heraw_types.hpp"
+#include "nj_native_colour.hpp"
+#include "nj_rigid.hpp"
+#include "nj_noise_band.hpp"
+#include "nj_phase_refine.hpp"
+#include "heraw_photo_flux_sharp.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -79,8 +85,10 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "heraw_suite_features.hpp"
 #include "heraw_suite_observer.hpp"
 #include "heraw_suite_optics.hpp"
+#include "nj_1x_debayer.hpp"
 #include "heraw_eval_metrology.hpp"
 #include "heraw_stage4c_subspace.hpp"
+#include "heraw_motion_surface_ref.hpp"
 #if !defined(__APPLE__)
 #include "heraw_gpu_vulkan.hpp"
 #endif
@@ -342,11 +350,29 @@ struct UnpackedFrame {
     int H = 0; // canonical even active height (RGGB aligned)
     int crop_top = 0;
     int crop_left = 0;
+    int active_top = 0;
+    int active_left = 0;
+    int cfa_dy = 0;
+    int cfa_dx = 0;
+    int orig_input_order = -1;
     int flip = 0;
     float black_c[4] = {0, 0, 0, 0}; // R, G1, G2, B
     float black_6x6[6][6] = {};
     uint8_t cfa6x6[6][6] = {};
     bool is_xtrans = false;
+    bool is_float_raw = false;
+    bool has_nijin_extended_provenance = false;
+    bool max_raw_scanned = false;
+    float max_raw_observed = 0.0f;
+    bool is_extended_float_carrier() const noexcept {
+        return is_float_raw && (has_nijin_extended_provenance || max_raw_observed > white * 1.001f);
+    }
+    float min_span() const noexcept { return is_float_raw ? 1e-6f : 1.0f; }
+    float raw_f32(size_t idx) const noexcept {
+        return is_float_raw
+            ? heraw_io::TiffStripBandReader::decode_ieee_f16_bits(bayer[idx])
+            : static_cast<float>(bayer[idx]);
+    }
     int shutter_kind = -1; // unknown, mechanical=0, electronic=1, global=2
     bool has_ois = false;
     float af_norm_x = -1.0f, af_norm_y = -1.0f;
@@ -417,20 +443,24 @@ static void capture_frame_metadata(UnpackedFrame& uf, const libraw_data_t& d,
     uf.crop_top = top;
     uf.crop_left = left;
     uf.is_xtrans = d.idata.filters == 9;
+    const int dy_act = std::max(0, top - uf.active_top);
+    const int dx_act = std::max(0, left - uf.active_left);
     const auto& col = d.color;
     unsigned absolute_colors=0;
     for(const auto& row:d.idata.xtrans_abs) for(unsigned char c:row)
         if(c<3) absolute_colors|=1u<<c;
     for (int y = 0; y < 6; ++y) {
         for (int x = 0; x < 6; ++x) {
+            const int y_act = dy_act + y;
+            const int x_act = dx_act + x;
             const int ci = uf.is_xtrans ? (absolute_colors==7 ?
-                d.idata.xtrans_abs[(top+y)%6][(left+x)%6] : d.idata.xtrans[y%6][x%6]) :
-                (color_at(top + y, left + x) & 3);
+                d.idata.xtrans_abs[(top+y)%6][(left+x)%6] : d.idata.xtrans[y_act%6][x_act%6]) :
+                (color_at(y_act, x_act) & 3);
             uf.cfa6x6[y][x] = (uint8_t)(ci == 3 ? 1 : ci);
             float black = (float)col.black + (float)col.cblack[ci];
             const unsigned bh = col.cblack[4], bw = col.cblack[5];
             if (bh && bw && (uint64_t)bh * bw <= LIBRAW_CBLACK_SIZE - 6)
-                black += col.cblack[6 + ((top + y) % bh) * bw + (left + x) % bw];
+                black += col.cblack[6 + (y_act % bh) * bw + (x_act % bw)];
             uf.black_6x6[y][x] = black;
             if (y < 2 && x < 2) uf.black_c[y * 2 + x] = black;
         }
@@ -445,10 +475,10 @@ static void capture_frame_metadata(UnpackedFrame& uf, const libraw_data_t& d,
         uf.sensor_temp_c=d.makernotes.common.CameraTemperature;
     else if(d.makernotes.common.SensorTemperature2>=-80 && d.makernotes.common.SensorTemperature2<=160)
         uf.sensor_temp_c=d.makernotes.common.SensorTemperature2;
-    std::string exif_phys_path = uf.path;
-    uint32_t exif_fidx = 0u;
-    heraw_wvdc::split_virtual_raw_path(uf.path, exif_phys_path, exif_fidx);
-    const auto source_exif = heraw_io::extract_source_exif(exif_phys_path);
+    const auto source_exif = heraw_io::extract_source_exif(uf.path);
+    if ((uf.iso <= 0.0f || uf.iso >= 65535.0f) && source_exif.iso > 0.0f) {
+        uf.iso = source_exif.iso;
+    }
     if (source_exif.orientation >= 2 && source_exif.orientation <= 8) {
         uf.flip = heraw_wvdc::exif_orientation_to_libraw_flip(source_exif.orientation);
     }
@@ -694,6 +724,7 @@ static void log_err(const char* fmt, ...) {
 template <typename ColorFn>
     requires std::invocable<ColorFn&, int, int>
 static void enrich_wvdc_frame_from_libraw_data(UnpackedFrame& out, const libraw_data_t& d, ColorFn color_at) {
+    const float saved_white = out.white;
     uint8_t saved_cfa[6][6];
     std::memcpy(saved_cfa, out.cfa6x6, sizeof(saved_cfa));
     float saved_black_c[4];
@@ -702,30 +733,32 @@ static void enrich_wvdc_frame_from_libraw_data(UnpackedFrame& out, const libraw_
     std::memcpy(saved_black_6x6, out.black_6x6, sizeof(saved_black_6x6));
 
     const int rw = d.sizes.raw_width, rh = d.sizes.raw_height;
-    int top = d.sizes.top_margin, left = d.sizes.left_margin;
+    int act_top = d.sizes.top_margin, act_left = d.sizes.left_margin;
     int vis_w = d.sizes.width, vis_h = d.sizes.height;
-    if (top < 0 || left < 0 || top + vis_h > rh || left + vis_w > rw) {
-        top = 0; left = 0;
+    if (act_top < 0 || act_left < 0 || act_top + vis_h > rh || act_left + vis_w > rw) {
+        act_top = 0; act_left = 0;
     }
     int dy_r = 0, dx_r = 0;
     bool found_r = (d.idata.filters == 9);
     for (int dr = 0; dr < 2 && !found_r; ++dr) {
         for (int dc = 0; dc < 2 && !found_r; ++dc) {
-            int c00 = color_at(top + dr, left + dc);
-            int c01 = color_at(top + dr, left + dc + 1);
-            int c10 = color_at(top + dr + 1, left + dc);
-            int c11 = color_at(top + dr + 1, left + dc + 1);
+            int c00 = color_at(dr, dc);
+            int c01 = color_at(dr, dc + 1);
+            int c10 = color_at(dr + 1, dc);
+            int c11 = color_at(dr + 1, dc + 1);
             if (c00 == 0 && (c01 == 1 || c01 == 3) && (c10 == 1 || c10 == 3) && c11 == 2) {
                 dy_r = dr; dx_r = dc; found_r = true;
             }
         }
     }
-    top += dy_r; left += dx_r;
+    int top = act_top + dy_r, left = act_left + dx_r;
+    out.active_top = act_top; out.active_left = act_left;
+    out.cfa_dy = dy_r; out.cfa_dx = dx_r;
 
     if (d.idata.make[0]) out.make = d.idata.make;
     if (d.idata.model[0]) out.model = d.idata.model;
     if (d.sizes.flip != 0) out.flip = d.sizes.flip;
-    if (d.color.maximum > 1023u) out.white = (float)d.color.maximum;
+    if (saved_white <= 0.0f && d.color.maximum > 1023u) out.white = (float)d.color.maximum;
 
     const auto& col = d.color;
     float mr = col.cam_mul[0], mg = col.cam_mul[1], mb = col.cam_mul[2];
@@ -764,7 +797,11 @@ static void enrich_wvdc_frame_from_libraw_data(UnpackedFrame& out, const libraw_
 
     std::memcpy(out.cfa6x6, saved_cfa, sizeof(saved_cfa));
     out.is_xtrans = false;
-    if (col.black == 0 && col.cblack[0] == 0 && saved_black_c[0] > 0.0f) {
+    if (saved_white > 0.0f) {
+        out.white = saved_white;
+        std::memcpy(out.black_c, saved_black_c, sizeof(saved_black_c));
+        std::memcpy(out.black_6x6, saved_black_6x6, sizeof(saved_black_6x6));
+    } else if (col.black == 0 && col.cblack[0] == 0 && saved_black_c[0] > 0.0f) {
         std::memcpy(out.black_c, saved_black_c, sizeof(saved_black_c));
         std::memcpy(out.black_6x6, saved_black_6x6, sizeof(saved_black_6x6));
     }
@@ -779,7 +816,7 @@ static void enrich_wvdc_frame_from_libraw_data(UnpackedFrame& out, const libraw_
     if (out.focus_step <= 0.0f && saved_fstep > 0.0f) out.focus_step = saved_fstep;
     if (out.aperture <= 0.0f) out.aperture = saved_ap;
     if (out.shutter_s <= 0.0f) out.shutter_s = saved_sh;
-    if (out.iso <= 0.0f) out.iso = saved_iso;
+    if ((out.iso <= 0.0f || out.iso >= 65535.0f) && saved_iso > 0.0f) out.iso = saved_iso;
     if (d.other.timestamp <= 0) out.timestamp_s = saved_ts;
     if (out.lens.empty()) out.lens = saved_lens;
     if (out.hyperfocal_m <= 0.0f && out.focal_mm > 0.5f && out.aperture > 0.1f) {
@@ -965,27 +1002,38 @@ static void unpack_one_frame(UnpackedFrame* uf) {
             dyn.p_close(dlr);
             return;
         }
-        rc = dyn.p_unpack(dlr);
+        heraw_io::TiffStripBandReader dyn_probe;
+        const bool dyn_prefer_strip = dyn_probe.open_probe(uf->path) &&
+            (dyn_probe.compression == 8u || dyn_probe.sample_format == 3);
+        rc = dyn_prefer_strip ? LIBRAW_UNSPECIFIED_ERROR : dyn.p_unpack(dlr);
         if (rc != LIBRAW_SUCCESS) {
-            uf->status = rc;
-            uf->err_msg = std::string("unpack failed: ") + (dyn.p_strerror ? dyn.p_strerror(rc) : "err");
-            dyn.p_close(dlr);
-            return;
+            if (dyn_prefer_strip || dyn_probe.open_probe(uf->path)) {
+                dyn.p_close(dlr);
+                dlr = nullptr;
+            } else {
+                uf->status = rc;
+                uf->err_msg = std::string("unpack failed: ") + (dyn.p_strerror ? dyn.p_strerror(rc) : "err");
+                dyn.p_close(dlr);
+                return;
+            }
         }
+        if (dlr) {
         if (dyn.ver_num == LIBRAW_VERSION && dlr->rawdata.raw_image) {
             // Exact matching ABI: use direct raw_image + color pedestal metadata
             const int rw = dlr->sizes.raw_width, rh = dlr->sizes.raw_height;
-            int top = dlr->sizes.top_margin, left = dlr->sizes.left_margin;
+            int act_top = dlr->sizes.top_margin, act_left = dlr->sizes.left_margin;
             int vis_w = dlr->sizes.width, vis_h = dlr->sizes.height;
-            if (top < 0 || left < 0 || top + vis_h > rh || left + vis_w > rw) { top = 0; left = 0; vis_w = rw; vis_h = rh; }
+            if (act_top < 0 || act_left < 0 || act_top + vis_h > rh || act_left + vis_w > rw) { act_top = 0; act_left = 0; vis_w = rw; vis_h = rh; }
             int dy_r = 0, dx_r = 0; bool found_r = dlr->idata.filters == 9;
             for (int dr = 0; dr < 2 && !found_r; ++dr)
                 for (int dc = 0; dc < 2 && !found_r; ++dc) {
-                    int c00 = dyn.p_COLOR(dlr, top + dr, left + dc), c01 = dyn.p_COLOR(dlr, top + dr, left + dc + 1);
-                    int c10 = dyn.p_COLOR(dlr, top + dr + 1, left + dc), c11 = dyn.p_COLOR(dlr, top + dr + 1, left + dc + 1);
+                    int c00 = dyn.p_COLOR(dlr, dr, dc), c01 = dyn.p_COLOR(dlr, dr, dc + 1);
+                    int c10 = dyn.p_COLOR(dlr, dr + 1, dc), c11 = dyn.p_COLOR(dlr, dr + 1, dc + 1);
                     if (c00 == 0 && (c01 == 1 || c01 == 3) && (c10 == 1 || c10 == 3) && c11 == 2) { dy_r = dr; dx_r = dc; found_r = true; }
                 }
-            top += dy_r; left += dx_r;
+            int top = act_top + dy_r, left = act_left + dx_r;
+            uf->active_top = act_top; uf->active_left = act_left;
+            uf->cfa_dy = dy_r; uf->cfa_dx = dx_r;
             int W = (std::min(vis_w - dx_r, rw - left)) & ~1, H = (std::min(vis_h - dy_r, rh - top)) & ~1;
             if (W < 64 || H < 64) { uf->status = -11; uf->err_msg = "Invalid dims"; dyn.p_close(dlr); return; }
             uf->W = W; uf->H = H; uf->flip = dlr->sizes.flip;
@@ -994,10 +1042,11 @@ static void unpack_one_frame(UnpackedFrame* uf) {
             uf->model = dlr->idata.model[0] ? dlr->idata.model : "Model";
             for (int py = 0; py < 2; ++py)
                 for (int px = 0; px < 2; ++px) {
-                    int r_a = top + py, c_a = left + px, ci = dyn.p_COLOR(dlr, r_a, c_a);
+                    int r_act = dy_r + py, c_act = dx_r + px, ci = dyn.p_COLOR(dlr, r_act, c_act);
                     float b = (float)dlr->color.black + (float)dlr->color.cblack[ci & 3];
-                    if (dlr->color.cblack[4] == 2 && dlr->color.cblack[5] == 2)
-                        b += (float)dlr->color.cblack[6 + (r_a % 2) * 2 + (c_a % 2)];
+                    const unsigned bh = dlr->color.cblack[4], bw = dlr->color.cblack[5];
+                    if (bh && bw && (uint64_t)bh * bw <= LIBRAW_CBLACK_SIZE - 6)
+                        b += (float)dlr->color.cblack[6 + (r_act % bh) * bw + (c_act % bw)];
                     uf->black_c[py * 2 + px] = b;
                 }
             float mr = dlr->color.cam_mul[0], mg = dlr->color.cam_mul[1], mb = dlr->color.cam_mul[2];
@@ -1030,6 +1079,11 @@ static void unpack_one_frame(UnpackedFrame* uf) {
             }
         int W = (iw - dx_r) & ~1, H = (ih - dy_r) & ~1;
         if (W < 64 || H < 64) { uf->status = -11; uf->err_msg = "Invalid dims"; dyn.p_close(dlr); return; }
+        const int act_top_c = std::max<int>(0, dlr->sizes.top_margin);
+        const int act_left_c = std::max<int>(0, dlr->sizes.left_margin);
+        uf->active_top = act_top_c; uf->active_left = act_left_c;
+        uf->cfa_dy = dy_r; uf->cfa_dx = dx_r;
+        uf->crop_top = act_top_c + dy_r; uf->crop_left = act_left_c + dx_r;
         uf->W = W; uf->H = H; uf->flip = dlr->sizes.flip;
         uf->white = (float)std::max(1023, dyn.p_get_color_maximum ? dyn.p_get_color_maximum(dlr) : 16383);
         uf->make = (ip && ip->make[0]) ? ip->make : "Camera";
@@ -1040,6 +1094,9 @@ static void unpack_one_frame(UnpackedFrame* uf) {
             uf->focal_mm = io->focal_len; uf->aperture = io->aperture;
             uf->shutter_s = io->shutter; uf->iso = io->iso_speed;
             uf->timestamp_s = (double)io->timestamp + 0.001 * source_exif.subsec_ms;
+        }
+        if ((uf->iso <= 0.0f || uf->iso >= 65535.0f) && source_exif.iso > 0.0f) {
+            uf->iso = source_exif.iso;
         }
         if (source_exif.focus_meta.valid) {
             uf->focus_distance_m = source_exif.focus_meta.distance_m;
@@ -1100,6 +1157,7 @@ static void unpack_one_frame(UnpackedFrame* uf) {
         uf->status = 0;
         dyn.p_close(dlr);
         return;
+        }
     }
 
     std::unique_ptr<LibRaw> lr(new LibRaw());
@@ -1114,39 +1172,79 @@ static void unpack_one_frame(UnpackedFrame* uf) {
         uf->err_msg = std::string("open_file failed: ") + libraw_strerror(rc);
         return;
     }
-    rc = lr->unpack();
-    if (rc != LIBRAW_SUCCESS) {
-        uf->status = rc;
-        uf->err_msg = std::string("unpack failed: ") + libraw_strerror(rc);
-        return;
-    }
-    if (!lr->imgdata.rawdata.raw_image) {
-        uf->status = -10;
-        uf->err_msg = "Not a single-plane Bayer raw image";
-        return;
+    heraw_io::TiffStripBandReader strip_fallback;
+    bool use_strip_fallback = false;
+    if (strip_fallback.open_probe(uf->path) &&
+        (strip_fallback.compression == 8u || strip_fallback.sample_format == 3) &&
+        strip_fallback.raw_w == lr->imgdata.sizes.raw_width &&
+        strip_fallback.raw_h == lr->imgdata.sizes.raw_height) {
+        use_strip_fallback = true;
+    } else {
+        rc = lr->unpack();
+        if (rc != LIBRAW_SUCCESS) {
+#ifdef _WIN32
+            const int rc_reopen = lr->open_file(wpath.c_str());
+#else
+            const int rc_reopen = lr->open_file(uf->path.c_str());
+#endif
+            if (rc_reopen == LIBRAW_SUCCESS &&
+                strip_fallback.open_probe(uf->path) &&
+                strip_fallback.raw_w == lr->imgdata.sizes.raw_width &&
+                strip_fallback.raw_h == lr->imgdata.sizes.raw_height) {
+                use_strip_fallback = true;
+            } else {
+                uf->status = rc;
+                uf->err_msg = std::string("unpack failed: ") + libraw_strerror(rc);
+                return;
+            }
+        } else if (!lr->imgdata.rawdata.raw_image) {
+            uf->status = -10;
+            uf->err_msg = "Not a single-plane Bayer raw image";
+            return;
+        }
     }
 
     const int rw = lr->imgdata.sizes.raw_width;
     const int rh = lr->imgdata.sizes.raw_height;
-    int top = lr->imgdata.sizes.top_margin;
-    int left = lr->imgdata.sizes.left_margin;
+    const int lr_tm = lr->imgdata.sizes.top_margin;
+    const int lr_lm = lr->imgdata.sizes.left_margin;
+    int act_top = lr_tm;
+    int act_left = lr_lm;
     int vis_w = lr->imgdata.sizes.width;
     int vis_h = lr->imgdata.sizes.height;
-    if (top < 0 || left < 0 || top + vis_h > rh || left + vis_w > rw) {
-        top = 0; left = 0; vis_w = rw; vis_h = rh;
+    if (act_top < 0 || act_left < 0 || act_top + vis_h > rh || act_left + vis_w > rw) {
+        act_top = 0; act_left = 0; vis_w = rw; vis_h = rh;
     }
+    int crop_base_top = act_top;
+    int crop_base_left = act_left;
+    const bool has_dng_strip = strip_fallback.valid && strip_fallback.is_dng &&
+                               strip_fallback.raw_w == rw && strip_fallback.raw_h == rh;
+    if (has_dng_strip && strip_fallback.has_active_area) {
+        act_top = strip_fallback.fp_active_top;
+        act_left = strip_fallback.fp_active_left;
+        if (!strip_fallback.has_default_crop) {
+            crop_base_top = act_top;
+            crop_base_left = act_left;
+            vis_h = strip_fallback.fp_active_bottom - act_top;
+            vis_w = strip_fallback.fp_active_right - act_left;
+        }
+    }
+    auto bayer_color_abs = [&](int r_abs, int c_abs) -> int {
+        const int rr = (((r_abs - lr_tm) % 8) + 8) % 8;
+        const int cc = (((c_abs - lr_lm) % 2) + 2) % 2;
+        return lr->COLOR(rr, cc);
+    };
 
-    // Shift (top, left) by 0 or 1 pixel if needed so (top, left) starts on Red (COLOR == 0)
+    // Shift (top, left) by 0 or 1 pixel from crop_base origin if needed so (top, left) starts on Red (COLOR == 0)
     // and (top, left+1) is Green, guaranteeing canonical RGGB alignment!
     int dy_r = 0, dx_r = 0;
     bool found_r = lr->imgdata.idata.filters == 9;
     for (int dr = 0; dr < 2 && !found_r; ++dr) {
         for (int dc = 0; dc < 2 && !found_r; ++dc) {
-            int c00 = lr->COLOR(top + dr, left + dc);
-            int c01 = lr->COLOR(top + dr, left + dc + 1);
-            int c10 = lr->COLOR(top + dr + 1, left + dc);
-            int c11 = lr->COLOR(top + dr + 1, left + dc + 1);
-            // LibRaw COLOR: 0=R, 1=G, 2=B, 3=G2
+            int c00 = bayer_color_abs(crop_base_top + dr, crop_base_left + dc);
+            int c01 = bayer_color_abs(crop_base_top + dr, crop_base_left + dc + 1);
+            int c10 = bayer_color_abs(crop_base_top + dr + 1, crop_base_left + dc);
+            int c11 = bayer_color_abs(crop_base_top + dr + 1, crop_base_left + dc + 1);
             if (c00 == 0 && (c01 == 1 || c01 == 3) && (c10 == 1 || c10 == 3) && c11 == 2) {
                 dy_r = dr;
                 dx_r = dc;
@@ -1154,8 +1252,12 @@ static void unpack_one_frame(UnpackedFrame* uf) {
             }
         }
     }
-    top += dy_r;
-    left += dx_r;
+    int top = crop_base_top + dy_r;
+    int left = crop_base_left + dx_r;
+    uf->active_top = act_top;
+    uf->active_left = act_left;
+    uf->cfa_dy = top - act_top;
+    uf->cfa_dx = left - act_left;
     int W = (std::min(vis_w - dx_r, rw - left)) & ~1;
     int H = (std::min(vis_h - dy_r, rh - top)) & ~1;
     if (W < 64 || H < 64) {
@@ -1171,16 +1273,17 @@ static void unpack_one_frame(UnpackedFrame* uf) {
     uf->make = lr->imgdata.idata.make[0] ? lr->imgdata.idata.make : "Camera";
     uf->model = lr->imgdata.idata.model[0] ? lr->imgdata.idata.model : "Model";
 
-    // Per-position black level in canonical RGGB order
+    // Per-position black level in canonical RGGB order (ActiveArea-relative phase!)
     const auto& col = lr->imgdata.color;
     for (int py = 0; py < 2; ++py) {
         for (int px = 0; px < 2; ++px) {
-            int r_abs = top + py;
-            int c_abs = left + px;
-            int c_idx = lr->COLOR(r_abs, c_abs);
+            int r_act = (top - act_top) + py;
+            int c_act = (left - act_left) + px;
+            int c_idx = bayer_color_abs(top + py, left + px);
             float b = (float)col.black + (float)col.cblack[c_idx & 3];
-            if (col.cblack[4] == 2 && col.cblack[5] == 2) {
-                b += (float)col.cblack[6 + (r_abs % 2) * 2 + (c_abs % 2)];
+            const unsigned bh = col.cblack[4], bw = col.cblack[5];
+            if (bh && bw && (uint64_t)bh * bw <= LIBRAW_CBLACK_SIZE - 6) {
+                b += (float)col.cblack[6 + (r_act % bh) * bw + (c_act % bw)];
             }
             uf->black_c[py * 2 + px] = b;
         }
@@ -1206,15 +1309,63 @@ static void unpack_one_frame(UnpackedFrame* uf) {
     }
 
     uf->bayer.resize((size_t)H * (size_t)W);
-    const uint16_t* src = lr->imgdata.rawdata.raw_image;
-    for (int r = 0; r < H; ++r) {
-        std::memcpy(
-            uf->bayer.data() + (size_t)r * W,
-            src + (size_t)(top + r) * rw + left,
-            (size_t)W * sizeof(uint16_t)
-        );
+    if (use_strip_fallback) {
+        uint64_t fb_bytes = 0;
+        if (!strip_fallback.read_band(left, top, 0, H, W, uf->bayer.data(), fb_bytes)) {
+            uf->bayer.clear();
+            uf->status = -12;
+            uf->err_msg = "TIFF/DNG strip-tile decode failed";
+            return;
+        }
+    } else {
+        const uint16_t* src = lr->imgdata.rawdata.raw_image;
+        for (int r = 0; r < H; ++r) {
+            std::memcpy(
+                uf->bayer.data() + (size_t)r * W,
+                src + (size_t)(top + r) * rw + left,
+                (size_t)W * sizeof(uint16_t)
+            );
+        }
     }
-    capture_frame_metadata(*uf, lr->imgdata, top, left, [&](int y, int x) { return lr->COLOR(y, x); });
+    capture_frame_metadata(*uf, lr->imgdata, top, left, [&](int y_act, int x_act) {
+        return bayer_color_abs(act_top + y_act, act_left + x_act);
+    });
+    if (has_dng_strip || use_strip_fallback) {
+        if (uf->shutter_s <= 0.0f && strip_fallback.ifd_shutter_s > 0.0f) uf->shutter_s = strip_fallback.ifd_shutter_s;
+        if (uf->aperture <= 0.0f && strip_fallback.ifd_aperture > 0.0f) uf->aperture = strip_fallback.ifd_aperture;
+        if ((uf->iso <= 0.0f || uf->iso >= 65535.0f) && strip_fallback.ifd_iso > 0.0f) uf->iso = strip_fallback.ifd_iso;
+    }
+    if (has_dng_strip && strip_fallback.has_fp_black && !strip_fallback.has_black_delta_hv && strip_fallback.sample_format == 1) {
+        for (int py = 0; py < 2; ++py)
+            for (int px = 0; px < 2; ++px)
+                uf->black_c[py * 2 + px] = strip_fallback.sample_fp_black(top + py, left + px);
+        for (int r = 0; r < 6; ++r)
+            for (int c = 0; c < 6; ++c)
+                uf->black_6x6[r][c] = strip_fallback.sample_fp_black(top + r, left + c);
+    }
+    if (use_strip_fallback && strip_fallback.sample_format == 3) {
+        uf->is_float_raw = true;
+        uf->has_nijin_extended_provenance = strip_fallback.has_nijin_extended_provenance;
+        uf->white = (strip_fallback.fp_white_level > 0.0f) ? strip_fallback.fp_white_level : 1.0f;
+        if (strip_fallback.has_fp_black) {
+            for (int py = 0; py < 2; ++py)
+                for (int px = 0; px < 2; ++px)
+                    uf->black_c[py * 2 + px] = strip_fallback.sample_fp_black(top + py, left + px);
+            for (int r = 0; r < 6; ++r)
+                for (int c = 0; c < 6; ++c)
+                    uf->black_6x6[r][c] = strip_fallback.sample_fp_black(top + r, left + c);
+        } else {
+            std::fill(std::begin(uf->black_c), std::end(uf->black_c), 0.0f);
+            std::memset(uf->black_6x6, 0, sizeof(uf->black_6x6));
+        }
+        uint64_t scan_bytes = 0;
+        if (!strip_fallback.scan_active_area_max_f32(uf->max_raw_observed, scan_bytes)) {
+            uf->status = -12;
+            uf->err_msg = "TIFF/DNG float ActiveArea scan failed";
+            return;
+        }
+        uf->max_raw_scanned = true;
+    }
     uf->status = 0;
 }
 
@@ -1658,6 +1809,24 @@ static inline float bilerp_clamped(const float* img, int H, int W, float y, floa
            fy * ((1.0f - fx) * r1[0] + fx * r1[1]);
 }
 
+static inline float half_cell_phase_span(const float* plane, int h, int w, int y, int x, float sign) {
+    const float center = plane[(size_t)y * w + x];
+    float span = 0.0f;
+    for (int dy : {-1, 1})
+        for (int dx : {-1, 1})
+            span = std::max(span, sign * (bilerp_clamped(plane, h, w, y + 0.5f * dy, x + 0.5f * dx) - center));
+    return span;
+}
+
+static inline float extended_motion_residual(float delta, float grad_tol, const float* a, const float* b,
+                                             int h, int w, int y, int x) {
+    if (std::abs(delta) <= grad_tol) return std::abs(delta) - grad_tol;
+    const float sign = std::copysign(1.0f, delta);
+    const float phase = half_cell_phase_span(a, h, w, y, x, sign) +
+                        half_cell_phase_span(b, h, w, y, x, -sign);
+    return std::abs(delta) - std::max(grad_tol, phase);
+}
+
 static float sample_cfa_channel(const float* raw, int H, int W, int y, int x,
                                 int channel, const uint8_t cfa[6][6]) {
     y = clamp_i(y, 0, H - 1);
@@ -1783,6 +1952,9 @@ static inline double dot_f32_row(const float* a, const float* b, int n) {
     return s;
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 static bool match_zncc_block(
     const float* ref, const float* cur, const CurIntegral* cur_sat, int H, int W,
     int by, int bx, int bh, int bw,
@@ -1791,6 +1963,9 @@ static bool match_zncc_block(
     bool ribbon_mode = false, float ribbon_ex = 1.0f, float ribbon_ey = 0.0f,
     double noise_sig0_lv = 0.0, double noise_gain_lv = 0.0
 ) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     if (by < 0 || bx < 0 || by + bh > H || bx + bw > W) return false;
     const int N = bh * bw;
     static thread_local std::vector<float> tls_a0, tls_gx, tls_gy, tls_res;
@@ -1812,7 +1987,9 @@ static bool match_zncc_block(
             norm_a2 += (double)d * (double)d;
         }
     }
-    if (norm_a2 < 1e-10) return false;
+    const double v_noise_lv = noise_sig0_lv + noise_gain_lv * std::max(0.0, (double)mean_a);
+    const double norm_floor = std::max(1e-30, 1e-12 * std::max(v_noise_lv, (double)mean_a * (double)mean_a) * (double)N);
+    if (norm_a2 < norm_floor) return false;
     const double norm_a = std::sqrt(norm_a2);
 
     // Since sum(a0) == 0, sum(a0 * (b - mean_b)) == sum(a0 * b)!
@@ -1823,12 +2000,13 @@ static bool match_zncc_block(
         double sum_b = 0.0, sum_b2 = 0.0;
         cur_sat->box_stats(y0, x0, bh, bw, sum_b, sum_b2);
         double norm_b2 = sum_b2 - (sum_b * sum_b) / (double)N;
-        if (norm_b2 < 1e-10) return -2.0;
+        if (norm_b2 < norm_floor) return -2.0;
         double dot = 0.0;
         for (int r = 0; r < bh; ++r) {
             dot += (double)dot_f32_row(tls_a0.data() + r * bw, cur + (size_t)(y0 + r) * W + x0, bw);
         }
-        return dot / (norm_a * std::sqrt(norm_b2) + 1e-12);
+        const double d_pred2 = double((ty - init_dy) * (ty - init_dy) + (tx - init_dx) * (tx - init_dx));
+        return dot / (norm_a * std::sqrt(norm_b2) + 1e-30) - 1e-6 * d_pred2;
     };
 
     double best_v = -2.0;
@@ -1875,12 +2053,24 @@ static bool match_zncc_block(
         }
     }
     if (best_v < 0.25) return false;
-    const double v_noise_lv = noise_sig0_lv + noise_gain_lv * std::max(0.0, (double)mean_a);
-    if (v_noise_lv > 0.0 && norm_a2 < (double)N * 2.2 * v_noise_lv) {
+    if (v_noise_lv > 0.0) {
         const double v_pred = eval_zncc(init_dy, init_dx);
         const bool far_jump = (std::abs(best_ty - init_dy) > 1 || std::abs(best_tx - init_dx) > 1);
-        if (best_v < 0.62 || (far_jump && best_v < std::min(0.82, v_pred + 0.25)) ||
-            (!far_jump && (best_ty != init_dy || best_tx != init_dx) && best_v <= v_pred)) return false;
+        // A blind single-frame noise estimate includes halftone and machining texture.
+        // A second exposure that predicts this block bounds its independent noise
+        // by the unexplained variance of the affine photometric fit.
+        const double unexplained = std::max(0., 1.-best_v*best_v) + 2./std::sqrt(double(N));
+        const double v_bound = norm_a2/double(N)*unexplained;
+        const double v_local = best_v>.80 ? std::min(v_noise_lv,v_bound) : v_noise_lv;
+        const double sig_zncc = std::sqrt((double)N * v_local) / (norm_a + 1e-30);
+        if (norm_a2 < (double)N * 16.0 * v_local && !(best_v>.91 && v_bound<.65*v_noise_lv)) {
+            if (best_v < 0.78 || (far_jump && best_v < std::min(0.90, v_pred + 0.30)) ||
+                (!far_jump && (best_ty != init_dy || best_tx != init_dx) && best_v <= v_pred + 0.05)) return false;
+        } else if (far_jump && v_pred > 0.65 && (best_v - v_pred) < std::min(0.025, std::max(2e-3, 4.0 * sig_zncc))) {
+            best_ty = init_dy;
+            best_tx = init_dx;
+            best_v = v_pred;
+        }
     }
 
     double nxm = eval_zncc(best_ty, best_tx - 1);
@@ -1924,7 +2114,8 @@ static bool match_zncc_block(
             }
         }
         double det = h00 * h11 - h01 * h01;
-        if (det > 1e-10) {
+        const double det_floor = std::max(1e-30, 1e-8 * norm_floor * norm_floor);
+        if (det > det_floor) {
             double ih00 = h11 / det, ih01 = -h01 / det, ih11 = h00 / det;
             double lk_dx = cur_dx, lk_dy = cur_dy;
             bool lk_valid = true;
@@ -1948,51 +2139,13 @@ static bool match_zncc_block(
                     const float* __restrict cr1 = cr0 + W;
                     const float* __restrict gxp = tls_gx.data() + (size_t)(r - 1) * cw_in;
                     const float* __restrict gyp = tls_gy.data() + (size_t)(r - 1) * cw_in;
-                    int j = 0;
-#if defined(__aarch64__)
-                    const float32x4_t vw00 = vdupq_n_f32(w00), vw01 = vdupq_n_f32(w01);
-                    const float32x4_t vw10 = vdupq_n_f32(w10), vw11 = vdupq_n_f32(w11);
-                    float32x4_t sr_v = vdupq_n_f32(0.0f), b0_v = vdupq_n_f32(0.0f), b1_v = vdupq_n_f32(0.0f);
-                    for (; j + 4 <= cw_in; j += 4) {
-                        const float32x4_t cv = vfmaq_f32(
-                            vfmaq_f32(vmulq_f32(vw00, vld1q_f32(cr0 + j)), vw01, vld1q_f32(cr0 + j + 1)),
-                            vw10, vld1q_f32(cr1 + j));
-                        const float32x4_t diff = vsubq_f32(vfmaq_f32(cv, vw11, vld1q_f32(cr1 + j + 1)), vld1q_f32(rc + j));
-                        sr_v = vaddq_f32(sr_v, diff);
-                        b0_v = vfmaq_f32(b0_v, vld1q_f32(gxp + j), diff);
-                        b1_v = vfmaq_f32(b1_v, vld1q_f32(gyp + j), diff);
-                    }
-                    sum_r += (double)vaddvq_f32(sr_v);
-                    b0 += (double)vaddvq_f32(b0_v);
-                    b1 += (double)vaddvq_f32(b1_v);
-#elif defined(__AVX2__)
-                    const __m256 vw00 = _mm256_set1_ps(w00), vw01 = _mm256_set1_ps(w01);
-                    const __m256 vw10 = _mm256_set1_ps(w10), vw11 = _mm256_set1_ps(w11);
-                    __m256 sr_v = _mm256_setzero_ps(), b0_v = _mm256_setzero_ps(), b1_v = _mm256_setzero_ps();
-                    for (; j + 8 <= cw_in; j += 8) {
-                        const __m256 cv = _mm256_fmadd_ps(vw11, _mm256_loadu_ps(cr1 + j + 1),
-                            _mm256_fmadd_ps(vw10, _mm256_loadu_ps(cr1 + j),
-                            _mm256_fmadd_ps(vw01, _mm256_loadu_ps(cr0 + j + 1), _mm256_mul_ps(vw00, _mm256_loadu_ps(cr0 + j)))));
-                        const __m256 diff = _mm256_sub_ps(cv, _mm256_loadu_ps(rc + j));
-                        sr_v = _mm256_add_ps(sr_v, diff);
-                        b0_v = _mm256_fmadd_ps(_mm256_loadu_ps(gxp + j), diff, b0_v);
-                        b1_v = _mm256_fmadd_ps(_mm256_loadu_ps(gyp + j), diff, b1_v);
-                    }
-                    auto hsum8 = [](__m256 v) -> float {
-                        __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-                        s = _mm_hadd_ps(s, s); s = _mm_hadd_ps(s, s);
-                        return _mm_cvtss_f32(s);
-                    };
-                    sum_r += (double)hsum8(sr_v);
-                    b0 += (double)hsum8(b0_v);
-                    b1 += (double)hsum8(b1_v);
-#endif
-                    for (; j < cw_in; ++j) {
-                        const float cv = w00 * cr0[j] + w01 * cr0[j + 1] + w10 * cr1[j] + w11 * cr1[j + 1];
-                        const float diff = cv - rc[j];
+                    for (int j = 0; j < cw_in; ++j) {
+                        const double cv = (double)w00 * (double)cr0[j] + (double)w01 * (double)cr0[j + 1] +
+                                          (double)w10 * (double)cr1[j] + (double)w11 * (double)cr1[j + 1];
+                        const double diff = cv - (double)rc[j];
                         sum_r += diff;
-                        b0 += (double)(gxp[j] * diff);
-                        b1 += (double)(gyp[j] * diff);
+                        b0 += (double)gxp[j] * diff;
+                        b1 += (double)gyp[j] * diff;
                     }
                 }
                 const double mean_r = sum_r / (double)n_in;
@@ -2153,6 +2306,21 @@ static void align_frame_pyramid(
     double pg_gain_in = 0.0,
     float pre_sigma_in = 0.5f
 ) {
+    double sc_pre = 1.0;
+    if (g0_pre != nullptr && Hh > 0 && Wh > 0) {
+        const size_t np_sc = (size_t)Hh * (size_t)Wh;
+        const size_t st_sc = std::max<size_t>(1, np_sc / 4096);
+        double s2_sc = 0.0;
+        size_t cnt_sc = 0;
+        for (size_t i = 0; i < np_sc; i += st_sc) {
+            const double v = g0_pre[i];
+            if (std::isfinite(v) && v > 0.0) { s2_sc += v * v; ++cnt_sc; }
+        }
+        if (cnt_sc > 0) sc_pre = std::clamp(std::sqrt(s2_sc / (double)cnt_sc) / 0.20, 1e-6, 1e4);
+    }
+    const float sc_pre_f = (float)sc_pre;
+    const double sc_pre2 = sc_pre * sc_pre;
+
     const bool has_init_flow = (init_fy != nullptr && init_fx != nullptr &&
         init_fy->size() == (size_t)Hh * Wh && init_fx->size() == (size_t)Hh * Wh);
     if (has_init_flow) {
@@ -2161,6 +2329,23 @@ static void align_frame_pyramid(
     } else {
         fy_out.assign((size_t)Hh * Wh, 0.0f);
         fx_out.assign((size_t)Hh * Wh, 0.0f);
+        if (std::fabs(init_scale - 1.0) < 1e-4 && g0_pre != nullptr && gi_pre != nullptr) {
+            float max_diff = 0.0f;
+            const size_t np_h = (size_t)Hh * (size_t)Wh;
+            const float diff_eps = 1e-7f * sc_pre_f;
+            for (size_t i = 0; i < np_h; ++i) {
+                const float d = std::fabs(g0_pre[i] - gi_pre[i]);
+                if (d > max_diff) {
+                    max_diff = d;
+                    if (max_diff > diff_eps) break;
+                }
+            }
+            if (max_diff <= diff_eps) {
+                out_quality = 1.0;
+                if (l0_sat_out != nullptr) l0_sat_out->build(gi_pre, Hh, Wh, n_threads);
+                return;
+            }
+        }
     }
 
     // Build anti-aliased 3-level pyramid: L0 (Hh x Wh), L1 (Hh/2 x Wh/2), L2 (Hh/4 x Wh/4)
@@ -2195,7 +2380,7 @@ static void align_frame_pyramid(
     }
 
     const double atten_l0 = 0.5 / (4.0 * std::numbers::pi_v<double> * (double)pre_sigma_in * (double)pre_sigma_in + 1.0);
-    const double eff_pg_gain_align = (pg_sig0_sq_in <= 1e-6) ? std::min(0.006, pg_gain_in) : pg_gain_in;
+    const double eff_pg_gain_align = (pg_sig0_sq_in <= 1e-6 * sc_pre2) ? std::min(0.006 * sc_pre, pg_gain_in) : pg_gain_in;
     const double ns0_lv[3] = {0.025 * pg_sig0_sq_in * atten_l0, 0.14 * pg_sig0_sq_in * atten_l0, pg_sig0_sq_in * atten_l0};
     const double ngn_lv[3] = {0.025 * eff_pg_gain_align * atten_l0, 0.14 * eff_pg_gain_align * atten_l0, eff_pg_gain_align * atten_l0};
 
@@ -2245,11 +2430,11 @@ static void align_frame_pyramid(
                     const double nv = ref_nyq_half[pi];
                     g_sum += gv;
                     n_sum += nv;
-                    if (nv > 0.020 && nv > 2.6 * gv) ++al_cnt;
+                    if (nv > 0.020 * sc_pre && nv > 2.6 * gv) ++al_cnt;
                     ++cnt_b;
                 }
             }
-            return cnt_b > 0 && ((n_sum > 2.5 * g_sum && n_sum > 0.020 * (double)cnt_b) || al_cnt * 100 >= cnt_b * 18);
+            return cnt_b > 0 && ((n_sum > 2.5 * g_sum && n_sum > 0.020 * sc_pre * (double)cnt_b) || al_cnt * 100 >= cnt_b * 18);
         };
 
         int margin = std::min(16, sp.H / 10);
@@ -2323,7 +2508,8 @@ static void align_frame_pyramid(
                 const int pdx = (int)std::lrint((Hm[0][0] * cx + Hm[0][1] * cy + Hm[0][2]) / den - cx);
                 const int pdy = (int)std::lrint((Hm[1][0] * cx + Hm[1][1] * cy + Hm[1][2]) / den - cy);
                 BlockMatch bm{};
-                if (match_zncc_block(sp.ref, sp.cur, &cur_sat, sp.H, sp.W, by, bx, bhh, bww, pdy, pdx, base_rad, 1, bm) && bm.ncc >= 0.55) {
+                if (match_zncc_block(sp.ref, sp.cur, &cur_sat, sp.H, sp.W, by, bx, bhh, bww, pdy, pdx, base_rad, 1, bm,
+                                     false, 1.0f, 0.0f, ns0_lv[lv], ngn_lv[lv]) && bm.ncc >= 0.55) {
                     clean_matches.push_back(bm);
                 }
             };
@@ -2397,7 +2583,7 @@ static void align_frame_pyramid(
                         if (rr >= 1 && rr + 1 < sp.H && cc >= 1 && cc + 1 < sp.W) {
                             const size_t pi = (size_t)rr * sp.W + cc;
                             const float gabs = std::fabs(sp.ref[pi + 1] - sp.ref[pi - 1]) + std::fabs(sp.ref[pi + sp.W] - sp.ref[pi - sp.W]);
-                            if (gabs > 0.008f) ++tex_px;
+                            if (gabs > 0.008f * sc_pre_f) ++tex_px;
                         }
                     }
                 }
@@ -2415,7 +2601,7 @@ static void align_frame_pyramid(
                         }
                     }
                 }
-                if (norm_t2 > 1e-8) {
+                if (norm_t2 > 1e-8 * sc_pre2) {
                     const double norm_t = std::sqrt(norm_t2);
                     const int side = 2 * rad_g + 1;
                     std::vector<double> ncc_map((size_t)side * side, -2.0);
@@ -2433,12 +2619,12 @@ static void align_frame_pyramid(
                                 double sb = 0.0, sb2 = 0.0;
                                 cur_sat.box_stats(y0, x0, bh_g, bw_g, sb, sb2);
                                 const double nb2 = sb2 - (sb * sb) / (double)N_g;
-                                if (nb2 > 1e-10) {
+                                if (nb2 > 1e-18) {
                                     double dot = 0.0;
                                     for (int r = 0; r < bh_g; ++r) {
                                         dot += dot_f32_row(tpl_z.data() + (size_t)r * bw_g, sp.cur + (size_t)(y0 + r) * sp.W + x0, bw_g);
                                     }
-                                    ncc = dot / (norm_t * std::sqrt(nb2) + 1e-12);
+                                    ncc = dot / (norm_t * std::sqrt(nb2) + 1e-20);
                                 }
                             } else {
                                 double sb = 0.0, sb2 = 0.0, dot = 0.0;
@@ -2451,7 +2637,7 @@ static void align_frame_pyramid(
                                     }
                                 }
                                 const double nb2 = sb2 - (sb * sb) / (double)N_g;
-                                if (nb2 > 1e-10) ncc = dot / (norm_t * std::sqrt(nb2) + 1e-12);
+                                if (nb2 > 1e-18) ncc = dot / (norm_t * std::sqrt(nb2) + 1e-20);
                             }
                             ncc_map[(size_t)iy * side + ix] = ncc;
                             if (ncc > max_ncc) max_ncc = ncc;
@@ -2478,7 +2664,15 @@ static void align_frame_pyramid(
                             }
                         }
                     }
-                    std::sort(peaks.begin(), peaks.end(), [](const PeakCand& a, const PeakCand& b) { return a.ncc > b.ncc; });
+                    std::sort(peaks.begin(), peaks.end(), [](const PeakCand& a, const PeakCand& b) {
+                        const auto qa=std::llround(a.ncc*1e4),qb=std::llround(b.ncc*1e4);
+                        if (qa!=qb) return qa>qb;
+                        const double da = a.fx * a.fx + a.fy * a.fy;
+                        const double db = b.fx * b.fx + b.fy * b.fy;
+                        const auto ra=std::llround(1e6*da),rb=std::llround(1e6*db);
+                        if (ra!=rb) return ra<rb;
+                        return (a.fy != b.fy) ? (a.fy < b.fy) : (a.fx < b.fx);
+                    });
                     bool multi_modal = false;
                     bool strong_lattice = false;
                     for (size_t pi = 1; pi < peaks.size(); ++pi) {
@@ -2519,7 +2713,7 @@ static void align_frame_pyramid(
                         auto eval_hom_rms = [&](const double Htest[3][3]) -> double {
                             double se = 0.0;
                             int cnt_e = 0;
-                            constexpr double kHuber = 0.04;
+                            const double kHuber = 0.04 * sc_pre;
                             for (int rr = by_g; rr < by_g + bh_g; rr += s_per) {
                                 for (int cc = bx_g; cc < bx_g + bw_g; cc += s_per) {
                                     const double dn = Htest[2][0] * cc + Htest[2][1] * rr + Htest[2][2];
@@ -2542,7 +2736,7 @@ static void align_frame_pyramid(
                             if (r_p < best_rms) { best_rms = r_p; best_fy = peaks[pi].fy; best_fx = peaks[pi].fx; }
                         }
                         // Minimum-norm tie-breaker among photometrically equivalent periodic lattice lobes
-                        const double tie_rms = best_rms + std::max(0.05 * best_rms, 0.0005);
+                        const double tie_rms = best_rms + std::max(0.05 * best_rms, 0.0005 * sc_pre);
                         double min_disp = 1e30;
                         for (size_t pi = 0; pi < n_try; ++pi) {
                             if (peak_rms[pi] <= tie_rms) {
@@ -2582,19 +2776,19 @@ static void align_frame_pyramid(
                             }
                             const double rms_per = eval_hom_rms(H_per);
                             const bool inward_lattice_snap = (strong_lattice && per_disp + 1.25 < cur_disp &&
-                                                              rms_per <= rms_cur + std::max(0.05 * rms_cur, 0.0005));
+                                                              rms_per <= rms_cur + std::max(0.05 * rms_cur, 0.0005 * sc_pre));
                             const bool outward_lattice_jump = (strong_lattice && per_disp > cur_disp + 1.25);
                             const bool genuine_gain = outward_lattice_jump
-                                ? (rms_per < 0.72 * rms_cur && (rms_cur - rms_per) >= 0.0040)
-                                : (rms_per < (strong_lattice ? 0.88 : 0.90) * rms_cur && (rms_cur - rms_per) >= 0.0012);
+                                ? (rms_per < 0.72 * rms_cur && (rms_cur - rms_per) >= 0.0040 * sc_pre)
+                                : (rms_per < (strong_lattice ? 0.88 : 0.90) * rms_cur && (rms_cur - rms_per) >= 0.0012 * sc_pre);
                             if (inward_lattice_snap || genuine_gain) {
                                 std::memcpy(Hm, H_per, sizeof(Hm));
                                 out_quality = q_per;
                                 periodic_disambig = true;
-                            } else if (strong_lattice && hm_aff_dev < 0.008 && rms_per <= 1.08 * rms_cur + 0.0018) {
+                            } else if (strong_lattice && hm_aff_dev < 0.008 && rms_per <= 1.08 * rms_cur + 0.0018 * sc_pre) {
                                 periodic_disambig = true;
                             }
-                        } else if (strong_lattice && hm_aff_dev < 0.008 && best_rms <= 1.08 * rms_cur + 0.0018) {
+                        } else if (strong_lattice && hm_aff_dev < 0.008 && best_rms <= 1.08 * rms_cur + 0.0018 * sc_pre) {
                             periodic_disambig = true;
                         }
                     }
@@ -2724,7 +2918,7 @@ static void align_frame_pyramid(
                     const float med_hr = quick_percentile(h_res, 0.50f);
                     const float p98_hr = quick_percentile(h_res, 0.98f);
                     const float sig_hr = med_hr * 1.4826f;
-                    if (p98_hr <= std::max(0.0035f, 4.2f * sig_hr) && max_hr <= std::max(0.012f, 7.5f * sig_hr)) {
+                    if (p98_hr <= std::max(0.0035f * sc_pre_f, 4.2f * sig_hr) && max_hr <= std::max(0.012f * sc_pre_f, 7.5f * sig_hr)) {
                         hom_globally_exact = true;
                     }
                 }
@@ -2771,7 +2965,7 @@ static void align_frame_pyramid(
                                                 ++cnt1;
                                             }
                                         }
-                                        if (cnt1 > 0 && (ec1 > 0.88 * eh1 || (eh1 - ec1) < 0.0018 * (double)cnt1)) {
+                                        if (cnt1 > 0 && (ec1 > 0.88 * eh1 || (eh1 - ec1) < 0.0018 * sc_pre * (double)cnt1)) {
                                             moire_or_per1 = true;
                                         }
                                     }
@@ -2787,11 +2981,11 @@ static void align_frame_pyramid(
                                                 const double gv = std::fabs(g0_pre[pi + 1] - g0_pre[pi - 1]) + std::fabs(g0_pre[pi + Wh] - g0_pre[pi - Wh]);
                                                 nyq_s += nv;
                                                 grd_s += gv;
-                                                if (nv > 0.020 && nv > 2.6 * gv) ++al_cnt1;
+                                                if (nv > 0.020 * sc_pre && nv > 2.6 * gv) ++al_cnt1;
                                                 ++cnt_s;
                                             }
                                         }
-                                        if (cnt_s > 0 && ((nyq_s > 2.5 * grd_s && nyq_s > 0.020 * cnt_s) || al_cnt1 * 100 >= cnt_s * 18)) moire_or_per1 = true;
+                                        if (cnt_s > 0 && ((nyq_s > 2.5 * grd_s && nyq_s > 0.020 * sc_pre * cnt_s) || al_cnt1 * 100 >= cnt_s * 18)) moire_or_per1 = true;
                                     }
                                     if (!moire_or_per1) {
                                         double Jxx1 = 0.0, Jxy1 = 0.0, Jyy1 = 0.0;
@@ -2808,7 +3002,7 @@ static void align_frame_pyramid(
                                         const double disc1 = std::hypot(df1, 2.0 * Jxy1);
                                         const double lam1_1 = 0.5 * (tr1 + disc1);
                                         const double lam2_1 = std::max(0.0, 0.5 * (tr1 - disc1));
-                                        if (lam1_1 > 1e-8 && lam2_1 < 0.14 * lam1_1) {
+                                        if (lam1_1 > 1e-8 * sc_pre2 && lam2_1 < 0.14 * lam1_1) {
                                             const double ang1 = 0.5 * std::atan2(2.0 * Jxy1, df1);
                                             const double ex1 = std::cos(ang1), ey1 = std::sin(ang1);
                                             const double c1_y = by + 0.5 * w1, c1_x = bx + 0.5 * w1;
@@ -2820,7 +3014,7 @@ static void align_frame_pyramid(
                                                 tv1 += std::fabs(vk - v_prev);
                                                 v_prev = vk;
                                             }
-                                            if (tv1 > 1e-3 && (tv1 - std::fabs(v_prev - v_first)) > 0.55 * tv1) {
+                                            if (tv1 > 1e-3 * sc_pre && (tv1 - std::fabs(v_prev - v_first)) > 0.55 * tv1) {
                                                 moire_or_per1 = true;
                                             } else {
                                                 const double tx1 = -ey1, ty1 = ex1;
@@ -2977,7 +3171,7 @@ static void align_frame_pyramid(
                                         if (ref_nyq_half) {
                                             const double nv = (double)ref_nyq_half[pi];
                                             nyq_sum += nv;
-                                            if (nv > 0.020 && nv > 2.6 * gv) ++al_cnt0;
+                                            if (nv > 0.020 * sc_pre && nv > 2.6 * gv) ++al_cnt0;
                                         }
                                         Jxx += (double)gx * (double)gx;
                                         Jxy += (double)gx * (double)gy;
@@ -2998,15 +3192,15 @@ static void align_frame_pyramid(
                                     }
                                 }
                                 const bool folded_moire = (ref_nyq_half != nullptr && cnt > 0 &&
-                                                           ((nyq_sum > 2.5 * grad_sum && nyq_sum > 0.020 * (double)cnt) || al_cnt0 * 100 >= cnt * 18));
-                                if (!folded_moire && cnt > 0 && grad_sum > 1e-4 * (double)cnt) {
+                                                           ((nyq_sum > 2.5 * grad_sum && nyq_sum > 0.020 * sc_pre * (double)cnt) || al_cnt0 * 100 >= cnt * 18));
+                                if (!folded_moire && cnt > 0 && grad_sum > 1e-4 * sc_pre * (double)cnt) {
                                     if (dev <= 0.45f) {
-                                        accept = (err_cand <= err_hom * 1.02 + 1e-5 * (double)cnt);
+                                        accept = (err_cand <= err_hom * 1.02 + 1e-5 * sc_pre * (double)cnt);
                                     } else if (dev <= 1.5f) {
                                         accept = (bm.ncc >= 0.62) && (err_cand <= err_hom * 0.97);
                                     } else {
                                         accept = (bm.ncc >= 0.62) && (err_cand <= err_hom * 0.95) &&
-                                                 ((err_hom - err_cand) >= 0.0008 * (double)cnt);
+                                                 ((err_hom - err_cand) >= 0.0008 * sc_pre * (double)cnt);
                                     }
                                 }
                                 if (accept) {
@@ -3015,7 +3209,7 @@ static void align_frame_pyramid(
                                     const double disc_j = std::hypot(df_j, 2.0 * Jxy);
                                     const double lam1 = 0.5 * (tr_j + disc_j);
                                     const double lam2 = std::max(0.0, 0.5 * (tr_j - disc_j));
-                                    if (lam1 > 1e-8 && lam2 < 0.14 * lam1) {
+                                    if (lam1 > 1e-8 * sc_pre2 && lam2 < 0.14 * lam1) {
                                         double ex = 1.0, ey = 0.0;
                                         if (disc_j > 1e-12 * lam1) {
                                             const double ang = 0.5 * std::atan2(2.0 * Jxy, df_j);
@@ -3030,7 +3224,7 @@ static void align_frame_pyramid(
                                             tv_n += std::fabs(vk - v_prev);
                                             v_prev = vk;
                                         }
-                                        if (tv_n > 1e-3 && (tv_n - std::fabs(v_prev - v_first)) > 0.55 * tv_n && dev > 0.30f) {
+                                        if (tv_n > 1e-3 * sc_pre && (tv_n - std::fabs(v_prev - v_first)) > 0.55 * tv_n && dev > 0.30f) {
                                             accept = false;
                                         } else {
                                             const double tx = -ey, ty = ex;
@@ -3057,7 +3251,8 @@ static void align_frame_pyramid(
                 median3x3_plane(grid_fx.data(), med_fx.data(), gH, gW, n_threads);
 
                 std::vector<float> dense_fy((size_t)Hh * Wh), dense_fx((size_t)Hh * Wh);
-                const float inv_tau2 = 1.0f / (0.025f * 0.025f);
+                const float tau_bi = std::max(1e-8f, 0.025f * sc_pre_f);
+                const float inv_tau2 = 1.0f / (tau_bi * tau_bi);
                 parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
                     for (int r = r0; r < r1; ++r) {
                         float gy_f = clamp_f(((float)r - 0.5f * (float)t_win) / (float)t_stride, 0.0f, (float)std::max(0, gH - 1));
@@ -3251,8 +3446,10 @@ static void build_hamilton_adams_green_1x(
                 const float gH = 0.5f * (gL + gR) + 0.25f * lapH;
                 const float gV = 0.5f * (gU + gD) + 0.25f * lapV;
 
-                const float wH = 1.0f / (dH * dH + 1e-5f);
-                const float wV = 1.0f / (dV * dV + 1e-5f);
+                const float m_loc = std::max(0.0f, 0.25f * (gL + gR + gU + gD));
+                const float eps_ha = 1e-5f * m_loc * m_loc + 1e-12f;
+                const float wH = 1.0f / (dH * dH + eps_ha);
+                const float wV = 1.0f / (dV * dV + eps_ha);
                 const float g_est = (wH * gH + wV * gV) / (wH + wV);
 
                 const float gmin = std::min(std::min(gL, gR), std::min(gU, gD));
@@ -3302,10 +3499,12 @@ static void build_hamilton_adams_green_1x(
                 const float d45 = 1.35f * (std::fabs(gNE - gSW) + std::fabs(lap45));
                 const float d135 = 1.35f * (std::fabs(gNW - gSE) + std::fabs(lap135));
 
-                const float wH = 1.0f / (dH * dH + 1e-5f);
-                const float wV = 1.0f / (dV * dV + 1e-5f);
-                const float w45 = 0.65f / (d45 * d45 + 1e-5f);
-                const float w135 = 0.65f / (d135 * d135 + 1e-5f);
+                const float m_loc = std::max(0.0f, 0.25f * (gL + gR + gU + gD));
+                const float eps_ha = 1e-5f * m_loc * m_loc + 1e-12f;
+                const float wH = 1.0f / (dH * dH + eps_ha);
+                const float wV = 1.0f / (dV * dV + eps_ha);
+                const float w45 = 0.65f / (d45 * d45 + eps_ha);
+                const float w135 = 0.65f / (d135 * d135 + eps_ha);
                 const float g_est = (wH * gH + wV * gV + w45 * g45 + w135 * g135) / (wH + wV + w45 + w135);
 
                 const float gmin = std::min(std::min(gL, gR), std::min(gU, gD));
@@ -3689,30 +3888,34 @@ static void recover_rigid_motion_patches(
             int by = gr * stride;
             for (int gc = 0; gc < gW; ++gc) {
                 int bx = gc * stride;
-                float mw_sum = 0.0f, gf_sum = 0.0f, iv_sum = 0.0f, h1_sum = 0.0f, gp_sum = 0.0f;
+                double mw_sum_d = 0.0, gf_sum_d = 0.0, iv_sum_d = 0.0, h1_sum_d = 0.0, gp_sum_d = 0.0;
                 int gp_cnt = 0, gp_al = 0;
                 for (int r = by; r < by + win; r += 2) {
                     for (int c = bx; c < bx + win; c += 2) {
                         size_t i = (size_t)r * Wh + c;
-                        mw_sum += mw_io[i];
-                        gf_sum += grad_f[i];
-                        iv_sum += std::max(0.0f, ref_w[i]);
+                        mw_sum_d += (double)mw_io[i];
+                        gf_sum_d += (double)grad_f[i];
+                        iv_sum_d += (double)std::max(0.0f, ref_w[i]);
                         if (ref_h1_half && r >= 1 && r + 1 < Hh && c >= 1 && c + 1 < Wh) {
                             const float nv = ref_h1_half[i];
                             const float gv = std::fabs(g0_pre[i + 1] - g0_pre[i - 1]) + std::fabs(g0_pre[i + Wh] - g0_pre[i - Wh]);
-                            h1_sum += nv;
-                            gp_sum += gv;
-                            if (nv > 0.020f && nv > 2.6f * gv) ++gp_al;
+                            h1_sum_d += (double)nv;
+                            gp_sum_d += (double)gv;
+                            const float p_sc = std::max(1e-6f, (std::max(0.0f, ref_w[i]) + gv) / 0.20f);
+                            if (nv > 0.020f * p_sc && nv > 2.6f * gv) ++gp_al;
                             ++gp_cnt;
                         }
                     }
                 }
+                const float mw_sum = (float)mw_sum_d, gf_sum = (float)gf_sum_d, iv_sum = (float)iv_sum_d;
+                const float h1_sum = (float)h1_sum_d, gp_sum = (float)gp_sum_d;
                 const float inv_n = 1.0f / 64.0f;
                 if (mw_sum * inv_n > 0.40f) continue; // Already static-aligned
-                if (ref_h1_half && gp_cnt > 0 && ((h1_sum > 2.5f * gp_sum && h1_sum > 0.020f * float(gp_cnt)) || gp_al * 100 >= gp_cnt * 18)) continue;
                 const float iv_loc = iv_sum * inv_n;
+                const float loc_ref = std::max(1e-6f, (iv_loc + gf_sum * inv_n) / 0.20f);
+                if (ref_h1_half && gp_cnt > 0 && ((h1_sum > 2.5f * gp_sum && h1_sum > 0.020f * loc_ref * float(gp_cnt)) || gp_al * 100 >= gp_cnt * 18)) continue;
                 float q_loc = (wctx && wctx->active) ? wctx->eval_half_qvar_fine(by + win / 2, iv_loc) : 0.0f;
-                float sf_loc = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv_loc) + q_loc) * 0.32f + 0.0012f;
+                float sf_loc = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv_loc) + q_loc) * 0.32f + 0.0012f * loc_ref;
                 if (gf_sum * inv_n < 2.2f * sf_loc) continue; // Flat region: no rigid 2D corner/texture to lock safely
 
                 size_t ci = (size_t)(by + win / 2) * Wh + (bx + win / 2);
@@ -3721,7 +3924,8 @@ static void recover_rigid_motion_patches(
                 // R3 Gate 1: SNR-calibrated ZNCC gate (replaces rigid 0.90 fixed cap) + SIM(2)/illumination invariance
                 const double snr_p = static_cast<double>(gf_sum * inv_n) / std::max(1e-5, static_cast<double>(sf_loc));
                 const double snr_rho_thr = std::clamp((snr_p * snr_p) / (1.0 + snr_p * snr_p) - 0.04, 0.74, 0.90);
-                if (!match_zncc_block(g0_pre, gi_pre, sat_ptr, Hh, Wh, by, bx, win, win, b_dy, b_dx, 20, 2, bm) ||
+                if (!match_zncc_block(g0_pre, gi_pre, sat_ptr, Hh, Wh, by, bx, win, win, b_dy, b_dx, 20, 2, bm,
+                                      false, 1.0f, 0.0f, 0.22 * pg_sig0_sq, 0.22 * pg_gain) ||
                     bm.ncc < snr_rho_thr) {
                     continue;
                 }
@@ -3782,7 +3986,7 @@ static void recover_rigid_motion_patches(
                         const float wv_norm = (wv - sim2.beta) * inv_g;
                         float iv = std::max(0.0f, ref_w[i]);
                         float q_p = (wctx && wctx->active) ? wctx->eval_half_qvar(r, iv) : 0.0f;
-                        float sig_p = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + q_p) + 0.0015f;
+                        float sig_p = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + q_p) + 0.0015f * loc_ref;
                         float z = (std::fabs(wv_norm - ref_f[i]) - 0.65f * grad_f[i]) / sig_p;
                         float zw_r = (std::fabs(wv_norm - ref_w[i]) - 0.55f * grad_w[i]) / sig_p;
                         if (z < std::min(2.3f, 0.72f * zf_lim) && zw_r < zw_lim) ++pass_px;
@@ -5675,6 +5879,9 @@ struct PipelineConfig {
     heraw_io::FieldExportMode field_mode = heraw_io::FieldExportMode::SPLIT_GRAY;
     heraw_io::ColorSpaceMode color_space = heraw_io::ColorSpaceMode::SRGB;
     int rgb_scale_mode = 2; // 2 = 2x SR RGB, 1 = 1x True-Sampled RGB, 3 = Both (1x + 2x)
+    int raw_scale_mode = 2; // 2 = 2x SR DNG, 1 = 1x Linear/RGGB DNG, 3 = Both (1x + 2x)
+    bool explicit_rgb_scale = false;
+    bool explicit_raw_scale = false;
     bool explicit_rgb_fmt = false;
     bool field_from_outdir = false;
     float jxs_bpp = 10.0f;
@@ -5699,13 +5906,26 @@ struct PipelineConfig {
     std::string reflection_mode = "off";
     std::string transient_color = "rgb";
     std::string optics_report, export_lcp, dataset_dir, eval_self_json;
-    std::string out_rgb_1x_path, suite_prefix_override, log_file_path;
+    std::string out_rgb_1x_path, out_raw_1x_path, suite_prefix_override, log_file_path;
     std::string lcp_fields = "lca,vignette,distortion";
     std::vector<int> skip_frames;
     bool relay_raw = false, no_tool_exif = false, silicon_clean = true, auto_lca = true;
     bool emit_transient = false, export_parallax_html = false, export_refocus = false;
     bool optics_only = false, refocus_auto = true, eval_self = false;
-    int ibp_iters = 1, strobe_step = 2, tile_size = 256, export_topk = 0, bokeh_blades = 0;
+    int ibp_iters = 1, strobe_step = 2, tile_size = 256, tile_raw_size = 0, export_topk = 0, bokeh_blades = 0;
+    std::string dataset_mode = "auto";        // auto | 1x-rgb | 1x-cfa | 2x-rgb
+    std::string dataset_formats = "auto";     // auto | npz | all | npz,npy,tiff,png
+    bool is_1x_dataset() const {
+        if (dataset_mode == "1x-rgb" || dataset_mode == "1x-debayer" || dataset_mode == "1x" ||
+            dataset_mode == "1x-cfa" || dataset_mode == "1x-denoise") return true;
+        if (dataset_mode == "2x-rgb" || dataset_mode == "2x") return false;
+        return rgb_scale_mode == 1;
+    }
+    int effective_tile_raw_size() const {
+        return tile_raw_size > 0 ? tile_raw_size : std::max(2, tile_size / 2);
+    }
+    std::string m5a_mode = "auto";            // auto | sampling | off
+    std::string m5b_mode = "auto";            // auto | flux | fft | off
     float clean_sens = 1.0f, vnd_thresh = 0.65f, strobe_fade = 0.0f;
     float transient_sigma = 3.5f, parallax_amp = 1.0f;
     float refocus_pos = 0.5f, bokeh_strength = 12.0f, tile_min_conf = 0.75f;
@@ -5731,8 +5951,16 @@ struct PipelineConfig {
     bool explicit_exr_parts = false;
     std::string exe_dir;
     std::string rgb_1x_tier = "sinc";         // fast | sinc | joint
+    std::string rgb_grid = "preset";            // PHOTOGRAPHIC: child area centres; quantitative layouts may keep measured points
+    float noise_row_rho = 0.0f;                 // Calibrated sensor-row common variance fraction
+    bool child_area_centers() const {
+        return rgb_grid == "area" || (rgb_grid == "preset" &&
+            (preset == PipelinePreset::PHOTO || preset == PipelinePreset::ASTRO));
+    }
+    std::string direct1x_mode = "auto";       // auto | loo | 2fold | off
+    int chroma_pyr_levels = 5;                // 5 (GC2S L=5 default) | 3 (legacy L=3 A/B)
     std::string streaming_mode = "auto";      // auto | on | off
-    int mem_budget_gb = 4;
+    double mem_budget_gb = 4.0;
     std::string codec_constraint = "off";     // off | box | probit
     std::string sat_model = "hard";           // hard | probit
     std::string highlight_mode = "legacy";    // legacy | oklab-stage | hard-clip
@@ -5772,6 +6000,7 @@ struct PipelineConfig {
     std::string metrics_json_path;
     // preview2: --crop-box ROI window & --from-picks hero harvester
     bool has_crop_box = false;
+    bool crop_photometry_full = true;
     int crop_box_xywh[4] = {0, 0, 0, 0};
     int crop_origin_x_1x = 0;
     int crop_origin_y_1x = 0;
@@ -5779,6 +6008,78 @@ struct PipelineConfig {
     int crop_orig_full_H1 = 0;
     std::string from_picks_mode;
 };
+
+struct ExecutionPlan {
+    bool want_raw_2x = false;
+    bool want_raw_1x = false;
+    bool want_rgb_2x = false;
+    bool want_rgb_1x = false;
+    bool want_ds_2x = false;
+    bool want_ds_1x = false;
+    bool consumer_uses_2x = false;
+    bool consumer_uses_1x = false;
+    bool want_1x_joint = false;
+    bool requests_2x_deliverable = false;
+    bool need_2x = false;
+    bool need_1x = false;
+    bool reconstruct_any = false;
+    int min_frames = 5;
+};
+
+static inline ExecutionPlan resolve_execution_plan(
+    const PipelineConfig& cfg,
+    bool want_raw_2x,
+    bool want_raw_1x,
+    bool want_rgb_2x,
+    bool want_rgb_1x,
+    bool want_refocus_or_parallax,
+    bool is_dxo_cluster = false,
+    int n_frames_in_group = 0,
+    bool has_exec_target = true
+) {
+    ExecutionPlan ep;
+    ep.want_raw_2x = want_raw_2x;
+    ep.want_raw_1x = want_raw_1x;
+    ep.want_rgb_2x = want_rgb_2x;
+    ep.want_rgb_1x = want_rgb_1x;
+    ep.want_ds_1x = !cfg.dataset_dir.empty() && cfg.is_1x_dataset();
+    ep.want_ds_2x = !cfg.dataset_dir.empty() && !cfg.is_1x_dataset();
+
+    const bool any_canvas_consumer = cfg.eval_self || !cfg.bus_export_path.empty() || want_refocus_or_parallax;
+    if (any_canvas_consumer) {
+        if (ep.want_raw_2x || ep.want_rgb_2x || ep.want_ds_2x) {
+            ep.consumer_uses_2x = true;
+        } else if (cfg.explicit_rgb_scale) {
+            ep.consumer_uses_1x = (cfg.rgb_scale_mode == 1 || cfg.rgb_scale_mode == 3);
+            ep.consumer_uses_2x = (cfg.rgb_scale_mode != 1);
+        } else if (ep.want_raw_1x || ep.want_rgb_1x || ep.want_ds_1x) {
+            ep.consumer_uses_1x = true;
+            ep.consumer_uses_2x = false;
+        } else {
+            ep.consumer_uses_2x = true;
+        }
+    }
+
+    if (!has_exec_target) {
+        ep.requests_2x_deliverable = !(cfg.rgb_scale_mode == 1 || cfg.raw_scale_mode == 1);
+    } else {
+        ep.requests_2x_deliverable = ep.want_raw_2x || ep.want_rgb_2x || ep.want_ds_2x || ep.consumer_uses_2x;
+    }
+    ep.want_1x_joint = (cfg.rgb_1x_tier == "joint" && (ep.want_rgb_1x || ep.want_raw_1x) &&
+                        (n_frames_in_group <= 0 || n_frames_in_group >= 2));
+    ep.need_2x = ep.want_raw_2x || ep.want_rgb_2x || ep.want_1x_joint || ep.consumer_uses_2x;
+    ep.need_1x = ep.want_rgb_1x || ep.want_raw_1x || ep.consumer_uses_1x;
+    ep.reconstruct_any = ep.need_2x || ep.need_1x;
+
+    if (!ep.requests_2x_deliverable) {
+        ep.min_frames = 3;
+    } else if (cfg.motion_profile == "dxo-superraw" || is_dxo_cluster) {
+        ep.min_frames = 4;
+    } else {
+        ep.min_frames = 5;
+    }
+    return ep;
+}
 
 static void apply_preset_defaults(PipelineConfig& cfg, PipelinePreset p) {
     cfg.preset = p;
@@ -5906,10 +6207,14 @@ static void print_cli_help(const char* prog) {
         "  --max-frames <K>           Hard cap keeping K sharpest frames per group (0 = unlimited)\n"
         "  --burst-gap-s <sec>        Max EXIF timestamp gap within one candidate burst in batch scan (default: 3.5)\n\n"
         "On-Demand Output Format, Field Map & Color Space Options:\n"
-        "  --out-raw <file.dng>       Output 2x 16-bit RGGB Linear RAW DNG path (default: lossless SOF3)\n"
+        "  --out-raw <file.dng>       Output RGGB/Linear RAW DNG path (2x by default or 1x with --raw-scale 1x)\n"
+        "  --out-raw-1x <file.dng>    Output 1x RGGB/Linear RAW DNG path explicitly\n"
+        "  --raw-scale <2x|1x|both>   RAW DNG synthesis resolution: 2x (default) | 1x | both (1x + 2x)\n"
         "  --out-rgb <file>           Output RGB path (.tif, .png, .exr, .jxs; 2x by default or 1x with --rgb-scale 1x)\n"
         "  --out-rgb-1x <file>        Output 1x True-Sampled 16-bit RGB path explicitly\n"
         "  --rgb-scale <2x|1x|both>   RGB synthesis resolution: 2x (default) | 1x (True-Sampled 16-bit RGB) | both (1x + 2x)\n"
+        "  --rgb-grid <preset|area|point>  2x spatial coordinates: child area centres (photo/astro), or even samples on sensor centres (sci/arc)\n"
+        "  --noise-row-rho <0..1>      Optional calibrated same-physical-row noise correlation used in raw tap variance\n"
         "  --out-field <prefix|file>  Output 16-bit Physical Field Map(s) (default: 3 separate grayscale PNGs)\n"
         "  --out-dir <dir>            Batch/multi-group output directory (names files <anchor_stem>_nijinLBS.<ext>)\n"
         "  --emit-raw                 Enable 2x RGGB DNG output when using --out-dir\n"
@@ -5959,6 +6264,10 @@ static void print_cli_help(const char* prog) {
         "  --exr-precision <half|float>  OpenEXR sample precision (default: half)\n"
         "  --exr-parts <csv>          EXR parts: beauty,fg,bg,scatter,depth,bound_only\n"
         "  --rgb-1x-tier <tier>       1x True-RGB solver tier: fast | sinc (default) | joint\n"
+        "  --direct1x-mode <mode>     1x Bayer same-color risk router: auto (default) | loo | 2fold | off\n"
+        "  --chroma-pyr-levels, --chroma-pyramid-levels <5|3>  Stage 5B chroma pyramid depth: 5 (GC2S 2-slot default) | 3 (legacy)\n"
+        "  --m5a-mode <mode>          Stage 5 M5-A forward GLS: auto (default) | sampling | off\n"
+        "  --m5b-mode <mode>          Stage 5 M5-B sharpening: auto (default: photo flux -> FFT fallback) | flux | fft | off\n"
         "  --streaming <auto|on|off>  --mem-budget-gb <G>  Stage 4/5 streaming stripe working-set target (default: 4 GiB)\n"
         "  --highlight-mode <mode>    Highlight handling: legacy | oklab-stage | hard-clip\n"
         "  --diffusion-mode <mode>    Linear optical glass diffusion: off|hdf|black-mist|ultra-contrast|halation|uc+hdf|uc+mist|uc+halation\n"
@@ -6028,11 +6337,13 @@ static void print_cli_help(const char* prog) {
         "  --optics-only --optics-report <prefix> --export-lcp <file.lcp>\n"
         "  --lcp-fields <csv>         lca,vignette,distortion model selection\n"
         "  --fields normal_x,normal_y,occlusion  Relative local geometry fields\n"
-        "  --export-dataset-tiles <dir> --tile-size 256|512 --tile-min-conf <0..1>\n"
+        "  --export-dataset-tiles <dir> --tile-size 256|512 --tile-raw-size <32..1024> --tile-min-conf <0..1>\n"
+        "  --dataset-mode auto|1x-rgb|1x-cfa|2x-rgb --dataset-formats auto|npz|all\n"
         "  --relay-raw on|off --silicon-clean on|off --auto-lca on|off\n"
         "  --ibp-iters <0..2> --olpf-mode auto|none|weak4|gauss16\n"
         "  --export-topk <K> --out-dir <dir>  Copy AF-ranked original RAWs and selection JSON\n"
         "  --crop-box <x,y,w,h>       Reconstruct only display-oriented 1x ROI (with internal halo)\n"
+        "  --crop-photometry <mode>   Auto-exposure metering domain on --crop-box: full (default) | local\n"
         "  --from-picks [auto|dop|xmp] Harvest bursts anchored at .dop / rated .xmp hero picks\n"
         "  --skip-frames <csv>        1-based frame exclusions after time ordering\n\n"
         "Inspection, Utility & Automation Options:\n"
@@ -6081,6 +6392,7 @@ static int execute_sr_group(
         cfg.denoise_strength = cfg.chroma_denoise = 0.0f;
         cfg.psf_iters = 0;
         cfg.edge_polish = false;
+        cfg.glint_desat = false;
     }
     const int n_threads = cfg.n_threads;
     auto elapsed_s = [&](auto t0) {
@@ -6112,6 +6424,12 @@ static int execute_sr_group(
     std::vector<int> crop_light_indices_local;
     int crop_req_core_y0_1x = 0, crop_req_core_x0_1x = 0;
     int crop_req_h_1x = 0, crop_req_w_1x = 0;
+    std::vector<std::vector<float>> full_g_overview;
+    std::vector<float> full_unsat_meds;
+    int full_ov_h = 0, full_ov_w = 0;
+    std::vector<std::array<float, 3>> full_anchor_rgb_samples;
+    std::vector<uint8_t> crop_track_ambiguous(caller_light_indices.size(), 0u);
+    std::vector<std::array<int, 2>> crop_track_shifts_yx(caller_light_indices.size(), {0, 0});
     if (cfg.has_crop_box && !caller_light_indices.empty()) {
         const auto& u0 = caller_uframes[caller_light_indices[0]];
         const int full_h = u0.H, full_w = u0.W;
@@ -6174,26 +6492,236 @@ static int execute_sr_group(
         cfg.crop_orig_full_H1 = full_h;
         cfg.crop_orig_full_W1 = full_w;
 
+        const int full_hh = full_h / 2;
+        const int full_wh = full_w / 2;
+        const int s_ov = std::max(1, (std::max(full_hh, full_wh) + 143) / 144);
+        full_ov_h = full_hh / s_ov;
+        full_ov_w = full_wh / s_ov;
+        const bool want_full_ov = (caller_light_indices.size() >= 2 && full_ov_h >= 64 && full_ov_w >= 64);
+        if (want_full_ov) {
+            full_g_overview.resize(caller_light_indices.size());
+            full_unsat_meds.assign(caller_light_indices.size(), 0.0f);
+        }
+
+        // Wide-field G1/G2 even-snapped ROI tracker around [pad_r0..pad_r1, pad_c0..pad_c1) (track.py:85-160)
+        if (caller_light_indices.size() >= 2u && !u0.is_xtrans && pad_h >= 64 && pad_w >= 64 &&
+            u0.bayer.size() >= size_t(full_h) * size_t(full_w) &&
+            (full_h > pad_h + 4 || full_w > pad_w + 4)) {
+            constexpr int kTrackR1x = 640;
+            int brd_r0 = (std::max(0, pad_r0 - kTrackR1x) / period) * period;
+            int brd_c0 = (std::max(0, pad_c0 - kTrackR1x) / period) * period;
+            int brd_r1 = std::min(full_h, ((pad_r1 + kTrackR1x + period - 1) / period) * period);
+            int brd_c1 = std::min(full_w, ((pad_c1 + kTrackR1x + period - 1) / period) * period);
+            brd_r1 -= (brd_r1 - brd_r0) & 1;
+            brd_c1 -= (brd_c1 - brd_c0) & 1;
+            const int brd_hh = (brd_r1 - brd_r0) / 2;
+            const int brd_wh = (brd_c1 - brd_c0) / 2;
+            const int nom_yh = (pad_r0 - brd_r0) / 2;
+            const int nom_xh = (pad_c0 - brd_c0) / 2;
+            const int tpl_hh = pad_h / 2;
+            const int tpl_wh = pad_w / 2;
+            if (brd_hh >= tpl_hh && brd_wh >= tpl_wh && tpl_hh >= 16 && tpl_wh >= 16) {
+                int g1_py = 0, g1_px = 1, g2_py = 1, g2_px = 0;
+                heraw_motion_surface::bayer_green_sites(u0.cfa6x6, g1_py, g1_px, g2_py, g2_px);
+                const bool g2_only_crop = !cfg.dataset_dir.empty();
+                auto extract_board_sub = [&](const UnpackedFrame& uf, int py, int px) {
+                    std::vector<float> sub(size_t(brd_hh) * size_t(brd_wh));
+                    const float min_sp = uf.min_span();
+                    const float b = uf.black_c[(py << 1) | px];
+                    const float inv_s = 1.0f / std::max(min_sp, uf.white - b);
+                    for (int rh = 0; rh < brd_hh; ++rh) {
+                        const size_t ro = size_t(brd_r0 + 2 * rh + py) * size_t(full_w) + size_t(brd_c0);
+                        float* dst = sub.data() + size_t(rh) * size_t(brd_wh);
+                        for (int ch = 0; ch < brd_wh; ++ch) {
+                            dst[ch] = (uf.raw_f32(ro + size_t(2 * ch + px)) - b) * inv_s;
+                        }
+                    }
+                    return sub;
+                };
+                const auto anc_g2 = extract_board_sub(u0, g2_py, g2_px);
+                const auto anc_fwd = g2_only_crop ? std::vector<float>{} : extract_board_sub(u0, g1_py, g1_px);
+                const int max_r0 = std::max(0, ((full_h - pad_h) / period) * period);
+                const int max_c0 = std::max(0, ((full_w - pad_w) / period) * period);
+                size_t tracked_cnt = 0;
+                for (size_t i = 1; i < caller_light_indices.size(); ++i) {
+                    const auto& ufi = caller_uframes[caller_light_indices[i]];
+                    if (ufi.bayer.size() < size_t(full_h) * size_t(full_w)) continue;
+                    const auto cmp_g2 = extract_board_sub(ufi, g2_py, g2_px);
+                    const auto cmp_fwd = g2_only_crop ? std::vector<float>{} : extract_board_sub(ufi, g1_py, g1_px);
+                    const auto tr = heraw_motion_surface::track_wide_roi_sublattices(
+                        g2_only_crop ? anc_g2.data() : anc_fwd.data(),
+                        anc_g2.data(), brd_hh, brd_wh, nom_xh, nom_yh,
+                        g2_only_crop ? cmp_g2.data() : cmp_fwd.data(),
+                        cmp_g2.data(), brd_hh, brd_wh, nom_xh, nom_yh,
+                        tpl_hh, tpl_wh, kTrackR1x / 2);
+                    crop_track_ambiguous[i] = tr.periodic_ambiguous ? 1u : 0u;
+                    if (tr.verified && (tr.dy_even != 0 || tr.dx_even != 0)) {
+                        const int s_r0 = clamp_i(((pad_r0 + tr.dy_even) / period) * period, 0, max_r0);
+                        const int s_c0 = clamp_i(((pad_c0 + tr.dx_even) / period) * period, 0, max_c0);
+                        crop_track_shifts_yx[i] = {s_r0 - pad_r0, s_c0 - pad_c0};
+                        if (crop_track_shifts_yx[i][0] != 0 || crop_track_shifts_yx[i][1] != 0) ++tracked_cnt;
+                    }
+                }
+                if (tracked_cnt > 0) {
+                    log_err("[Crop-Track] Even-snapped G1/G2 wide-field ROI tracker shifted %zu/%zu companion window(s).\n",
+                        tracked_cnt, caller_light_indices.size() - 1u);
+                }
+            }
+        }
+
         crop_uframes_local.resize(caller_light_indices.size());
         crop_light_indices_local.resize(caller_light_indices.size());
         for (size_t i = 0; i < caller_light_indices.size(); ++i) {
             const auto& src_uf = caller_uframes[caller_light_indices[i]];
+            if (want_full_ov && src_uf.bayer.size() >= size_t(full_h) * size_t(full_w)) {
+                auto& ov_dst = full_g_overview[i];
+                ov_dst.resize(size_t(full_ov_h) * size_t(full_ov_w));
+                const float min_sp = src_uf.min_span();
+                if (!src_uf.is_xtrans) {
+                    int g1_py = 0, g1_px = 1, g2_py = 1, g2_px = 0;
+                    heraw_motion_surface::bayer_green_sites(src_uf.cfa6x6, g1_py, g1_px, g2_py, g2_px);
+                    const bool g2_only_ov = !cfg.dataset_dir.empty();
+                    const float b1 = src_uf.black_c[(g1_py << 1) | g1_px];
+                    const float b2 = src_uf.black_c[(g2_py << 1) | g2_px];
+                    const float inv1 = 1.0f / std::max(min_sp, src_uf.white - b1);
+                    const float inv2 = 1.0f / std::max(min_sp, src_uf.white - b2);
+                    const double inv_cells = 1.0 / (double(s_ov) * double(s_ov));
+                    parallel_for_rows(full_ov_h, n_threads, [&](int oy0, int oy1, int) {
+                        for (int oy = oy0; oy < oy1; ++oy) {
+                            for (int ox = 0; ox < full_ov_w; ++ox) {
+                                double sum = 0.0;
+                                for (int dj = 0; dj < s_ov; ++dj) {
+                                    const int rh = oy * s_ov + dj;
+                                    const size_t r_g2 = size_t(2 * rh + g2_py) * size_t(full_w);
+                                    const size_t r_g1 = size_t(2 * rh + g1_py) * size_t(full_w);
+                                    for (int di = 0; di < s_ov; ++di) {
+                                        const int ch = ox * s_ov + di;
+                                        const float g2 = (src_uf.raw_f32(r_g2 + size_t(2 * ch + g2_px)) - b2) * inv2;
+                                        if (g2_only_ov) {
+                                            sum += double(g2);
+                                        } else {
+                                            const float g1 = (src_uf.raw_f32(r_g1 + size_t(2 * ch + g1_px)) - b1) * inv1;
+                                            sum += 0.5 * (double(g1) + double(g2));
+                                        }
+                                    }
+                                }
+                                ov_dst[size_t(oy) * size_t(full_ov_w) + size_t(ox)] = static_cast<float>(sum * inv_cells);
+                            }
+                        }
+                    });
+                } else {
+                    parallel_for_rows(full_ov_h, n_threads, [&](int oy0, int oy1, int) {
+                        for (int oy = oy0; oy < oy1; ++oy) {
+                            const int y0 = 2 * oy * s_ov, y1 = 2 * (oy + 1) * s_ov;
+                            for (int ox = 0; ox < full_ov_w; ++ox) {
+                                const int x0 = 2 * ox * s_ov, x1 = 2 * (ox + 1) * s_ov;
+                                double sum = 0.0;
+                                int g_cnt = 0;
+                                for (int y = y0; y < y1; ++y) {
+                                    const int ym = y % 6;
+                                    const size_t roff = size_t(y) * size_t(full_w);
+                                    for (int x = x0; x < x1; ++x) {
+                                        const int xm = x % 6;
+                                        if (src_uf.cfa6x6[ym][xm] == 1u) {
+                                            const float b = src_uf.black_6x6[ym][xm];
+                                            sum += double((src_uf.raw_f32(roff + size_t(x)) - b) / std::max(min_sp, src_uf.white - b));
+                                            ++g_cnt;
+                                        }
+                                    }
+                                }
+                                ov_dst[size_t(oy) * size_t(full_ov_w) + size_t(ox)] =
+                                    (g_cnt > 0) ? static_cast<float>(sum / double(g_cnt)) : 0.0f;
+                            }
+                        }
+                    });
+                }
+                std::vector<float> us;
+                us.reserve(ov_dst.size());
+                for (float v : ov_dst) {
+                    if (v > 0.005f && v < 0.72f && std::isfinite(v)) us.push_back(v);
+                }
+                if (us.size() >= 16u) {
+                    full_unsat_meds[i] = quick_percentile(us, 0.50f);
+                }
+            }
+            if (i == 0 && cfg.auto_exposure && cfg.crop_photometry_full &&
+                src_uf.bayer.size() >= size_t(full_h) * size_t(full_w) && full_h >= 24 && full_w >= 24) {
+                const int r_beg = (full_h / 12) & ~1;
+                const int r_end = std::max(r_beg + 1, std::min(full_h - 6, 11 * full_h / 12));
+                const int c_beg = (full_w / 12) & ~1;
+                const int c_end = std::max(c_beg + 1, std::min(full_w - 6, 11 * full_w / 12));
+                const int nr = (r_end > r_beg) ? ((r_end - r_beg + 7) / 8) : 0;
+                const int nc = (c_end > c_beg) ? ((c_end - c_beg + 7) / 8) : 0;
+                if (nr > 0 && nc > 0) {
+                    full_anchor_rgb_samples.resize(size_t(nr) * size_t(nc));
+                    const float min_sp = src_uf.min_span();
+                    const float b0 = src_uf.black_c[0], inv0 = 1.0f / std::max(min_sp, src_uf.white - b0);
+                    const float b1 = src_uf.black_c[1], inv1 = 1.0f / std::max(min_sp, src_uf.white - b1);
+                    const float b2 = src_uf.black_c[2], inv2 = 1.0f / std::max(min_sp, src_uf.white - b2);
+                    const float b3 = src_uf.black_c[3], inv3 = 1.0f / std::max(min_sp, src_uf.white - b3);
+                    parallel_for_rows(nr, n_threads, [&](int ir0, int ir1, int) {
+                        for (int ir = ir0; ir < ir1; ++ir) {
+                            const int r0 = r_beg + ir * 8;
+                            for (int ic = 0; ic < nc; ++ic) {
+                                const int c0 = c_beg + ic * 8;
+                                double sr = 0.0, sg = 0.0, sb = 0.0;
+                                int cr = 0, cg = 0, cb = 0;
+                                if (!src_uf.is_xtrans) {
+                                    for (int dr = 0; dr < 6 && r0 + dr + 1 < full_h; dr += 2) {
+                                        const size_t ro0 = size_t(r0 + dr) * size_t(full_w);
+                                        const size_t ro1 = ro0 + size_t(full_w);
+                                        for (int dc = 0; dc < 6 && c0 + dc + 1 < full_w; dc += 2) {
+                                            const size_t cc = size_t(c0 + dc);
+                                            sr += double((src_uf.raw_f32(ro0 + cc) - b0) * inv0);
+                                            sg += double((src_uf.raw_f32(ro0 + cc + 1) - b1) * inv1) +
+                                                  double((src_uf.raw_f32(ro1 + cc) - b2) * inv2);
+                                            sb += double((src_uf.raw_f32(ro1 + cc + 1) - b3) * inv3);
+                                            ++cr; cg += 2; ++cb;
+                                        }
+                                    }
+                                } else {
+                                    for (int dr = 0; dr < 6 && r0 + dr < full_h; ++dr) {
+                                        const int ym = (r0 + dr) % 6;
+                                        const size_t ro = size_t(r0 + dr) * size_t(full_w);
+                                        for (int dc = 0; dc < 6 && c0 + dc < full_w; ++dc) {
+                                            const int xm = (c0 + dc) % 6;
+                                            const float b = src_uf.black_6x6[ym][xm];
+                                            const float v = (src_uf.raw_f32(ro + size_t(c0 + dc)) - b) / std::max(min_sp, src_uf.white - b);
+                                            const uint8_t ch = src_uf.cfa6x6[ym][xm];
+                                            if (ch == 0u) { sr += double(v); ++cr; }
+                                            else if (ch == 1u) { sg += double(v); ++cg; }
+                                            else { sb += double(v); ++cb; }
+                                        }
+                                    }
+                                }
+                                full_anchor_rgb_samples[size_t(ir) * size_t(nc) + size_t(ic)] = {
+                                    cr > 0 ? static_cast<float>(sr / double(cr)) : 0.0f,
+                                    cg > 0 ? static_cast<float>(sg / double(cg)) : 0.0f,
+                                    cb > 0 ? static_cast<float>(sb / double(cb)) : 0.0f
+                                };
+                            }
+                        }
+                    });
+                }
+            }
+            const int cur_pad_r0 = pad_r0 + crop_track_shifts_yx[i][0];
+            const int cur_pad_c0 = pad_c0 + crop_track_shifts_yx[i][1];
             UnpackedFrame dst_uf = src_uf;
             dst_uf.H = pad_h;
             dst_uf.W = pad_w;
-            dst_uf.crop_top += pad_r0;
-            dst_uf.crop_left += pad_c0;
+            dst_uf.crop_top += cur_pad_r0;
+            dst_uf.crop_left += cur_pad_c0;
             dst_uf.bayer.resize(size_t(pad_h) * size_t(pad_w));
             for (int r = 0; r < pad_h; ++r) {
                 std::memcpy(
                     dst_uf.bayer.data() + size_t(r) * size_t(pad_w),
-                    src_uf.bayer.data() + size_t(pad_r0 + r) * size_t(full_w) + size_t(pad_c0),
+                    src_uf.bayer.data() + size_t(cur_pad_r0 + r) * size_t(full_w) + size_t(cur_pad_c0),
                     size_t(pad_w) * sizeof(uint16_t));
             }
 #ifdef HERAW_HAS_WVDC
-            if (dst_uf.wvdc_quant.available && (pad_r0 > 0 || pad_h != full_h)) {
+            if (dst_uf.wvdc_quant.available && (cur_pad_r0 > 0 || pad_h != full_h)) {
                 nijinwvdc::crop_quant_profile_vertical(
-                    dst_uf.wvdc_quant, static_cast<uint32_t>(pad_r0), static_cast<uint32_t>(pad_h));
+                    dst_uf.wvdc_quant, static_cast<uint32_t>(cur_pad_r0), static_cast<uint32_t>(pad_h));
             }
 #endif
             if (free_all_uframes) {
@@ -6212,6 +6740,8 @@ static int execute_sr_group(
     const int W1 = uframes[light_indices[0]].W;
     const int Hh = H1 / 2;
     const int Wh = W1 / 2;
+    const int fld_dim_mul = (cfg.field_scale == heraw_io::FieldScaleChoice::SCALE_2X) ? 4
+        : ((cfg.field_scale == heraw_io::FieldScaleChoice::SCALE_1X) ? 2 : 1);
     for (int idx : light_indices) {
         if (uframes[idx].H != H1 || uframes[idx].W != W1) {
             log_err("Error: mismatched dimensions across burst frames.\n");
@@ -6231,8 +6761,6 @@ static int execute_sr_group(
             log_err("Error: --rgb-format webp 1x output (%dx%d) exceeds VP8L 16383 px format limit; use jxl, jp2, tiff-deflate, or psd.\n", W1, H1);
             return 2;
         }
-        const int fld_dim_mul = (cfg.field_scale == heraw_io::FieldScaleChoice::SCALE_2X) ? 4
-            : ((cfg.field_scale == heraw_io::FieldScaleChoice::SCALE_1X) ? 2 : 1);
         if (!out_field_path.empty() && cfg.field_format == heraw_io::FieldFormatChoice::WEBP &&
             (Wh * fld_dim_mul > 16383 || Hh * fld_dim_mul > 16383)) {
             log_err("Error: --field-format webp output (%dx%d) exceeds VP8L 16383 px format limit; use png, jxl, or tiff.\n",
@@ -6405,8 +6933,9 @@ static int execute_sr_group(
         return stem;
     };
     const std::string anchor_default_stem = raw_path_default_stem(anchor_raw_path);
+    const bool anchor_is_float = meta0.is_float_raw;
     const float nom_black = 0.25f * (meta0.black_c[0] + meta0.black_c[1] + meta0.black_c[2] + meta0.black_c[3]);
-    const float inv_full_range = 1.0f / std::max(1.0f, meta0.white - nom_black);
+    const float inv_full_range = anchor_is_float ? (1.0f / 2048.0f) : (1.0f / std::max(1.0f, meta0.white - nom_black));
 
     // Per-frame blind 4-phase G1/G2 block-median pedestal self-calibration + negative drift guard
     std::vector<std::array<float, 4>> frame_black_delta(N, {0.0f, 0.0f, 0.0f, 0.0f});
@@ -6419,6 +6948,7 @@ static int execute_sr_group(
             for (int p = 0; p < 4; ++p) bm[p].resize(n_blk);
             for (int n = 0; n < N; ++n) {
                 const auto& ufn = uframes[light_indices[n]];
+                if (ufn.is_float_raw) continue;
                 parallel_for_rows(nb_y, n_threads, [&](int by0, int by1, int) {
                     const double inv_n = 1.0 / (double)(bsz * bsz);
                     for (int by = by0; by < by1; ++by) {
@@ -6469,7 +6999,7 @@ static int execute_sr_group(
                     const float neg_dn = p005 * sp_p;
                     // Preserve calibrated camera/DNG BlackLevel against normal read-noise tails;
                     // only shift pedestal when BlackLevel is absent (<=0.5) or grossly miscalibrated (<-24 DN).
-                    if ((ufn.black_c[p] <= 0.5f && neg_dn < 0.0f) ||
+                    if ((cfg.preset != PipelinePreset::SCI && ufn.black_c[p] <= 0.5f && neg_dn < 0.0f) ||
                         (cfg.preset != PipelinePreset::SCI && neg_dn < -24.0f)) {
                         frame_black_delta[n][p] += clamp_f(neg_dn, -256.0f, 0.0f);
                     }
@@ -6478,6 +7008,7 @@ static int execute_sr_group(
         }
     }
 
+    heraw_gpu::reset_gpu_peak_alloc_bytes();
     heraw_wvn::BurstWaveletContext wctx;
     wctx.init_from_unpacked_frames(uframes, light_indices, frame_black_delta[0].data(), H1, W1);
     heraw_wvn::BurstWaveletContext loo_wctx;
@@ -6499,28 +7030,92 @@ static int execute_sr_group(
         held_out_raw_untouched.assign((size_t)H1 * W1, 0.0f);
     }
     size_t warm_pixel_count = 0;
+    const int anc_sensor_crop_top = uframes[light_indices[0]].crop_top;
+    const int anc_sensor_crop_left = uframes[light_indices[0]].crop_left;
+    std::vector<float> dataset_anchor_raw_orig;
+    std::vector<float> dataset_anchor_c13_cln;
+    std::vector<std::vector<float>> dataset_raw_pure;
+    std::vector<std::vector<uint8_t>> dataset_raw_censored;
+    std::vector<std::string> dataset_pre_despike_digests;
+    std::vector<uint8_t> frame_is_float((size_t)N, 0u);
+    std::vector<uint8_t> frame_is_ext_float((size_t)N, 0u);
+    for (int n = 0; n < N; ++n) {
+        const auto& ufn = uframes[light_indices[n]];
+        frame_is_float[(size_t)n] = ufn.is_float_raw ? 1u : 0u;
+        frame_is_ext_float[(size_t)n] = ufn.is_extended_float_carrier() ? 1u : 0u;
+    }
+    if (!cfg.dataset_dir.empty() && N >= 1) {
+        dataset_raw_pure.resize((size_t)N);
+        dataset_raw_censored.resize((size_t)N);
+        dataset_pre_despike_digests.resize((size_t)N);
+        for (int n = 0; n < N; ++n) {
+            const auto& ufn = uframes[light_indices[n]];
+            if (ufn.bayer.empty()) continue;
+            const size_t np_ds = (size_t)H1 * (size_t)W1;
+            dataset_raw_pure[(size_t)n].resize(np_ds);
+            dataset_raw_censored[(size_t)n].assign(np_ds, 0u);
+            const float min_sp_ds = ufn.min_span();
+            const float raw_white_cut_f = ufn.is_extended_float_carrier()
+                ? 65500.0f
+                : (ufn.is_float_raw ? ufn.white : std::max(0.0f, std::floor(ufn.white - 0.5f)));
+            parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
+                for (int r = r0; r < r1; ++r) {
+                    for (int c = 0; c < W1; ++c) {
+                        const size_t idx = (size_t)r * (size_t)W1 + (size_t)c;
+                        const float sr_f = ufn.raw_f32(idx);
+                        const float b = is_xtrans
+                            ? ufn.black_6x6[r % 6][c % 6]
+                            : ufn.black_c[((r & 1) << 1) | (c & 1)];
+                        dataset_raw_pure[(size_t)n][idx] = (sr_f - b) / std::max(min_sp_ds, ufn.white - b);
+                        if (!(sr_f < raw_white_cut_f)) dataset_raw_censored[(size_t)n][idx] = 1u;
+                    }
+                }
+            });
+            dataset_pre_despike_digests[(size_t)n] = nj_1x::detail::digest_f32_plane(dataset_raw_pure[(size_t)n].data(), np_ds);
+        }
+        if (!dataset_raw_pure[0].empty()) {
+            dataset_anchor_raw_orig = dataset_raw_pure[0];
+        }
+    }
+
+    const bool want_ds_anc_cln = !cfg.dataset_dir.empty() && N >= 1;
+    if (want_ds_anc_cln) {
+        if (dataset_anchor_raw_orig.size() == (size_t)H1 * (size_t)W1) {
+            dataset_anchor_c13_cln = dataset_anchor_raw_orig;
+        } else {
+            dataset_anchor_c13_cln.assign((size_t)H1 * (size_t)W1, 0.0f);
+        }
+    }
 
     if (is_xtrans) {
         std::vector<std::atomic<size_t>> xtrans_hot_cnt(1);
         xtrans_hot_cnt[0].store(0, std::memory_order_relaxed);
         for (int n = 0; n < N; ++n) {
             const auto& uf = uframes[light_indices[n]];
+            const float min_sp = uf.min_span();
             parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
                 for (int r = r0; r < r1; ++r)
                     for (int c = 0; c < W1; ++c) {
                         const float b = uf.black_6x6[r % 6][c % 6];
                         frames_lin[n][(size_t)r * W1 + c] =
-                            ((float)uf.bayer[(size_t)r * W1 + c] - b) / std::max(1.0f, uf.white - b);
+                            (uf.raw_f32((size_t)r * W1 + c) - b) / std::max(min_sp, uf.white - b);
                     }
             });
             float x_sig = std::max(1e-4f, estimate_hh_sigma(frames_lin[n].data(), H1, W1, 8));
+            const std::vector<float> orig_xlin = frames_lin[n];
+            if (want_ds_anc_cln && n == 0) {
+                dataset_anchor_c13_cln = orig_xlin;
+            }
+            auto sample_xlin = [&](int yy, int xx) noexcept -> float {
+                return orig_xlin[(size_t)yy * W1 + xx];
+            };
             parallel_for_rows(H1 - 2, n_threads, [&](int r0, int r1, int) {
                 size_t local_hot = 0;
                 for (int rr = r0; rr < r1; ++rr) {
                     int r = rr + 1;
                     for (int c = 1; c < W1 - 1; ++c) {
                         size_t idx = (size_t)r * W1 + c;
-                        float v = frames_lin[n][idx];
+                        float v = orig_xlin[idx];
                         int ci = cfa6x6[r % 6][c % 6];
                         float w_self = std::max(0.25f, uf.wb[ci]);
                         float nb_max = -1.0f, nb_sum = 0.0f;
@@ -6530,7 +7125,7 @@ static int execute_sr_group(
                                 if (dy == 0 && dx == 0) continue;
                                 int nr = r + dy, nc = c + dx;
                                 int nci = cfa6x6[nr % 6][nc % 6];
-                                float nv = frames_lin[n][(size_t)nr * W1 + nc];
+                                float nv = orig_xlin[(size_t)nr * W1 + nc];
                                 float nv_wb = nv * (std::max(0.25f, uf.wb[nci]) / w_self);
                                 nb_max = std::max(nb_max, nv_wb);
                                 nb_sum += nv_wb;
@@ -6542,9 +7137,36 @@ static int execute_sr_group(
                         float eff_xsig = wctx.active
                             ? std::hypot(x_sig, wctx.eval_plane_qstd(r, std::max(0.0f, bg), ci != 1))
                             : x_sig;
-                        if (diff > 12.0f * eff_xsig && (nb_max - bg) <= (is_astro ? 0.14f : 0.22f) * diff) {
+                        if (cfg.silicon_clean && diff > 12.0f * eff_xsig && (nb_max - bg) <= (is_astro ? 0.14f : 0.22f) * diff) {
                             frames_lin[n][idx] = (same_cnt > 0) ? (same_sum / (float)same_cnt) : bg;
                             ++local_hot;
+                        }
+                        if (want_ds_anc_cln && n == 0) {
+                            float same_vals[8];
+                            int ds_same_cnt = 0;
+                            for (int dy = -2; dy <= 2; ++dy) {
+                                int nr = clamp_i(r + dy, 0, H1 - 1);
+                                for (int dx = -2; dx <= 2; ++dx) {
+                                    if (dy == 0 && dx == 0) continue;
+                                    int nc = clamp_i(c + dx, 0, W1 - 1);
+                                    if (cfa6x6[nr % 6][nc % 6] == ci && ds_same_cnt < 8) {
+                                        same_vals[ds_same_cnt++] = orig_xlin[(size_t)nr * W1 + nc];
+                                    }
+                                }
+                            }
+                            if (ds_same_cnt >= 3) {
+                                std::nth_element(same_vals, same_vals + ds_same_cnt / 2, same_vals + ds_same_cnt);
+                                float med_same = same_vals[ds_same_cnt / 2];
+                                float ds_diff = v - med_same;
+                                float ds_xsig = wctx.active
+                                    ? std::hypot(x_sig, wctx.eval_plane_qstd(r, std::max(0.0f, med_same), ci != 1))
+                                    : x_sig;
+                                if (ds_diff > 9.5f * ds_xsig &&
+                                    !nj_1x::detail::xtrans_has_chroma_free_psf_skirt(
+                                        sample_xlin, r, c, H1, W1, 0, 0, cfa6x6, uf.wb, ds_diff, ds_xsig, is_astro)) {
+                                    dataset_anchor_c13_cln[idx] = med_same;
+                                }
+                            }
                         }
                     }
                 }
@@ -6564,21 +7186,48 @@ static int execute_sr_group(
         std::vector<float> plane_cur((size_t)Hh * Wh);
         std::vector<float> med_cur((size_t)Hh * Wh);
         std::vector<uint8_t> persist_cnt((size_t)Hh * Wh, 0);
+        std::vector<uint8_t> ds_persist_cnt(want_ds_anc_cln ? ((size_t)Hh * Wh) : 0u, 0);
+        auto half_shift_yx = [&](int fn) noexcept -> std::array<int, 2> {
+            if (fn > 0 && (size_t)fn < crop_track_shifts_yx.size()) {
+                return {crop_track_shifts_yx[(size_t)fn][0] / 2, crop_track_shifts_yx[(size_t)fn][1] / 2};
+            }
+            return {0, 0};
+        };
+        std::vector<uint16_t> persist_cov((size_t)Hh * Wh, 0u);
+        std::vector<uint16_t> loo_cov((cfg.eval_self && N >= 3) ? ((size_t)Hh * Wh) : 0u, 0u);
+        for (int fn = 0; fn < N; ++fn) {
+            const auto sh = half_shift_yx(fn);
+            for (int r = 0; r < Hh; ++r) {
+                const int sr = r + sh[0];
+                if ((unsigned)sr >= (unsigned)Hh) continue;
+                for (int c = 0; c < Wh; ++c) {
+                    const int sc = c + sh[1];
+                    if ((unsigned)sc >= (unsigned)Wh) continue;
+                    const size_t shi = (size_t)sr * Wh + (size_t)sc;
+                    ++persist_cov[shi];
+                    if (!loo_cov.empty() && fn < N - 1) ++loo_cov[shi];
+                }
+            }
+        }
         const int p_chan[4] = {0, 1, 1, 2};
         const int cross_chan[4] = {1, 0, 2, 1};
 
         for (int p = 0; p < 4; ++p) {
             int py = p >> 1, px = p & 1;
             std::fill(persist_cnt.begin(), persist_cnt.end(), 0);
+            if (want_ds_anc_cln) std::fill(ds_persist_cnt.begin(), ds_persist_cnt.end(), 0);
 
             for (int n = 0; n < N; ++n) {
                 const auto& uf = uframes[light_indices[n]];
+                const float min_sp = uf.min_span();
+                const bool super_w = uf.is_extended_float_carrier();
+                const float raw_clip_cut = super_w ? 65500.0f : (uf.is_float_raw ? (0.999f * uf.white) : (uf.white - 0.5f));
                 const float b_const = uf.black_c[p] + frame_black_delta[n][p];
-                const float inv_span_p = 1.0f / std::max(1.0f, uf.white - b_const);
+                const float inv_span_p = 1.0f / std::max(min_sp, uf.white - b_const);
                 const float b_vert = uf.black_c[p ^ 2] + frame_black_delta[n][p ^ 2];
-                const float inv_span_v = 1.0f / std::max(1.0f, uf.white - b_vert);
+                const float inv_span_v = 1.0f / std::max(min_sp, uf.white - b_vert);
                 const float b_horz = uf.black_c[p ^ 1] + frame_black_delta[n][p ^ 1];
-                const float inv_span_h = 1.0f / std::max(1.0f, uf.white - b_horz);
+                const float inv_span_h = 1.0f / std::max(min_sp, uf.white - b_horz);
                 const float wb_self = std::max(0.25f, uf.wb[p_chan[p]]);
                 // Orthogonal neighbors of R/B are G1/G2; orthogonal neighbors of G1 are H:R, V:B; G2 are H:B, V:R
                 const float wb_v = (p == 0 || p == 3) ? (1.0f / wb_self) : ((p == 1 ? uf.wb[2] : uf.wb[0]) / wb_self);
@@ -6589,15 +7238,16 @@ static int execute_sr_group(
                     for (int r = r0; r < r1; ++r) {
                         for (int c = 0; c < Wh; ++c) {
                             size_t hi = (size_t)r * Wh + c;
-                            float raw_v = (float)uf.bayer[(size_t)(2 * r + py) * W1 + (2 * c + px)];
+                            float raw_v = uf.raw_f32((size_t)(2 * r + py) * W1 + (2 * c + px));
                             plane_cur[hi] = (raw_v - b_const) * inv_span_p;
                         }
                     }
                 });
                 median3x3_plane(plane_cur.data(), med_cur.data(), Hh, Wh, n_threads);
-                float p_sig = std::max(1e-4f, estimate_hh_sigma(plane_cur.data(), Hh, Wh, 8));
+                float p_sig = std::max(1e-7f, estimate_hh_sigma(plane_cur.data(), Hh, Wh, 8));
                 auto is_coherent_1d_ridge = [&](const float* pl, int r, int c, float val, float med_v, float diff) noexcept -> bool {
-                    if (val >= 0.985f || diff <= 0.0f) return false;
+                    if ((!super_w && val >= 0.985f) || diff <= 0.0f) return false;
+                    if (nj_col::ridge_witness(pl,Hh,Wh,r,c,val,med_v,p_sig, super_w ? 65500.0f : 0.985f)) return true;
                     float pv = -1e30f, ph = -1e30f, pd1 = -1e30f, pd2 = -1e30f;
                     if (r > 0 && r + 1 < Hh) {
                         pv = std::min(pl[(size_t)(r - 1) * Wh + c], pl[(size_t)(r + 1) * Wh + c]) - med_v;
@@ -6634,7 +7284,7 @@ static int execute_sr_group(
                 for (size_t hi_c = 0; hi_c < (size_t)Hh * Wh; ++hi_c) {
                     const int r_c = 2 * int(hi_c / (size_t)Wh) + py;
                     const int c_c = 2 * int(hi_c % (size_t)Wh) + px;
-                    if ((float)uf.bayer[(size_t)r_c * W1 + c_c] >= uf.white - 0.5f) {
+                    if (!(uf.raw_f32((size_t)r_c * W1 + c_c) < raw_clip_cut)) {
                         plane_has_clip = true;
                         break;
                     }
@@ -6642,52 +7292,78 @@ static int execute_sr_group(
                 if (plane_has_clip && raw_clipped_mask[n].empty()) {
                     raw_clipped_mask[n].assign((size_t)H1 * (size_t)W1, 0u);
                 }
+                auto sample_v_cal = [&](int yy, int xx) noexcept -> float {
+                    return (uf.raw_f32((size_t)yy * W1 + xx) - b_vert) * inv_span_v;
+                };
+                auto sample_h_cal = [&](int yy, int xx) noexcept -> float {
+                    return (uf.raw_f32((size_t)yy * W1 + xx) - b_horz) * inv_span_h;
+                };
+                const auto sh_n_h = half_shift_yx(n);
                 parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
                     for (int r = r0; r < r1; ++r) {
                         int r1 = 2 * r + py;
                         int r1m = clamp_i(r1 - 1, 0, H1 - 1), r1p = clamp_i(r1 + 1, 0, H1 - 1);
+                        const int sr_h = r + sh_n_h[0];
+                        const bool sr_inb = ((unsigned)sr_h < (unsigned)Hh);
                         for (int c = 0; c < Wh; ++c) {
                             size_t hi = (size_t)r * Wh + c;
+                            const int sc_h = c + sh_n_h[1];
+                            const bool sens_inb = sr_inb && ((unsigned)sc_h < (unsigned)Wh);
+                            const size_t shi = sens_inb ? ((size_t)sr_h * Wh + (size_t)sc_h) : 0u;
                             float val = plane_cur[hi];
                             float loo_val = val;
+                            float ds_delta = 0.0f;
                             float med_v = med_cur[hi];
                             float diff = val - med_v;
                             float eff_psig = wctx.active
                                 ? std::hypot(p_sig, wctx.eval_plane_qstd(r1, std::max(0.0f, med_v), (p == 0 || p == 3)))
                                 : p_sig;
+                            const int c1 = 2 * c + px;
                             if (cfg.eval_self && N >= 2 && n < N - 1) {
                                 const float l_psig = loo_wctx.active
                                     ? std::hypot(p_sig, loo_wctx.eval_plane_qstd(r1, std::max(0.0f, med_v), (p == 0 || p == 3)))
                                     : p_sig;
                                 if (diff > 9.5f * l_psig && !is_coherent_1d_ridge(plane_cur.data(), r, c, val, med_v, diff)) {
-                                    int c1 = 2 * c + px;
                                     int c1m = clamp_i(c1 - 1, 0, W1 - 1), c1p = clamp_i(c1 + 1, 0, W1 - 1);
-                                    float nb0 = ((float)uf.bayer[(size_t)r1m * W1 + c1] - b_vert) * inv_span_v * wb_v - med_v;
-                                    float nb1 = ((float)uf.bayer[(size_t)r1p * W1 + c1] - b_vert) * inv_span_v * wb_v - med_v;
-                                    float nb2 = ((float)uf.bayer[(size_t)r1 * W1 + c1m] - b_horz) * inv_span_h * wb_h - med_v;
-                                    float nb3 = ((float)uf.bayer[(size_t)r1 * W1 + c1p] - b_horz) * inv_span_h * wb_h - med_v;
+                                    float nb0 = sample_v_cal(r1m, c1) * wb_v - med_v;
+                                    float nb1 = sample_v_cal(r1p, c1) * wb_v - med_v;
+                                    float nb2 = sample_h_cal(r1, c1m) * wb_h - med_v;
+                                    float nb3 = sample_h_cal(r1, c1p) * wb_h - med_v;
                                     float cross_max = std::max(std::max(nb0, nb1), std::max(nb2, nb3));
                                     if (!(cross_max > (is_astro ? 0.14f : 0.24f) * diff)) loo_val = med_v;
                                 }
                             }
                             if (diff > 5.5f * eff_psig) [[unlikely]] {
-                                int c1 = 2 * c + px;
                                 int c1m = clamp_i(c1 - 1, 0, W1 - 1), c1p = clamp_i(c1 + 1, 0, W1 - 1);
-                                float nb0 = ((float)uf.bayer[(size_t)r1m * W1 + c1] - b_vert) * inv_span_v * wb_v - med_v;
-                                float nb1 = ((float)uf.bayer[(size_t)r1p * W1 + c1] - b_vert) * inv_span_v * wb_v - med_v;
-                                float nb2 = ((float)uf.bayer[(size_t)r1 * W1 + c1m] - b_horz) * inv_span_h * wb_h - med_v;
-                                float nb3 = ((float)uf.bayer[(size_t)r1 * W1 + c1p] - b_horz) * inv_span_h * wb_h - med_v;
+                                float nb0 = sample_v_cal(r1m, c1) * wb_v - med_v;
+                                float nb1 = sample_v_cal(r1p, c1) * wb_v - med_v;
+                                float nb2 = sample_h_cal(r1, c1m) * wb_h - med_v;
+                                float nb3 = sample_h_cal(r1, c1p) * wb_h - med_v;
                                 float cross_max = std::max(std::max(nb0, nb1), std::max(nb2, nb3));
-                                bool optical_pinpoint = (cross_max > (is_astro ? 0.14f : 0.24f) * diff) ||
-                                                        is_coherent_1d_ridge(plane_cur.data(), r, c, val, med_v, diff);
-                                if (!optical_pinpoint) {
-                                    persist_cnt[hi]++;
+                                const bool coh_ridge = is_coherent_1d_ridge(plane_cur.data(), r, c, val, med_v, diff);
+                                bool optical_pinpoint = (cross_max > (is_astro ? 0.14f : 0.24f) * diff) || coh_ridge;
+                                if (cfg.silicon_clean && !optical_pinpoint) {
+                                    if (sens_inb) persist_cnt[shi]++;
                                     if (diff > 9.5f * eff_psig) val = med_v;
                                 }
+                                if (want_ds_anc_cln) {
+                                    const bool ds_pinpoint =
+                                        coh_ridge ||
+                                        nj_1x::detail::sublattice_has_radial_psf_skirt(plane_cur.data(), Hh, Wh, r, c, diff, eff_psig) ||
+                                        nj_1x::detail::bayer_has_chroma_free_psf_skirt(
+                                            sample_v_cal, sample_h_cal, r1, c1, H1, W1, wb_v, wb_h, diff, eff_psig, is_astro);
+                                    if (!ds_pinpoint) {
+                                        if (sens_inb) ds_persist_cnt[shi]++;
+                                        if (n == 0 && diff > 7.5f * eff_psig) ds_delta = med_v - plane_cur[hi];
+                                    }
+                                }
                             }
-                            const size_t idx_1x = (size_t)r1 * W1 + (2 * c + px);
+                            const size_t idx_1x = (size_t)r1 * W1 + (size_t)c1;
                             frames_lin[n][idx_1x] = val;
-                            if (plane_has_clip && (float)uf.bayer[idx_1x] >= uf.white - 0.5f && med_v >= 0.65f) {
+                            if (want_ds_anc_cln && n == 0 && ds_delta != 0.0f) {
+                                dataset_anchor_c13_cln[idx_1x] += ds_delta;
+                            }
+                            if (plane_has_clip && !(uf.raw_f32(idx_1x) < raw_clip_cut) && med_v >= 0.65f) {
                                 raw_clipped_mask[n][idx_1x] = 1u;
                             }
                             if (cfg.eval_self && N >= 2 && n < N - 1) {
@@ -6721,29 +7397,40 @@ static int execute_sr_group(
                         });
                         median3x3_plane(plane_cur.data(), med_cur.data(), Hh, Wh, n_threads);
                         const float p_sig_l = std::max(1e-4f, estimate_hh_sigma(plane_cur.data(), Hh, Wh, 8));
+                        const bool super_w_l = frame_is_ext_float[(size_t)n] != 0u;
+                        const auto sh_l = half_shift_yx(n);
                         for (int r = 0; r < Hh; ++r) {
+                            const int sr_h = r + sh_l[0];
+                            if ((unsigned)sr_h >= (unsigned)Hh) continue;
                             for (int c = 0; c < Wh; ++c) {
+                                const int sc_h = c + sh_l[1];
+                                if ((unsigned)sc_h >= (unsigned)Wh) continue;
                                 const size_t hi = (size_t)r * Wh + c;
+                                const size_t shi = (size_t)sr_h * Wh + (size_t)sc_h;
                                 const float lv = plane_cur[hi], lm = med_cur[hi], ld = lv - lm;
                                 if (ld > 5.5f * p_sig_l) {
                                     float pv = (r > 0 && r + 1 < Hh) ? (std::min(plane_cur[(size_t)(r - 1) * Wh + c], plane_cur[(size_t)(r + 1) * Wh + c]) - lm) : -1e30f;
                                     float ph = (c > 0 && c + 1 < Wh) ? (std::min(plane_cur[(size_t)r * Wh + (c - 1)], plane_cur[(size_t)r * Wh + (c + 1)]) - lm) : -1e30f;
-                                    if (!(lv < 0.985f && std::max(pv, ph) > 0.55f * ld)) ++loo_persist[hi];
+                                    if (!((super_w_l || lv < 0.985f) && std::max(pv, ph) > 0.55f * ld) &&
+                                        !nj_col::ridge_witness(plane_cur.data(),Hh,Wh,r,c,lv,lm,p_sig_l, super_w_l ? 65500.0f : 0.985f)) ++loo_persist[shi];
                                 }
                             }
                         }
                     }
-                    const int min_p = std::max(2, ((N - 1) + 1) / 2);
                     std::vector<size_t> loo_warm;
-                    for (size_t hi = 0; hi < (size_t)Hh * Wh; ++hi) {
-                        if (loo_persist[hi] >= min_p) loo_warm.push_back(hi);
+                    for (size_t shi = 0; shi < (size_t)Hh * Wh; ++shi) {
+                        const int cov_l = loo_cov[shi];
+                        const int min_p = std::max(2, (cov_l + 1) / 2);
+                        if (cov_l >= 2 && loo_persist[shi] >= min_p) loo_warm.push_back(shi);
                     }
                     if (!loo_warm.empty() && N - 1 >= 3) {
                         for (int n = 0; n < N - 1; ++n) {
-                            std::vector<float> repl(loo_warm.size());
+                            const auto sh_l = half_shift_yx(n);
+                            std::vector<float> repl(loo_warm.size(), 0.0f);
                             for (size_t wi = 0; wi < loo_warm.size(); ++wi) {
-                                int r = (int)(loo_warm[wi] / (size_t)Wh);
-                                int c = (int)(loo_warm[wi] % (size_t)Wh);
+                                const int r = (int)(loo_warm[wi] / (size_t)Wh) - sh_l[0];
+                                const int c = (int)(loo_warm[wi] % (size_t)Wh) - sh_l[1];
+                                if ((unsigned)r >= (unsigned)Hh || (unsigned)c >= (unsigned)Wh) continue;
                                 auto sp = [&](int rr, int cc) -> float {
                                     rr = clamp_i(rr, 0, Hh - 1);
                                     cc = clamp_i(cc, 0, Wh - 1);
@@ -6755,8 +7442,9 @@ static int execute_sr_group(
                                     sp(r + 1, c - 1), sp(r + 1, c), sp(r + 1, c + 1));
                             }
                             for (size_t wi = 0; wi < loo_warm.size(); ++wi) {
-                                int r = (int)(loo_warm[wi] / (size_t)Wh);
-                                int c = (int)(loo_warm[wi] % (size_t)Wh);
+                                const int r = (int)(loo_warm[wi] / (size_t)Wh) - sh_l[0];
+                                const int c = (int)(loo_warm[wi] % (size_t)Wh) - sh_l[1];
+                                if ((unsigned)r >= (unsigned)Hh || (unsigned)c >= (unsigned)Wh) continue;
                                 loo_frames_lin[(size_t)n][(size_t)(2 * r + py) * W1 + (2 * c + px)] = repl[wi];
                             }
                         }
@@ -6765,18 +7453,21 @@ static int execute_sr_group(
             }
 
             if (N >= 2) {
-                const int min_persist = std::max(2, (N + 1) / 2);
                 std::vector<size_t> warm_locs;
-                for (size_t hi = 0; hi < (size_t)Hh * Wh; ++hi) {
-                    if (persist_cnt[hi] >= min_persist) warm_locs.push_back(hi);
+                for (size_t shi = 0; shi < (size_t)Hh * Wh; ++shi) {
+                    const int cov_p = persist_cov[shi];
+                    const int min_persist = std::max(2, (cov_p + 1) / 2);
+                    if (cov_p >= 2 && persist_cnt[shi] >= min_persist) warm_locs.push_back(shi);
                 }
                 warm_pixel_count += warm_locs.size();
-                if (N >= 3 && !warm_locs.empty()) {
+                if (cfg.silicon_clean && N >= 3 && !warm_locs.empty()) {
                     for (int n = 0; n < N; ++n) {
-                        std::vector<float> repl(warm_locs.size());
+                        const auto sh_n_h = half_shift_yx(n);
+                        std::vector<float> repl(warm_locs.size(), 0.0f);
                         for (size_t wi = 0; wi < warm_locs.size(); ++wi) {
-                            int r = (int)(warm_locs[wi] / (size_t)Wh);
-                            int c = (int)(warm_locs[wi] % (size_t)Wh);
+                            const int r = (int)(warm_locs[wi] / (size_t)Wh) - sh_n_h[0];
+                            const int c = (int)(warm_locs[wi] % (size_t)Wh) - sh_n_h[1];
+                            if ((unsigned)r >= (unsigned)Hh || (unsigned)c >= (unsigned)Wh) continue;
                             auto sp = [&](int rr, int cc) -> float {
                                 rr = clamp_i(rr, 0, Hh - 1);
                                 cc = clamp_i(cc, 0, Wh - 1);
@@ -6788,9 +7479,39 @@ static int execute_sr_group(
                                 sp(r + 1, c - 1), sp(r + 1, c), sp(r + 1, c + 1));
                         }
                         for (size_t wi = 0; wi < warm_locs.size(); ++wi) {
-                            int r = (int)(warm_locs[wi] / (size_t)Wh);
-                            int c = (int)(warm_locs[wi] % (size_t)Wh);
+                            const int r = (int)(warm_locs[wi] / (size_t)Wh) - sh_n_h[0];
+                            const int c = (int)(warm_locs[wi] % (size_t)Wh) - sh_n_h[1];
+                            if ((unsigned)r >= (unsigned)Hh || (unsigned)c >= (unsigned)Wh) continue;
                             frames_lin[n][(size_t)(2 * r + py) * W1 + (2 * c + px)] = repl[wi];
+                        }
+                    }
+                }
+                if (want_ds_anc_cln && N >= 3) {
+                    std::vector<size_t> ds_warm;
+                    for (size_t shi = 0; shi < (size_t)Hh * Wh; ++shi) {
+                        const int cov_p = persist_cov[shi];
+                        const int min_persist = std::max(2, (cov_p + 1) / 2);
+                        if (cov_p >= 3 && ds_persist_cnt[shi] >= min_persist) ds_warm.push_back(shi);
+                    }
+                    if (!ds_warm.empty()) {
+                        std::vector<float> repl(ds_warm.size());
+                        for (size_t wi = 0; wi < ds_warm.size(); ++wi) {
+                            int r = (int)(ds_warm[wi] / (size_t)Wh);
+                            int c = (int)(ds_warm[wi] % (size_t)Wh);
+                            auto sp = [&](int rr, int cc) -> float {
+                                rr = clamp_i(rr, 0, Hh - 1);
+                                cc = clamp_i(cc, 0, Wh - 1);
+                                return dataset_anchor_c13_cln[(size_t)(2 * rr + py) * W1 + (2 * cc + px)];
+                            };
+                            repl[wi] = median9_vals(
+                                sp(r - 1, c - 1), sp(r - 1, c), sp(r - 1, c + 1),
+                                sp(r,     c - 1), sp(r,     c), sp(r,     c + 1),
+                                sp(r + 1, c - 1), sp(r + 1, c), sp(r + 1, c + 1));
+                        }
+                        for (size_t wi = 0; wi < ds_warm.size(); ++wi) {
+                            int r = (int)(ds_warm[wi] / (size_t)Wh);
+                            int c = (int)(ds_warm[wi] % (size_t)Wh);
+                            dataset_anchor_c13_cln[(size_t)(2 * r + py) * W1 + (2 * c + px)] = repl[wi];
                         }
                     }
                 }
@@ -6809,6 +7530,17 @@ static int execute_sr_group(
     const float anchor_white_level = meta0.white;
     const int anchor_shutter_kind = meta0.shutter_kind;
     const float anchor_shutter_s = meta0.shutter_s;
+    const int anc_active_top = meta0.active_top;
+    const int anc_active_left = meta0.active_left;
+    const int anc_cfa_dy = meta0.cfa_dy;
+    const int anc_cfa_dx = meta0.cfa_dx;
+    const int anc_orig_input_order = meta0.orig_input_order;
+    const bool anc_is_float_raw = meta0.is_float_raw;
+    const bool anc_is_ext_float = meta0.is_extended_float_carrier();
+    const int resident_full_decode_calls = std::any_of(light_indices.begin(), light_indices.end(),
+        [&](int n) { return !uframes[n].is_float_raw || !uframes[n].max_raw_scanned; }) ? 1 : 0;
+    const bool any_ext_float_burst = std::any_of(frame_is_ext_float.begin(), frame_is_ext_float.end(),
+        [](uint8_t extended) { return extended != 0u; });
     std::vector<heraw_meas::ClockProvenance> burst_clocks(N);
     std::vector<double> frame_exposures_s(N, (double)exposure_seconds);
     std::vector<float> frame_whites((size_t)N, anchor_white_level);
@@ -6820,6 +7552,22 @@ static int execute_sr_group(
         frame_whites[(size_t)n] = ufn_pre.white;
         for (int p = 0; p < 4; ++p) frame_blacks_c[(size_t)n][(size_t)p] = ufn_pre.black_c[p];
     }
+    {
+        float blk_drift_max = 0.0f;
+        for (int n = 1; n < N; ++n) {
+            for (int p = 0; p < 4; ++p) {
+                blk_drift_max = std::max(blk_drift_max, std::fabs(frame_blacks_c[(size_t)n][(size_t)p] - frame_blacks_c[0][(size_t)p]));
+            }
+        }
+        log_err("[Stage 1] BlackLevel telemetry: frames=%d anchor_black=[%.1f,%.1f,%.1f,%.1f] max_drift=%.2f ADU white=%.1f.\n",
+                N, frame_blacks_c[0][0], frame_blacks_c[0][1], frame_blacks_c[0][2], frame_blacks_c[0][3],
+                blk_drift_max, anchor_white_level);
+    }
+    const heraw_geom::SensorGeometryContract geom_contract{
+        0, 0, cfg.crop_orig_full_H1, cfg.crop_orig_full_W1,
+        cfg.crop_origin_y_1x, cfg.crop_origin_x_1x, cam_flip
+    };
+    const heraw_geom::HalfCellGreenKappa g_cell_kappa = heraw_geom::HalfCellGreenKappa::from_cfa6x6(cfa6x6);
     std::vector<float> dxo_quant_lut256, dxo_lin_norm256;
     if (!uframes[light_indices[0]].quant_var_lut256.empty()) {
         dxo_quant_lut256 = uframes[light_indices[0]].quant_var_lut256;
@@ -6843,38 +7591,81 @@ static int execute_sr_group(
     const int g0_dx = (!is_xtrans && cfa6x6[0][1] == 1) ? 1 : 0;
     const int g1_dx = 1 - g0_dx;
     const bool fast_bayer_g = !is_xtrans && (cfa6x6[0][g0_dx] == 1 && cfa6x6[1][g1_dx] == 1);
-    {
-        UninitBuf<float> gb((size_t)Hh * Wh);
-        for (int n = 0; n < N; ++n) {
+    auto fill_half_green_plane = [&](const float* src1x, float* dst_h, float* raw_h) {
+        if (fast_bayer_g) {
             parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
-                if (fast_bayer_g) {
-                    for (int r = r0; r < r1; ++r) {
-                        const float* row0 = frames_lin[n].data() + (size_t)(2 * r) * W1;
-                        const float* row1 = row0 + W1;
-                        float* dst = g_halfs[n].data() + (size_t)r * Wh;
-                        for (int c = 0; c < Wh; ++c) {
-                            dst[c] = 0.5f * (row0[2 * c + g0_dx] + row1[2 * c + g1_dx]);
-                        }
-                    }
-                } else {
-                    for (int r = r0; r < r1; ++r) {
-                        for (int c = 0; c < Wh; ++c) {
-                            float sum = 0.0f;
-                            int count = 0;
-                            for (int dy = 0; dy < 2; ++dy)
-                                for (int dx = 0; dx < 2; ++dx) {
-                                    int y = 2 * r + dy, x = 2 * c + dx;
-                                    if (cfa6x6[y % 6][x % 6] == 1) {
-                                        sum += frames_lin[n][(size_t)y * W1 + x];
-                                        ++count;
-                                    }
-                                }
-                            g_halfs[n][(size_t)r * Wh + c] = count ? sum / count :
-                                sample_cfa_channel(frames_lin[n].data(), H1, W1, 2 * r, 2 * c, 1, cfa6x6);
-                        }
+                for (int r = r0; r < r1; ++r) {
+                    const float* row0 = src1x + (size_t)(2 * r) * W1;
+                    const float* row1 = row0 + W1;
+                    float* dst = dst_h + (size_t)r * Wh;
+                    for (int c = 0; c < Wh; ++c) {
+                        dst[c] = 0.5f * (row0[2 * c + g0_dx] + row1[2 * c + g1_dx]);
                     }
                 }
             });
+            return;
+        }
+        std::vector<float> local_raw_h;
+        if (!raw_h) {
+            local_raw_h.resize((size_t)Hh * (size_t)Wh);
+            raw_h = local_raw_h.data();
+        }
+        parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
+            for (int r = r0; r < r1; ++r) {
+                for (int c = 0; c < Wh; ++c) {
+                    float sum = 0.0f;
+                    int count = 0;
+                    for (int dy = 0; dy < 2; ++dy) {
+                        for (int dx = 0; dx < 2; ++dx) {
+                            const int y = 2 * r + dy, x = 2 * c + dx;
+                            if (cfa6x6[y % 6][x % 6] == 1) {
+                                sum += src1x[(size_t)y * W1 + x];
+                                ++count;
+                            }
+                        }
+                    }
+                    raw_h[(size_t)r * Wh + c] = count ? (sum / count) :
+                        sample_cfa_channel(src1x, H1, W1, 2 * r, 2 * c, 1, cfa6x6);
+                }
+            }
+        });
+        parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
+            for (int r = r0; r < r1; ++r) {
+                const int rm = std::max(0, r - 1), rp = std::min(Hh - 1, r + 1);
+                for (int c = 0; c < Wh; ++c) {
+                    const size_t hi = (size_t)r * Wh + c;
+                    const float g_val = raw_h[hi];
+                    const float cdy = g_cell_kappa.cg_dy_ref(r, c);
+                    const float cdx = g_cell_kappa.cg_dx_ref(r, c);
+                    if (cdy == 0.0f && cdx == 0.0f) {
+                        dst_h[hi] = g_val;
+                        continue;
+                    }
+                    float g_min = g_val, g_max = g_val;
+                    for (int dy = 0; dy < 2; ++dy) {
+                        for (int dx = 0; dx < 2; ++dx) {
+                            const int y = 2 * r + dy, x = 2 * c + dx;
+                            const float gs = (cfa6x6[y % 6][x % 6] == 1)
+                                ? src1x[(size_t)y * W1 + x]
+                                : sample_cfa_channel(src1x, H1, W1, y, x, 1, cfa6x6);
+                            g_min = std::min(g_min, gs);
+                            g_max = std::max(g_max, gs);
+                        }
+                    }
+                    const int cm = std::max(0, c - 1), cp = std::min(Wh - 1, c + 1);
+                    const float dy_span = float(2 * (rp - rm)) + (g_cell_kappa.cg_dy_ref(rp, c) - g_cell_kappa.cg_dy_ref(rm, c));
+                    const float dx_span = float(2 * (cp - cm)) + (g_cell_kappa.cg_dx_ref(r, cp) - g_cell_kappa.cg_dx_ref(r, cm));
+                    const float gy_1x = (dy_span > 0.5f) ? ((raw_h[(size_t)rp * Wh + c] - raw_h[(size_t)rm * Wh + c]) / dy_span) : 0.0f;
+                    const float gx_1x = (dx_span > 0.5f) ? ((raw_h[(size_t)r * Wh + cp] - raw_h[(size_t)r * Wh + cm]) / dx_span) : 0.0f;
+                    dst_h[hi] = clamp_f(g_val - (cdy * gy_1x + cdx * gx_1x), g_min, g_max);
+                }
+            }
+        });
+    };
+    {
+        UninitBuf<float> gb((size_t)Hh * Wh);
+        for (int n = 0; n < N; ++n) {
+            fill_half_green_plane(frames_lin[n].data(), g_halfs[n].data(), gb.data());
             sep_gaussian_2d(g_halfs[n].data(), gb.data(), Hh, Wh, 1.1f, n_threads);
             const int sr0 = Hh / 5, sr1 = 4 * Hh / 5;
             const int sc0 = Wh / 5, sc1 = 4 * Wh / 5;
@@ -6902,8 +7693,16 @@ static int execute_sr_group(
             sharp_scores[n] = se / (double)std::max<int64_t>(1, scnt);
         }
     }
+    heraw_c7::C7LandmarkEvidence c7_evidence;
+    if (bracket_exposures) {
+        c7_evidence.provenance = heraw_c7::C7Provenance::EXIF_BRACKET;
+    }
     std::vector<float> coarse_pre_gains(N, 1.0f);
     if (N >= 2) {
+        int c7_g1_py = 0, c7_g1_px = 1, c7_g2_py = 1, c7_g2_px = 0;
+        if (!is_xtrans) heraw_motion_surface::bayer_green_sites(cfa6x6, c7_g1_py, c7_g1_px, c7_g2_py, c7_g2_px);
+        const bool c7_g2_only = (!cfg.dataset_dir.empty() && !is_xtrans &&
+                                 dataset_raw_pure.size() == (size_t)N && !dataset_raw_pure[0].empty());
         std::vector<float> unsat_meds(N, 0.0f);
         float m_lo = 1e30f, m_hi = 0.0f;
         for (int n = 0; n < N; ++n) {
@@ -6911,7 +7710,9 @@ static int execute_sr_group(
             us.reserve(((Hh / 8) + 1) * ((Wh / 8) + 1));
             for (int r = 4; r < Hh - 4; r += 8) {
                 for (int c = 4; c < Wh - 4; c += 8) {
-                    float v = g_halfs[n][(size_t)r * Wh + c];
+                    const float v = c7_g2_only
+                        ? dataset_raw_pure[(size_t)n][(size_t)(2 * r + c7_g2_py) * (size_t)W1 + (size_t)(2 * c + c7_g2_px)]
+                        : g_halfs[n][(size_t)r * Wh + c];
                     if (v > 0.005f && v < 0.72f && std::isfinite(v)) us.push_back(v);
                 }
             }
@@ -6922,21 +7723,71 @@ static int execute_sr_group(
                 m_hi = std::max(m_hi, mv);
             }
         }
-        if (!bracket_exposures && reference_exposure <= 0.0f && m_hi > 1.85f * m_lo && m_lo > 0.005f) bracket_exposures = true;
+        float full_m_lo = 1e30f, full_m_hi = 0.0f;
+        for (float mv : full_unsat_meds) {
+            if (mv > 0.005f) {
+                full_m_lo = std::min(full_m_lo, mv);
+                full_m_hi = std::max(full_m_hi, mv);
+            }
+        }
+        const bool roi_proposal = (m_lo > 0.005f && m_hi > 1.85f * m_lo);
+        const bool full_proposal = (!full_unsat_meds.empty() && full_m_lo > 0.005f && full_m_hi > 1.85f * full_m_lo);
+        if (!bracket_exposures && (roi_proposal || full_proposal)) {
+            bool resolved_by_full = false;
+            heraw_c7::C7LandmarkEvidence ev_full;
+            const bool have_full_ov = (full_g_overview.size() == (size_t)N && full_ov_h >= 64 && full_ov_w >= 64);
+            if (have_full_ov) {
+                const auto& meds_full = (full_m_hi > 1.05f * full_m_lo && full_m_lo < 1e20f) ? full_unsat_meds : unsat_meds;
+                ev_full = heraw_c7::evaluate_c7_on_overviews(full_g_overview, full_ov_h, full_ov_w, meds_full);
+                if (ev_full.provenance == heraw_c7::C7Provenance::COHERENT_GLOBAL_DOSE ||
+                    ev_full.provenance == heraw_c7::C7Provenance::MATCHED_SAME_DOSE) {
+                    c7_evidence = std::move(ev_full);
+                    resolved_by_full = true;
+                }
+            }
+            if (!resolved_by_full) {
+                std::vector<std::vector<float>> roi_ov((size_t)N);
+                int roi_ov_h = 0, roi_ov_w = 0;
+                for (int n = 0; n < N; ++n) {
+                    if (c7_g2_only) {
+                        const auto g2_tmp = heraw_motion_surface::extract_g2_guide(dataset_raw_pure[(size_t)n].data(), H1, W1, cfa6x6, 0.0f);
+                        heraw_c7::box_downsample_overview(g2_tmp.data(), Hh, Wh, roi_ov[(size_t)n], roi_ov_h, roi_ov_w);
+                    } else {
+                        heraw_c7::box_downsample_overview(g_halfs[n].data(), Hh, Wh, roi_ov[(size_t)n], roi_ov_h, roi_ov_w);
+                    }
+                }
+                heraw_c7::C7LandmarkEvidence ev_roi =
+                    heraw_c7::evaluate_c7_on_overviews(roi_ov, roi_ov_h, roi_ov_w, unsat_meds);
+                if (ev_roi.provenance != heraw_c7::C7Provenance::PIXEL_UNCERTAIN) {
+                    c7_evidence = std::move(ev_roi);
+                } else if (have_full_ov && ev_full.tiles_matched > ev_roi.tiles_matched) {
+                    c7_evidence = std::move(ev_full);
+                } else {
+                    c7_evidence = std::move(ev_roi);
+                }
+            }
+            bracket_exposures =
+                (c7_evidence.provenance == heraw_c7::C7Provenance::COHERENT_GLOBAL_DOSE ||
+                 c7_evidence.provenance == heraw_c7::C7Provenance::PIXEL_UNCERTAIN);
+        }
         if (bracket_exposures) {
             const float ref_med = unsat_meds[0] > 0.01f ? unsat_meds[0] : 0.1f;
             for (int n = 0; n < N; ++n) {
                 if (unsat_meds[n] > 0.01f) sharp_scores[n] /= (double)unsat_meds[n] * (double)unsat_meds[n];
                 const float exp_n = light_exposures[n];
                 if (reference_exposure > 0.0f && exp_n > 0.0f && std::fabs(std::log2(exp_n / reference_exposure)) > 0.65f) {
-                    coarse_pre_gains[n] = clamp_f(reference_exposure / exp_n, 0.0625f, 16.0f);
+                    coarse_pre_gains[n] = clamp_f(reference_exposure / exp_n, 1.0f / 256.0f, 256.0f);
+                } else if (c7_evidence.has_frame_rel_ev && (size_t)n < c7_evidence.frame_rel_ev.size()) {
+                    coarse_pre_gains[n] = clamp_f(std::exp2(-c7_evidence.frame_rel_ev[(size_t)n]), 1.0f / 256.0f, 256.0f);
                 } else if (unsat_meds[0] > 0.005f && unsat_meds[n] > 0.005f) {
-                    coarse_pre_gains[n] = clamp_f(ref_med / unsat_meds[n], 0.0625f, 16.0f);
+                    coarse_pre_gains[n] = clamp_f(ref_med / unsat_meds[n], 1.0f / 256.0f, 256.0f);
                 }
             }
             coarse_pre_gains[0] = 1.0f;
         }
     }
+    std::vector<std::vector<float>>().swap(full_g_overview);
+    std::vector<float>().swap(full_unsat_meds);
 
     // The planner has placed the selected AF/explicit anchor at index zero.
 
@@ -6951,7 +7802,9 @@ static int execute_sr_group(
     std::vector<float> bin_edges(NBINS + 1);
     for (int b = 0; b <= NBINS; ++b) bin_edges[b] = quick_percentile(g_samples, (float)b / (float)NBINS);
 
-    wctx.maybe_activate_blind_dng(anchor_raw_path, g_halfs[0].data(), g0_smooth.data(), bin_edges, Hh, Wh, anchor_white_level);
+    if (!anchor_is_float) {
+        wctx.maybe_activate_blind_dng(anchor_raw_path, g_halfs[0].data(), g0_smooth.data(), bin_edges, Hh, Wh, anchor_white_level);
+    }
     double pg_sig0_sq = 1e-6, pg_gain = 1e-4, min_hh_bin_var = 1e30, min_hh_bin_mi = 0.0, haar_pg_sig0_sq = 1e-6;
     if (wctx.active) {
         auto par_wvn = [](int tot, int nt, auto&& fn, int chk) {
@@ -6972,6 +7825,7 @@ static int execute_sr_group(
         const float* __restrict f0 = frames_lin[0].data();
         const int n_hh_rows = (Hh > 4) ? ((Hh - 3 - 2 + 1) / 2) : 0;
         const int hh_nt = std::max(1, std::min(n_threads, n_hh_rows));
+        const float hh_bin_eps = 1e-6f * std::max(1e-6f, bin_edges[NBINS] - bin_edges[0]);
         if (hh_nt <= 1) {
             for (int r = 2; r + 2 < Hh; r += 2) {
                 const int yy = 2 * r;
@@ -6983,7 +7837,7 @@ static int execute_sr_group(
                     float hh_val = 0.0f;
                     const double iv_pos = std::max(0.0f, iv);
                     for (int b = 0; b < NBINS; ++b) {
-                        if (iv >= bin_edges[b] && iv <= bin_edges[b + 1] + 1e-6f) {
+                        if (iv >= bin_edges[b] && iv <= bin_edges[b + 1] + hh_bin_eps) {
                             if (!have_hh) {
                                 int xx_use = 2 * c + 1;
                                 if (is_xtrans) {
@@ -6999,6 +7853,7 @@ static int execute_sr_group(
                             }
                             hh_bins[b].push_back(hh_val);
                             i_sums[b] += iv_pos;
+                            break;
                         }
                     }
                 }
@@ -7028,7 +7883,7 @@ static int execute_sr_group(
                             float hh_val = 0.0f;
                             const double iv_pos = std::max(0.0f, iv);
                             for (int b = 0; b < NBINS; ++b) {
-                                if (iv >= bin_edges[b] && iv <= bin_edges[b + 1] + 1e-6f) {
+                                if (iv >= bin_edges[b] && iv <= bin_edges[b + 1] + hh_bin_eps) {
                                     if (!have_hh) {
                                         int xx_use = 2 * c + 1;
                                         if (is_xtrans) {
@@ -7044,6 +7899,7 @@ static int execute_sr_group(
                                     }
                                     sl.bins[b].push_back(hh_val);
                                     sl.sums[b] += iv_pos;
+                                    break;
                                 }
                             }
                         }
@@ -7081,25 +7937,32 @@ static int execute_sr_group(
         }
         min_hh_bin_var = min_fit_y;
         min_hh_bin_mi = min_mi;
-        if (fit_y.size() >= 3 && (max_mi - min_mi) >= 0.08 &&
+        const double pg_span_req = std::max(std::min(0.08, 0.35 * std::max(max_mi, 1e-12)),
+                                            12.0 * std::sqrt(std::max(1e-16, min_fit_y)));
+        if (fit_y.size() >= 3 && (max_mi - min_mi) >= pg_span_req &&
             solve_least_squares((int)fit_y.size(), 2, fit_A, fit_y, pg_coef) &&
             pg_coef[1] <= 0.25) {
-            if (pg_coef[1] >= 1e-6 || !bracket_exposures) {
-                pg_sig0_sq = std::max(1e-8, pg_coef[0]);
-                pg_gain = std::max(1e-6, pg_coef[1]);
+            if (pg_coef[1] >= 1e-9 || !bracket_exposures) {
+                pg_sig0_sq = std::max(1e-10, pg_coef[0]);
+                pg_gain = std::max(1e-12, pg_coef[1]);
             } else {
-                pg_gain = 1e-6;
+                pg_gain = 1e-12;
                 double s_int = 0.0;
                 for (size_t k = 0; k < fit_y.size(); ++k) s_int += (fit_y[k] - pg_gain * fit_A[2 * k + 1]);
-                pg_sig0_sq = std::max(1e-8, s_int / double(fit_y.size()));
+                pg_sig0_sq = std::max(1e-10, s_int / double(fit_y.size()));
             }
         } else if (!fit_y.empty()) {
-            pg_sig0_sq = std::max(1e-8, min_fit_y);
-            pg_gain = std::clamp(0.05 * std::sqrt(pg_sig0_sq), 1e-8, 0.015);
+            std::vector<double> fy_sorted = fit_y;
+            std::sort(fy_sorted.begin(), fy_sorted.end());
+            const size_t n_quiet = std::clamp<size_t>(fy_sorted.size() / 3u, 1u, 4u);
+            double q_sum = 0.0;
+            for (size_t k = 0; k < n_quiet; ++k) q_sum += fy_sorted[k];
+            pg_sig0_sq = std::max(1e-10, q_sum / double(n_quiet));
+            pg_gain = std::clamp(0.05 * std::sqrt(pg_sig0_sq), 1e-12, 0.25);
         } else {
             float s_all = estimate_hh_sigma(g_halfs[0].data(), Hh, Wh, 2) * std::sqrt(2.0f);
             pg_sig0_sq = std::max(1e-10, (double)s_all * (double)s_all);
-            pg_gain = std::max(1e-8, 0.05 * std::sqrt(pg_sig0_sq));
+            pg_gain = std::max(1e-12, 0.05 * std::sqrt(pg_sig0_sq));
         }
         haar_pg_sig0_sq = pg_sig0_sq;
 
@@ -7254,27 +8117,29 @@ static int execute_sr_group(
                 if (!sp_y.empty()) {
                     double sp_sig0_sq = pg_sig0_sq, sp_gain = pg_gain;
                     std::vector<double> sp_coef;
-                    if (sp_y.size() >= 3u && (sp_max_mi - sp_min_mi) >= 0.08 &&
+                    const double sp_span_req = std::max(std::min(0.08, 0.35 * std::max(sp_max_mi, 1e-12)),
+                                                        12.0 * std::sqrt(std::max(1e-16, min_sp_y)));
+                    if (sp_y.size() >= 3u && (sp_max_mi - sp_min_mi) >= sp_span_req &&
                         solve_least_squares((int)sp_y.size(), 2, sp_A, sp_y, sp_coef) &&
                         sp_coef[1] <= 0.25) {
-                        if (sp_coef[1] >= 1e-6 || !bracket_exposures) {
-                            sp_sig0_sq = std::max(1e-8, sp_coef[0]);
-                            sp_gain = std::max(1e-6, sp_coef[1]);
+                        if (sp_coef[1] >= 1e-9 || !bracket_exposures) {
+                            sp_sig0_sq = std::max(1e-10, sp_coef[0]);
+                            sp_gain = std::max(1e-12, sp_coef[1]);
                         } else {
-                            sp_gain = 1e-6;
+                            sp_gain = 1e-12;
                             double s_int = 0.0;
                             for (size_t k = 0; k < sp_y.size(); ++k) s_int += (sp_y[k] - sp_gain * sp_A[2 * k + 1]);
-                            sp_sig0_sq = std::max(1e-8, s_int / double(sp_y.size()));
+                            sp_sig0_sq = std::max(1e-10, s_int / double(sp_y.size()));
                         }
                     } else {
-                        sp_sig0_sq = std::max(1e-8, min_sp_y);
-                        sp_gain = std::clamp(0.05 * std::sqrt(sp_sig0_sq), 1e-8, 0.015);
+                        sp_sig0_sq = std::max(1e-10, min_sp_y);
+                        sp_gain = std::clamp(0.05 * std::sqrt(sp_sig0_sq), 1e-12, 0.25);
                     }
                     // Never inflate read noise when smaller 8x8 Haar blocks already resolved quieter dark shadows
                     // (64x64 FFT windows straddle bright structures on compact crops, so min_sp_y reflects shot noise + texture).
-                    if (pg_sig0_sq < 0.25 * sp_sig0_sq && sp_min_mi > 0.03) {
+                    if (pg_sig0_sq < 0.25 * sp_sig0_sq && sp_min_mi > std::min(0.03, 0.20 * std::max(sp_max_mi, 1e-6))) {
                         sp_sig0_sq = pg_sig0_sq;
-                        sp_gain = std::clamp((min_sp_y - pg_sig0_sq) / std::max(0.03, min_sp_mi), 1e-6, 0.25);
+                        sp_gain = std::clamp((min_sp_y - pg_sig0_sq) / std::max(1e-8, min_sp_mi), 1e-12, 0.25);
                     }
                     const double ref_mi = (sp_max_mi >= sp_min_mi) ? (0.5 * (sp_min_mi + sp_max_mi)) : 0.25;
                     if (min_sp_y < 0.30 * min_fit_y &&
@@ -7308,6 +8173,26 @@ static int execute_sr_group(
     // --- Stage 3: Subpixel Pyramid Alignment + Motion/Parallax De-Ghosting ---
     cost_mark("calibrate-noise");
     t0 = std::chrono::steady_clock::now();
+    int resident_unique_exposures = (N > 0) ? 1 : 0;
+    std::vector<uint8_t> resident_is_dup_exposure((size_t)N, 0u);
+    if (N >= 2) {
+        const double dup_s0 = std::clamp(pg_sig0_sq, 1e-10, 1e-4);
+        const double dup_gn = std::clamp(pg_gain, 0.0, 2e-3);
+        std::vector<int> uniq_rep{0};
+        for (int n = 1; n < N; ++n) {
+            bool is_dup = false;
+            for (int m : uniq_rep) {
+                if (nj_1x::detail::planes_are_duplicate_exposure(
+                        frames_lin[(size_t)m].data(), frames_lin[(size_t)n].data(), H1, W1, dup_s0, dup_gn)) {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (!is_dup) uniq_rep.push_back(n);
+            else resident_is_dup_exposure[(size_t)n] = 1u;
+        }
+        resident_unique_exposures = (int)uniq_rep.size();
+    }
     heraw_core::Noise core_noise{(float)pg_sig0_sq, (float)pg_gain};
     heraw_core::ExposureStats exposure_stats;
     if (bracket_exposures) {
@@ -7331,13 +8216,22 @@ static int execute_sr_group(
                 exposure_stats.saturation_levels[n] = std::min(64.0f, 0.98f * g);
             }
         }
+        for (int n = 0; n < N && n < (int)exposure_stats.saturation_levels.size(); ++n) {
+            if (frame_is_ext_float[(size_t)n]) {
+                const float b_avg = 0.25f * (frame_blacks_c[(size_t)n][0] + frame_blacks_c[(size_t)n][1] +
+                                             frame_blacks_c[(size_t)n][2] + frame_blacks_c[(size_t)n][3]);
+                const float ceil_n = (65500.0f - b_avg) / std::max(1e-6f, frame_whites[(size_t)n] - b_avg);
+                const float g_n = (n < (int)exposure_stats.gains.size()) ? std::max(1e-4f, exposure_stats.gains[(size_t)n]) : 1.0f;
+                exposure_stats.saturation_levels[(size_t)n] = ceil_n * g_n;
+            }
+        }
         core_noise.frame_read_variances = exposure_stats.read_variances.data();
         core_noise.frame_shot_coefficients = exposure_stats.shot_coefficients.data();
         core_noise.frame_saturation_levels = exposure_stats.saturation_levels.data();
         log_err("[C7] Exposure-normalized %d frames (%s).\n", N, N <= 16 ? "exact pre-pass" : "coarse pre-pass");
     }
     std::vector<float> gs_flicker_read_vars, gs_flicker_shot_coefs, gs_flicker_sat_levels;
-    if (anchor_shutter_kind == 2 && N >= 4 && !is_xtrans &&
+    if (cfg.silicon_clean && !bracket_exposures && anchor_shutter_kind == 2 && N >= 4 && !is_xtrans &&
         anchor_shutter_s > 0.0f && anchor_shutter_s <= 0.008f && Hh >= 12 && Wh >= 16) {
         // R11: Global-shutter (e.g. Sony A9 III) 100/120 Hz whole-frame AC flicker beat demodulation.
         // Cross-column differences at fixed row reject additive row readout offsets; top/bottom row-half
@@ -7457,15 +8351,16 @@ static int execute_sr_group(
                 const float g_g = ch_gains[1][(size_t)n];
                 const float g_b = ch_gains[2][(size_t)n];
                 const float g3[3] = {g_r, g_g, g_b};
+                const float base_sa_n = (core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[n] : 0.985f) * 0.999f;
                 for (int r = 0; r < H1; ++r) {
                     float* frow = frames_lin[n].data() + (size_t)r * (size_t)W1;
                     const int py = r & 1;
                     for (int c = 0; c < W1; ++c) {
                         const int ch = cfa6x6[py][c & 1];
-                        if (ch >= 0 && ch < 3) frow[c] *= g3[ch];
+                        if (ch >= 0 && ch < 3 && (g3[ch] >= 1.0f || frow[c] < base_sa_n)) frow[c] *= g3[ch];
                     }
                 }
-                for (float& gv : g_halfs[n]) gv *= g_g;
+                fill_half_green_plane(frames_lin[n].data(), g_halfs[n].data(), nullptr);
             }
             gs_flicker_read_vars.resize((size_t)N);
             gs_flicker_shot_coefs.resize((size_t)N);
@@ -7492,9 +8387,23 @@ static int execute_sr_group(
     mw_half[0].assign((size_t)Hh * Wh, 1.0f);
     mw_align[0].assign((size_t)Hh * Wh, 1.0f);
 
+    float sc_ref0 = 1.0f;
+    {
+        const size_t np_r0 = g_halfs[0].size();
+        const size_t st_r0 = std::max<size_t>(1, np_r0 / 4096);
+        double s2_r0 = 0.0;
+        size_t cnt_r0 = 0;
+        for (size_t i = 0; i < np_r0; i += st_r0) {
+            const double v = g_halfs[0][i];
+            if (std::isfinite(v) && v > 0.0) { s2_r0 += v * v; ++cnt_r0; }
+        }
+        if (cnt_r0 > 0) sc_ref0 = (float)std::clamp(std::sqrt(s2_r0 / (double)cnt_r0) / 0.20, 1e-6, 1e4);
+    }
+    const double sc_ref0_sq = (double)sc_ref0 * (double)sc_ref0;
+
     float align_nyq_sig = sig0_1px;
     const float haar_sig0_1px = (float)std::sqrt(haar_pg_sig0_sq);
-    if (!is_xtrans && Hh >= 8 && Wh >= 8 && haar_sig0_1px > 4.0f * sig0_1px && haar_sig0_1px > 0.025f) {
+    if (!is_xtrans && Hh >= 8 && Wh >= 8 && haar_sig0_1px > 4.0f * sig0_1px && haar_sig0_1px > 0.025f * sc_ref0) {
         std::vector<float> gb_ref((size_t)Hh * Wh);
         sep_gaussian_2d(g_halfs[0].data(), gb_ref.data(), Hh, Wh, 1.6f, n_threads);
         const float* __restrict f0_g = frames_lin[0].data();
@@ -7520,13 +8429,65 @@ static int execute_sr_group(
                 }
             }
         }
-        if (var_c > 1e-10 && var_d > 1e-10 && cov_diag < -0.05 * std::sqrt(var_c * var_d)) {
+        if (var_c > 1e-18 && var_d > 1e-18 && cov_diag < -0.05 * std::sqrt(var_c * var_d)) {
             align_nyq_sig = haar_sig0_1px;
         }
     }
-    float pre_sigma = clamp_f(0.45f + 12.0f * align_nyq_sig, 0.5f, 1.6f);
+    float pre_sigma = clamp_f(0.45f + 12.0f * (align_nyq_sig / sc_ref0), 0.5f, 1.6f);
+    const bool aa_1x_carrier_pre = (!is_xtrans && Hh >= 16 && Wh >= 16 &&
+                                    haar_sig0_1px > 3.5f * sig0_1px && haar_sig0_1px > 0.015f * sc_ref0);
+    float wb_pre_p[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (!is_xtrans) {
+        const float wbg_p = (cam_wb[1] > 1e-6f) ? cam_wb[1] : 1.0f;
+        for (int p = 0; p < 4; ++p) {
+            const int ch = cfa6x6[p >> 1][p & 1];
+            wb_pre_p[p] = (ch >= 0 && ch < 3 && cam_wb[ch] > 1e-6f) ? clamp_f(cam_wb[ch] / wbg_p, 0.25f, 4.0f) : 1.0f;
+        }
+    }
     auto build_align_pre_half = [&](int fn, float ceil_val, float* dst_half) {
-        if (bracket_exposures) {
+        if (!bracket_exposures && aa_1x_carrier_pre && (size_t)fn < frames_lin.size() && frames_lin[(size_t)fn].size() == (size_t)H1 * (size_t)W1) {
+            std::vector<float> wb_1x((size_t)H1 * (size_t)W1), lp_1x((size_t)H1 * (size_t)W1);
+            const float* __restrict src1 = frames_lin[(size_t)fn].data();
+            parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
+                for (int r = r0; r < r1; ++r) {
+                    const int pr = (r & 1) << 1;
+                    const float* __restrict srow = src1 + (size_t)r * (size_t)W1;
+                    float* __restrict drow = wb_1x.data() + (size_t)r * (size_t)W1;
+                    for (int c = 0; c < W1; ++c) {
+                        const float s_clamped = bracket_exposures ? std::min(srow[c], ceil_val) : srow[c];
+                        drow[c] = s_clamped * wb_pre_p[pr | (c & 1)];
+                    }
+                }
+            });
+            // Low-pass super-0.25-Nyquist carriers on the 1x mosaic BEFORE 2x2 box decimation so coarse
+            // alignment locks onto the true physical envelope instead of 7x-8x accelerated half-grid moire.
+            sep_gaussian_2d(wb_1x.data(), lp_1x.data(), H1, W1, 2.2f, n_threads);
+            box_downsample_2x(lp_1x.data(), H1, W1, dst_half, n_threads);
+            return;
+        }
+        if (bracket_exposures && (size_t)fn < frames_lin.size() && frames_lin[(size_t)fn].size() == (size_t)H1 * (size_t)W1) {
+            std::vector<float> g_cap((size_t)Hh * Wh);
+            const float* __restrict src1 = frames_lin[(size_t)fn].data();
+            parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
+                for (int r = r0; r < r1; ++r) {
+                    const float* __restrict row0 = src1 + (size_t)(2 * r) * (size_t)W1;
+                    const float* __restrict row1 = row0 + (size_t)W1;
+                    const int r6_0 = (2 * r) % 6, r6_1 = (2 * r + 1) % 6;
+                    for (int c = 0; c < Wh; ++c) {
+                        float gs = 0.0f;
+                        int gc = 0;
+                        const int c0 = 2 * c, c1 = c0 + 1;
+                        if (cfa6x6[r6_0][c0 % 6] == 1) { gs += std::min(row0[c0], ceil_val); ++gc; }
+                        if (cfa6x6[r6_0][c1 % 6] == 1) { gs += std::min(row0[c1], ceil_val); ++gc; }
+                        if (cfa6x6[r6_1][c0 % 6] == 1) { gs += std::min(row1[c0], ceil_val); ++gc; }
+                        if (cfa6x6[r6_1][c1 % 6] == 1) { gs += std::min(row1[c1], ceil_val); ++gc; }
+                        const size_t hi = (size_t)r * (size_t)Wh + (size_t)c;
+                        g_cap[hi] = (gc > 0) ? (gs / (float)gc) : std::min(g_halfs[fn][hi], ceil_val);
+                    }
+                }
+            });
+            sep_gaussian_2d(g_cap.data(), dst_half, Hh, Wh, pre_sigma, n_threads);
+        } else if (bracket_exposures) {
             std::vector<float> g_cap((size_t)Hh * Wh);
             for (size_t i = 0; i < (size_t)Hh * Wh; ++i) g_cap[i] = std::min(g_halfs[fn][i], ceil_val);
             sep_gaussian_2d(g_cap.data(), dst_half, Hh, Wh, pre_sigma, n_threads);
@@ -7609,7 +8570,8 @@ static int execute_sr_group(
         UninitBuf<float> raw_nyq0((size_t)Hh * Wh);
         UninitBuf<float> raw_h1_0((size_t)Hh * Wh);
         const float* __restrict f_lin0 = frames_lin[0].data();
-        const float h1_gain_cap = (min_hh_bin_mi >= 0.15 && min_hh_bin_var <= 5e-7) ? std::min(0.0005f, (float)pg_gain) : (float)pg_gain;
+        const float h1_gain_cap = (min_hh_bin_mi >= 0.15 * (double)sc_ref0 && min_hh_bin_var <= 5e-7 * sc_ref0_sq)
+            ? std::min(0.0005f * sc_ref0, (float)pg_gain) : (float)pg_gain;
         parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
             for (int r = r0; r < r1; ++r) {
                 const int y0 = std::max(0, 2 * r - 1), y1 = std::min(H1 - 1, 2 * r + 2);
@@ -7656,8 +8618,8 @@ static int execute_sr_group(
                     }
                     const size_t hi = (size_t)r * Wh + c;
                     const float iv = std::max(0.0f, g_halfs[0][hi]);
-                    const float nyq_gain_cap = (pg_sig0_sq < 1e-6 && haar_pg_sig0_sq > 10.0 * pg_sig0_sq)
-                        ? std::min(0.0020f, (float)pg_gain) : (float)pg_gain;
+                    const float nyq_gain_cap = (pg_sig0_sq < 1e-6 * sc_ref0_sq && haar_pg_sig0_sq > 10.0 * pg_sig0_sq)
+                        ? std::min(0.0020f * sc_ref0, (float)pg_gain) : (float)pg_gain;
                     const float sig1 = std::sqrt((float)pg_sig0_sq + nyq_gain_cap * iv);
                     const float sig1_h1 = std::sqrt((float)pg_sig0_sq + h1_gain_cap * iv);
                     const float span = (g_cnt >= 2) ? (g_mx - g_mn) : 0.0f;
@@ -7670,25 +8632,75 @@ static int execute_sr_group(
         sep_gaussian_2d(raw_h1_0.data(), ref_h1_half.data(), Hh, Wh, 1.0f, n_threads);
     }
 
+    auto build_ref_pyramid_for_sat = [&](float sat_n, std::vector<float>& ref_pre_tmp,
+                                         std::vector<float>& ref_r1_tmp, std::vector<float>& ref_r2_tmp,
+                                         const float*& out_pre, const float*& out_r1, const float*& out_r2) {
+        if (bracket_exposures && sat_n < align_sat0 - 1e-4f) {
+            ref_pre_tmp.resize((size_t)Hh * Wh);
+            build_align_pre_half(0, sat_n, ref_pre_tmp.data());
+            out_pre = ref_pre_tmp.data();
+            std::vector<float> aa_tmp;
+            if (H1p_ref > 0 && W1p_ref > 0) {
+                ref_r1_tmp.resize((size_t)H1p_ref * W1p_ref);
+                aa_tmp.resize((size_t)Hh * Wh);
+                sep_gaussian_2d(ref_pre_tmp.data(), aa_tmp.data(), Hh, Wh, 0.85f, n_threads);
+                box_downsample_2x(aa_tmp.data(), Hh, Wh, ref_r1_tmp.data(), n_threads);
+                out_r1 = ref_r1_tmp.data();
+            } else {
+                out_r1 = nullptr;
+            }
+            if (H2p_ref > 0 && W2p_ref > 0 && out_r1) {
+                ref_r2_tmp.resize((size_t)H2p_ref * W2p_ref);
+                aa_tmp.resize((size_t)H1p_ref * W1p_ref);
+                sep_gaussian_2d(ref_r1_tmp.data(), aa_tmp.data(), H1p_ref, W1p_ref, 0.85f, n_threads);
+                box_downsample_2x(aa_tmp.data(), H1p_ref, W1p_ref, ref_r2_tmp.data(), n_threads);
+                out_r2 = ref_r2_tmp.data();
+            } else {
+                out_r2 = nullptr;
+            }
+        } else {
+            out_pre = g0_pre.data();
+            out_r1 = (H1p_ref > 0 && W1p_ref > 0) ? g0_r1.data() : nullptr;
+            out_r2 = (H2p_ref > 0 && W2p_ref > 0) ? g0_r2.data() : nullptr;
+        }
+    };
+
     if (!stream_s3) {
+        std::vector<float> ref_pre_tmp, ref_r1_tmp, ref_r2_tmp;
         for (int n = 1; n < N; ++n) {
             gi_pres[n].resize((size_t)Hh * Wh);
             const float sat_n = (bracket_exposures && n < (int)exposure_stats.saturation_levels.size())
                 ? std::min(align_sat0, exposure_stats.saturation_levels[n]) : align_sat0;
             build_align_pre_half(n, sat_n, gi_pres[n].data());
+            const float *ref_p = nullptr, *ref_1 = nullptr, *ref_2 = nullptr;
+            build_ref_pyramid_for_sat(sat_n, ref_pre_tmp, ref_r1_tmp, ref_r2_tmp, ref_p, ref_1, ref_2);
+            const float* ref_h1_use = (bracket_exposures && sat_n < align_sat0 - 1e-4f)
+                ? nullptr : (ref_h1_half.empty() ? nullptr : ref_h1_half.data());
             double q = 0.0;
-            align_frame_pyramid(g0_pre.data(), gi_pres[n].data(), Hh, Wh, flows_fy[n], flows_fx[n], q, n_threads, !is_astro,
-                                (H1p_ref > 0 && W1p_ref > 0) ? g0_r1.data() : nullptr,
-                                (H2p_ref > 0 && W2p_ref > 0) ? g0_r2.data() : nullptr,
+            align_frame_pyramid(ref_p, gi_pres[n].data(), Hh, Wh, flows_fy[n], flows_fx[n], q, n_threads, !is_astro,
+                                ref_1, ref_2,
                                 &frame_l0_sats[n], &align_l1_ws, frame_init_scales[n],
-                                nullptr, nullptr, ref_h1_half.empty() ? nullptr : ref_h1_half.data(),
+                                nullptr, nullptr, ref_h1_use,
                                 pg_sig0_sq, pg_gain, pre_sigma);
             maybe_astro_sky_flow(n, gi_pres[n].data(), q);
+            if (bracket_exposures && !cfg.child_area_centers() && !is_astro && std::abs(frame_init_scales[n] - 1.0) < 0.0025) {
+                nj_rigid::confirm(ref_p, gi_pres[n].data(), Hh, Wh, flows_fy[n], flows_fx[n]);
+            }
         }
         if (!is_xtrans && !is_astro && !bracket_exposures) {
             heraw_s4c::refine_global_rigid_registration(
                 H1, W1, Hh, Wh, cfa6x6, {cam_wb[0], cam_wb[1], cam_wb[2]}, sig0_1px,
                 frames_lin, g0_pre.data(), gi_pres, frame_init_scales, flows_fy, flows_fx);
+        }
+        if(cfg.rgb_scale_mode!=1 && !cfg.child_area_centers() && !is_astro && !bracket_exposures && N>1){
+            std::array<float,3> wb{cam_wb[0],cam_wb[1],cam_wb[2]};
+            auto ga=nj_rigid::point_guide(frames_lin[0].data(),H1,W1,cfa6x6,wb);
+            for(int n=1;n<N;n++)if(std::abs(frame_init_scales[n]-1.)<.0025){
+                auto gn=nj_rigid::point_guide(frames_lin[n].data(),H1,W1,cfa6x6,wb);
+                if(nj_rigid::confirm(ga.data(),gn.data(),Hh,Wh,flows_fy[n],flows_fx[n],true)||
+                   nj_rigid::confirm(g0_pre.data(),gi_pres[n].data(),Hh,Wh,flows_fy[n],flows_fx[n]))
+                    log_err("  [Point-grid rigid] frame=%d xy_native=(%.4f,%.4f) validated on spatial holdout\n",n,2*flows_fx[n][0],2*flows_fy[n][0]);
+            }
         }
     } else {
         gi_prev_s3.resize((size_t)Hh * Wh);
@@ -7701,7 +8713,7 @@ static int execute_sr_group(
         size_t anc_pos = 0;
         for (size_t k = 0; k < ord.size(); ++k) if (ord[k].second == 0) { anc_pos = k; break; }
 
-        auto eval_warp_zncc = [&](const float* cur_p, const std::vector<float>& fy, const std::vector<float>& fx) -> double {
+        auto eval_warp_zncc = [&](const float* ref_plane, const float* cur_p, const std::vector<float>& fy, const std::vector<float>& fx) -> double {
             const int sr = std::max(2, Hh / 48), sc = std::max(2, Wh / 48);
             double s0 = 0.0, s1 = 0.0, s00 = 0.0, s11 = 0.0, s01 = 0.0;
             size_t cnt = 0;
@@ -7710,7 +8722,7 @@ static int execute_sr_group(
                     const size_t i = (size_t)r * Wh + c;
                     const float yw = (float)r + fy[i], xw = (float)c + fx[i];
                     if (yw < 0.0f || yw > (float)(Hh - 1) || xw < 0.0f || xw > (float)(Wh - 1)) continue;
-                    const double a = g0_pre[i];
+                    const double a = ref_plane[i];
                     const double b = bilerp_clamped(cur_p, Hh, Wh, yw, xw);
                     s0 += a; s1 += b; s00 += a * a; s11 += b * b; s01 += a * b;
                     ++cnt;
@@ -7738,13 +8750,18 @@ static int execute_sr_group(
                 const float sat_n = (bracket_exposures && n < (int)exposure_stats.saturation_levels.size())
                     ? std::min(align_sat0, exposure_stats.saturation_levels[n]) : align_sat0;
                 build_align_pre_half(n, sat_n, gi_cur_s3.data());
+                std::vector<float> ref_pre_tmp, ref_r1_tmp, ref_r2_tmp;
+                const float *ref_p = nullptr, *ref_1 = nullptr, *ref_2 = nullptr;
+                build_ref_pyramid_for_sat(sat_n, ref_pre_tmp, ref_r1_tmp, ref_r2_tmp, ref_p, ref_1, ref_2);
+                const float* ref_h1_use = (bracket_exposures && sat_n < align_sat0 - 1e-4f)
+                    ? nullptr : (ref_h1_half.empty() ? nullptr : ref_h1_half.data());
                 double q = 0.0;
-                if (!is_astro && prev_n != 0) {
+                if (!is_astro && !bracket_exposures && prev_n != 0) {
                     double q_step = 0.0;
                     const double rel_sc = frame_init_scales[n] / std::max(0.25, frame_init_scales[prev_n]);
                     align_frame_pyramid(gi_prev_s3.data(), gi_cur_s3.data(), Hh, Wh, step_fy, step_fx, q_step, n_threads,
                                         true, nullptr, nullptr, nullptr, &align_l1_ws, rel_sc,
-                                        nullptr, nullptr, ref_h1_half.empty() ? nullptr : ref_h1_half.data(),
+                                        nullptr, nullptr, ref_h1_use,
                                         pg_sig0_sq, pg_gain, pre_sigma);
                     double med_sum_y = 0.0, med_sum_x = 0.0;
                     size_t med_cnt = 0;
@@ -7770,22 +8787,21 @@ static int execute_sr_group(
                             }
                         }
                     });
-                    align_frame_pyramid(g0_pre.data(), gi_cur_s3.data(), Hh, Wh, flows_fy[n], flows_fx[n], q, n_threads, true,
-                                        (H1p_ref > 0 && W1p_ref > 0) ? g0_r1.data() : nullptr, nullptr,
+                    align_frame_pyramid(ref_p, gi_cur_s3.data(), Hh, Wh, flows_fy[n], flows_fx[n], q, n_threads, true,
+                                        ref_1, nullptr,
                                         nullptr, &align_l1_ws, 1.0, &chain_fy, &chain_fx,
-                                        ref_h1_half.empty() ? nullptr : ref_h1_half.data(),
+                                        ref_h1_use,
                                         pg_sig0_sq, pg_gain, pre_sigma);
-                    const double zncc_chn = eval_warp_zncc(gi_cur_s3.data(), flows_fy[n], flows_fx[n]);
+                    const double zncc_chn = eval_warp_zncc(ref_p, gi_cur_s3.data(), flows_fy[n], flows_fx[n]);
                     if (zncc_chn < 0.45) {
                         std::vector<float> dir_fy, dir_fx;
                         double q_dir = 0.0;
-                        align_frame_pyramid(g0_pre.data(), gi_cur_s3.data(), Hh, Wh, dir_fy, dir_fx, q_dir, n_threads, true,
-                                            (H1p_ref > 0 && W1p_ref > 0) ? g0_r1.data() : nullptr,
-                                            (H2p_ref > 0 && W2p_ref > 0) ? g0_r2.data() : nullptr,
+                        align_frame_pyramid(ref_p, gi_cur_s3.data(), Hh, Wh, dir_fy, dir_fx, q_dir, n_threads, true,
+                                            ref_1, ref_2,
                                             nullptr, &align_l1_ws, frame_init_scales[n],
-                                            nullptr, nullptr, ref_h1_half.empty() ? nullptr : ref_h1_half.data(),
+                                            nullptr, nullptr, ref_h1_use,
                                             pg_sig0_sq, pg_gain, pre_sigma);
-                        const double zncc_dir = eval_warp_zncc(gi_cur_s3.data(), dir_fy, dir_fx);
+                        const double zncc_dir = eval_warp_zncc(ref_p, gi_cur_s3.data(), dir_fy, dir_fx);
                         if (zncc_dir > zncc_chn) {
                             flows_fy[n].swap(dir_fy);
                             flows_fx[n].swap(dir_fx);
@@ -7793,14 +8809,22 @@ static int execute_sr_group(
                         }
                     }
                 } else {
-                    align_frame_pyramid(g0_pre.data(), gi_cur_s3.data(), Hh, Wh, flows_fy[n], flows_fx[n], q, n_threads, !is_astro,
-                                        (H1p_ref > 0 && W1p_ref > 0) ? g0_r1.data() : nullptr,
-                                        (H2p_ref > 0 && W2p_ref > 0) ? g0_r2.data() : nullptr,
+                    align_frame_pyramid(ref_p, gi_cur_s3.data(), Hh, Wh, flows_fy[n], flows_fx[n], q, n_threads, !is_astro,
+                                        ref_1, ref_2,
                                         nullptr, &align_l1_ws, frame_init_scales[n],
-                                        nullptr, nullptr, ref_h1_half.empty() ? nullptr : ref_h1_half.data(),
+                                        nullptr, nullptr, ref_h1_use,
                                         pg_sig0_sq, pg_gain, pre_sigma);
                 }
                 maybe_astro_sky_flow(n, gi_cur_s3.data(), q);
+                if(cfg.rgb_scale_mode!=1 && !cfg.child_area_centers() && !is_astro && !bracket_exposures && std::abs(frame_init_scales[n]-1.)<.0025){
+                    std::array<float,3> wb{cam_wb[0],cam_wb[1],cam_wb[2]};
+                    auto ga=nj_rigid::point_guide(frames_lin[0].data(),H1,W1,cfa6x6,wb);
+                    auto gn=nj_rigid::point_guide(frames_lin[n].data(),H1,W1,cfa6x6,wb);
+                    if(!nj_rigid::confirm(ga.data(),gn.data(),Hh,Wh,flows_fy[n],flows_fx[n],true))
+                        nj_rigid::confirm(g0_pre.data(),gi_cur_s3.data(),Hh,Wh,flows_fy[n],flows_fx[n]);
+                } else if (bracket_exposures && !cfg.child_area_centers() && !is_astro && std::abs(frame_init_scales[n] - 1.0) < 0.0025) {
+                    nj_rigid::confirm(ref_p, gi_cur_s3.data(), Hh, Wh, flows_fy[n], flows_fx[n]);
+                }
                 gi_prev_s3.swap(gi_cur_s3);
                 prev_n = n;
             }
@@ -7808,6 +8832,502 @@ static int execute_sr_group(
         run_ray(+1);
         run_ray(-1);
         gi_prev_s3.clear(); gi_prev_s3.shrink_to_fit();
+    }
+
+    // E11 Tap-0: Capture untouched raw row photometric means BEFORE rolling-shutter destripe & PWM demodulation.
+    heraw_meas::PreDestripeTapSet pre_destripe_tap;
+    {
+        std::vector<float> tap_sat(N, 0.98f);
+        if (bracket_exposures && !exposure_stats.saturation_levels.empty()) {
+            for (int n = 0; n < N; ++n) tap_sat[n] = exposure_stats.saturation_levels[n];
+        }
+        pre_destripe_tap = heraw_meas::capture_pre_destripe_tap(
+            N, H1, W1, cfa6x6, tap_sat, burst_clocks,
+            [&](int fn, int r) -> const float* { return frames_lin[fn].data() + (size_t)r * W1; });
+    }
+
+    std::vector<nj_1x::FrameShiftCert> burst_shift_certs;
+    std::vector<nj_1x::FrameShiftCert> ds_shift_certs;
+    std::vector<std::vector<float>> ds_flows_fy, ds_flows_fx;
+    const bool reconstruct_any_s3 = resolve_execution_plan(
+        cfg, !out_raw_path.empty(), !cfg.out_raw_1x_path.empty(), !out_rgb_path.empty(), !out_rgb_1x_path.empty(),
+        cfg.export_refocus || cfg.export_parallax_html).reconstruct_any;
+    const bool photo_1x_req = cfg.rgb_scale_mode == 1 || cfg.raw_scale_mode == 1 ||
+                             !out_rgb_1x_path.empty() || !cfg.out_rgb_1x_path.empty() || !cfg.out_raw_1x_path.empty();
+    const bool dataset_only = !reconstruct_any_s3 && !cfg.dataset_dir.empty();
+    const bool separate_dataset_alignment = !cfg.dataset_dir.empty() && !is_xtrans;
+    double ds_pg_sig0_sq = pg_sig0_sq, ds_pg_gain = pg_gain;
+    std::vector<heraw_motion_surface::BidirectionalSurfaceResult> ds_surface_maps;
+    std::vector<uint8_t> ds_companion_rescued;
+    std::vector<std::vector<float>> ds_mw_sealed;
+    bool ds_any_rescued = false;
+    bool ds_periodic_ambiguous = false;
+
+    // Pre-deghosting multi-frame per-channel rolling-shutter PWM + row readout demodulation:
+    // Must run BEFORE [1x-Align] and Stage 3 deghosting so +/-11% row PWM never crushes mw_half to zero!
+    bool did_pre_deghost_pwm = false;
+    const bool allow_pwm_shutter = (shutter_kind == 1) ||
+        (shutter_kind < 0 && heraw_wvdc::lower_ext_of(anchor_raw_path) == ".dng");
+    bool has_crop_row_shift_pwm = false;
+    for (int n = 1; n < N; ++n) {
+        if ((size_t)n < crop_track_shifts_yx.size() && crop_track_shifts_yx[(size_t)n][0] != 0) {
+            has_crop_row_shift_pwm = true;
+            break;
+        }
+    }
+    if (reconstruct_any_s3 && cfg.silicon_clean && allow_pwm_shutter && !has_crop_row_shift_pwm &&
+        N >= 3 && !is_astro && !bracket_exposures && H1 >= 48 && W1 >= 32) {
+        std::vector<float> pwm_sat((size_t)N, 1.0f);
+        for (int n = 0; n < N; ++n) {
+            if (frame_is_ext_float[(size_t)n]) {
+                const float b_avg = 0.25f * (frame_blacks_c[(size_t)n][0] + frame_blacks_c[(size_t)n][1] +
+                                             frame_blacks_c[(size_t)n][2] + frame_blacks_c[(size_t)n][3]);
+                pwm_sat[(size_t)n] = (65500.0f - b_avg) / std::max(1e-6f, frame_whites[(size_t)n] - b_avg);
+            } else if (frame_is_float[(size_t)n]) {
+                pwm_sat[(size_t)n] = 0.985f;
+            }
+        }
+        heraw_core::Noise pwm_noise{(float)pg_sig0_sq, (float)pg_gain};
+        pwm_noise.frame_saturation_levels = pwm_sat.data();
+
+        // Break 1D horizontal PWM bar phase-locking on smooth scenes by checking row-orthogonal (V_row^perp) 2D ZNCC
+        // strictly in local candidate flows so non-PWM bursts leave flows_fy/flows_fx 100% bitwise untouched!
+        const std::vector<std::vector<float>>* cand_fy_p = &flows_fy;
+        const std::vector<std::vector<float>>* cand_fx_p = &flows_fx;
+        std::vector<std::vector<float>> cand_fy_storage, cand_fx_storage;
+        if (Hh >= 16 && Wh >= 16) {
+            std::vector<double> rm0((size_t)Hh, 0.0);
+            for (int r = 0; r < Hh; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < Wh; ++c) s += g_halfs[0][(size_t)r * Wh + c];
+                rm0[(size_t)r] = s / double(Wh);
+            }
+            double max_rm_diff = 0.0;
+            for (int n = 1; n < N; ++n) {
+                std::vector<double> df((size_t)Hh, 0.0);
+                double md = 0.0;
+                for (int r = 0; r < Hh; ++r) {
+                    double s = 0.0;
+                    for (int c = 0; c < Wh; ++c) s += g_halfs[(size_t)n][(size_t)r * Wh + c];
+                    df[(size_t)r] = (s / double(Wh)) - rm0[(size_t)r];
+                    md += df[(size_t)r];
+                }
+                md /= double(Hh);
+                double sq = 0.0;
+                for (int r = 0; r < Hh; ++r) { const double d = df[(size_t)r] - md; sq += d * d; }
+                max_rm_diff = std::max(max_rm_diff, std::sqrt(sq / double(Hh)));
+            }
+            if (max_rm_diff > 0.008) {
+                std::vector<float> rd0((size_t)Hh * Wh);
+                const double rms_rd0 = heraw_core::demean_rows_2d(g0_pre.data(), rd0.data(), Hh, Wh);
+                if (rms_rd0 > std::max(0.004, 4.0 * std::sqrt(pg_sig0_sq * 0.25))) {
+                    std::vector<float> rd_r1((size_t)std::max(1, H1p_ref * W1p_ref));
+                    std::vector<float> rd_r2((size_t)std::max(1, H2p_ref * W2p_ref));
+                    if (H1p_ref > 0 && W1p_ref > 0) {
+                        std::vector<float> aa_t((size_t)Hh * Wh);
+                        sep_gaussian_2d(rd0.data(), aa_t.data(), Hh, Wh, 0.85f, n_threads);
+                        box_downsample_2x(aa_t.data(), Hh, Wh, rd_r1.data(), n_threads);
+                        if (H2p_ref > 0 && W2p_ref > 0) {
+                            aa_t.resize((size_t)H1p_ref * W1p_ref);
+                            sep_gaussian_2d(rd_r1.data(), aa_t.data(), H1p_ref, W1p_ref, 0.85f, n_threads);
+                            box_downsample_2x(aa_t.data(), H1p_ref, W1p_ref, rd_r2.data(), n_threads);
+                        }
+                    }
+                    const float* rr1 = (H1p_ref > 0 && W1p_ref > 0) ? rd_r1.data() : nullptr;
+                    const float* rr2 = (H2p_ref > 0 && W2p_ref > 0) ? rd_r2.data() : nullptr;
+                    std::vector<float> gi_n((size_t)Hh * Wh), rdn((size_t)Hh * Wh), fy_rd, fx_rd;
+                    CurIntegral ws0, ws1;
+                    for (int n = 1; n < N; ++n) {
+                        sep_gaussian_2d(g_halfs[(size_t)n].data(), gi_n.data(), Hh, Wh, pre_sigma, n_threads);
+                        (void)heraw_core::demean_rows_2d(gi_n.data(), rdn.data(), Hh, Wh);
+                        double q_rd = 0.0;
+                        align_frame_pyramid(rd0.data(), rdn.data(), Hh, Wh, fy_rd, fx_rd, q_rd, n_threads, true,
+                                            rr1, rr2, &ws0, &ws1, frame_init_scales[n],
+                                            nullptr, nullptr, nullptr, pg_sig0_sq, pg_gain, pre_sigma);
+                        const double z_orig = heraw_core::eval_warped_zncc_half(
+                            rd0.data(), rdn.data(), Hh, Wh, flows_fy[n].data(), flows_fx[n].data());
+                        const double z_rd = heraw_core::eval_warped_zncc_half(
+                            rd0.data(), rdn.data(), Hh, Wh, fy_rd.data(), fx_rd.data());
+                        if (z_rd > 0.65 && z_rd > z_orig + 0.02) {
+                            if (cand_fy_storage.empty()) {
+                                cand_fy_storage = flows_fy;
+                                cand_fx_storage = flows_fx;
+                                cand_fy_p = &cand_fy_storage;
+                                cand_fx_p = &cand_fx_storage;
+                            }
+                            cand_fy_storage[n].swap(fy_rd);
+                            cand_fx_storage[n].swap(fx_rd);
+                        }
+                    }
+                }
+            }
+        }
+        auto est_pwm_from = [&](const std::vector<std::vector<float>>& f_fy,
+                                const std::vector<std::vector<float>>& f_fx) {
+            const float h_hi = float(std::max(0, Hh - 1));
+            const float w_hi = float(std::max(0, Wh - 1));
+            std::vector<float> row_g((size_t)N * (size_t)Hh, 1.0f);
+            std::vector<float> row_b((size_t)N * (size_t)Hh, 0.0f);
+            const int c_step = std::max(1, Wh / 64);
+            std::vector<float> rg_tmp, rb_tmp;
+            rg_tmp.reserve(80);
+            rb_tmp.reserve(80);
+            for (int n = 1; n < N; ++n) {
+                if (f_fy[(size_t)n].empty() || f_fx[(size_t)n].empty()) continue;
+                const float sat_lim_h = 0.86f * pwm_sat[(size_t)n];
+                for (int rh = 0; rh < Hh; ++rh) {
+                    rg_tmp.clear();
+                    for (int ch = 1; ch < Wh - 1; ch += c_step) {
+                        float yh = clamp_f(float(rh), 0.0f, h_hi);
+                        float xh = clamp_f(float(ch), 0.0f, w_hi);
+                        for (int it = 0; it < 2; ++it) {
+                            const float dy_h = bilerp_clamped(f_fy[(size_t)n].data(), Hh, Wh, yh, xh);
+                            const float dx_h = bilerp_clamped(f_fx[(size_t)n].data(), Hh, Wh, yh, xh);
+                            yh = clamp_f(float(rh) - dy_h, 0.0f, h_hi);
+                            xh = clamp_f(float(ch) - dx_h, 0.0f, w_hi);
+                        }
+                        const float gn = g_halfs[(size_t)n][(size_t)rh * Wh + ch];
+                        const float g0 = bilerp_clamped(g_halfs[0].data(), Hh, Wh, yh, xh);
+                        if (std::isfinite(gn) && std::isfinite(g0) &&
+                            gn >= 0.012f && gn < sat_lim_h && g0 >= 0.012f && g0 < 0.86f * pwm_sat[0]) {
+                            rg_tmp.push_back(gn / g0);
+                        }
+                    }
+                    float rg_v = 1.0f;
+                    if (rg_tmp.size() >= 8u) {
+                        rg_v = clamp_f(quick_percentile(rg_tmp, 0.50f), 0.72f, 1.38f);
+                        rb_tmp.clear();
+                        for (int ch = 1; ch < Wh - 1; ch += c_step) {
+                            float yh = clamp_f(float(rh), 0.0f, h_hi);
+                            float xh = clamp_f(float(ch), 0.0f, w_hi);
+                            for (int it = 0; it < 2; ++it) {
+                                const float dy_h = bilerp_clamped(f_fy[(size_t)n].data(), Hh, Wh, yh, xh);
+                                const float dx_h = bilerp_clamped(f_fx[(size_t)n].data(), Hh, Wh, yh, xh);
+                                yh = clamp_f(float(rh) - dy_h, 0.0f, h_hi);
+                                xh = clamp_f(float(ch) - dx_h, 0.0f, w_hi);
+                            }
+                            const float gn = g_halfs[(size_t)n][(size_t)rh * Wh + ch];
+                            const float g0 = bilerp_clamped(g_halfs[0].data(), Hh, Wh, yh, xh);
+                            if (std::isfinite(gn) && std::isfinite(g0) && gn < sat_lim_h && g0 < 0.86f * pwm_sat[0]) {
+                                rb_tmp.push_back(gn - rg_v * g0);
+                            }
+                        }
+                        if (rb_tmp.size() >= 8u) {
+                            row_b[(size_t)n * (size_t)Hh + (size_t)rh] = clamp_f(quick_percentile(rb_tmp, 0.50f), -0.05f, 0.05f);
+                        }
+                    }
+                    row_g[(size_t)n * (size_t)Hh + (size_t)rh] = rg_v;
+                }
+            }
+            return heraw_core::estimate_multiframe_row_pwm_plan(
+                N, H1, W1, cfa6x6, pwm_noise,
+                [&](int n, int r, int c) noexcept -> float {
+                    return frames_lin[(size_t)n][(size_t)r * (size_t)W1 + (size_t)c];
+                },
+                [&](int n, int r, int c, float& dy1, float& dx1, float& mw_out) noexcept {
+                    mw_out = 1.0f;
+                    if (n <= 0 || f_fy[(size_t)n].empty() || f_fx[(size_t)n].empty()) {
+                        dy1 = 0.0f; dx1 = 0.0f; return;
+                    }
+                    float yh = clamp_f(0.5f * float(r), 0.0f, h_hi);
+                    float xh = clamp_f(0.5f * float(c), 0.0f, w_hi);
+                    for (int it = 0; it < 2; ++it) {
+                        dy1 = 2.0f * bilerp_clamped(f_fy[(size_t)n].data(), Hh, Wh, yh, xh);
+                        dx1 = 2.0f * bilerp_clamped(f_fx[(size_t)n].data(), Hh, Wh, yh, xh);
+                        yh = clamp_f(0.5f * (float(r) - dy1), 0.0f, h_hi);
+                        xh = clamp_f(0.5f * (float(c) - dx1), 0.0f, w_hi);
+                    }
+                    dy1 = 2.0f * bilerp_clamped(f_fy[(size_t)n].data(), Hh, Wh, yh, xh);
+                    dx1 = 2.0f * bilerp_clamped(f_fx[(size_t)n].data(), Hh, Wh, yh, xh);
+                    const int rh = clamp_i(r / 2, 0, std::max(0, Hh - 1));
+                    const int ch = clamp_i(c / 2, 0, std::max(0, Wh - 1));
+                    const float gn = g_halfs[(size_t)n][(size_t)rh * Wh + ch];
+                    const float g0 = bilerp_clamped(g_halfs[0].data(), Hh, Wh, yh, xh);
+                    const float gy_p = bilerp_clamped(g_halfs[0].data(), Hh, Wh, clamp_f(yh + 0.5f, 0.0f, h_hi), xh);
+                    const float gy_m = bilerp_clamped(g_halfs[0].data(), Hh, Wh, clamp_f(yh - 0.5f, 0.0f, h_hi), xh);
+                    const float gx_p = bilerp_clamped(g_halfs[0].data(), Hh, Wh, yh, clamp_f(xh + 0.5f, 0.0f, w_hi));
+                    const float gx_m = bilerp_clamped(g_halfs[0].data(), Hh, Wh, yh, clamp_f(xh - 0.5f, 0.0f, w_hi));
+                    const float grad_span = std::hypot(gy_p - gy_m, gx_p - gx_m);
+                    const float rg_v = row_g[(size_t)n * (size_t)Hh + (size_t)rh];
+                    const float rb_v = row_b[(size_t)n * (size_t)Hh + (size_t)rh];
+                    const float res = std::fabs(gn - (rg_v * g0 + rb_v));
+                    const float sig_g0 = std::max(0.0f, g0);
+                    const float var_pair = 0.5f * ((float)pg_sig0_sq * (1.0f + rg_v * rg_v) +
+                                                   (float)pg_gain * sig_g0 * (1.0f + rg_v)) +
+                                           0.25f * grad_span * grad_span + 1e-8f;
+                    const float z = res / std::sqrt(var_pair);
+                    mw_out = (z >= 3.5f) ? 0.0f : clamp_f(1.0f - (z / 3.5f) * (z / 3.5f), 0.0f, 1.0f);
+                });
+        };
+        auto rebuild_ghalfs_from_plan = [&](const heraw_core::MultiframeRowPwmPlan* pl) {
+            if (!pl || !pl->active) {
+                for (int n = 0; n < N; ++n) {
+                    fill_half_green_plane(frames_lin[(size_t)n].data(), g_halfs[(size_t)n].data(), nullptr);
+                }
+                return;
+            }
+            std::vector<float> tmp_lin((size_t)H1 * (size_t)W1);
+            for (int n = 0; n < N; ++n) {
+                const float sat_cut = 0.985f * pwm_sat[(size_t)n];
+                parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
+                    for (int r = r0; r < r1; ++r) {
+                        const float* srow = frames_lin[(size_t)n].data() + (size_t)r * W1;
+                        float* drow = tmp_lin.data() + (size_t)r * W1;
+                        const size_t rb = ((size_t)n * (size_t)H1 + (size_t)r) * 3u;
+                        const uint8_t* rcfa = cfa6x6[r % 6];
+                        for (int c = 0; c < W1; ++c) {
+                            const float v = srow[c];
+                            const uint8_t ch = rcfa[c % 6];
+                            drow[c] = (ch < 3u && v < sat_cut) ? ((v - pl->row_bias[rb + ch]) * pl->inv_gain[rb + ch]) : v;
+                        }
+                    }
+                });
+                fill_half_green_plane(tmp_lin.data(), g_halfs[(size_t)n].data(), nullptr);
+            }
+        };
+        auto pwm_plan = est_pwm_from(*cand_fy_p, *cand_fx_p);
+        if (pwm_plan.active) {
+            // Re-align optical flows on PWM-demodulated g_halfs so vertical ZNCC has zero PWM phase tug!
+            rebuild_ghalfs_from_plan(&pwm_plan);
+            sep_gaussian_2d(g_halfs[0].data(), g0_pre.data(), Hh, Wh, pre_sigma, n_threads);
+            if (H1p_ref > 0 && W1p_ref > 0) {
+                std::vector<float> aa_ref((size_t)Hh * Wh);
+                sep_gaussian_2d(g0_pre.data(), aa_ref.data(), Hh, Wh, 0.85f, n_threads);
+                box_downsample_2x(aa_ref.data(), Hh, Wh, g0_r1.data(), n_threads);
+                if (H2p_ref > 0 && W2p_ref > 0) {
+                    aa_ref.resize((size_t)H1p_ref * W1p_ref);
+                    sep_gaussian_2d(g0_r1.data(), aa_ref.data(), H1p_ref, W1p_ref, 0.85f, n_threads);
+                    box_downsample_2x(aa_ref.data(), H1p_ref, W1p_ref, g0_r2.data(), n_threads);
+                }
+            }
+            const float* r1_p = (H1p_ref > 0 && W1p_ref > 0) ? g0_r1.data() : nullptr;
+            const float* r2_p = (H2p_ref > 0 && W2p_ref > 0) ? g0_r2.data() : nullptr;
+            const float* h1_p = ref_h1_half.empty() ? nullptr : ref_h1_half.data();
+            std::vector<float> gi_tmp((size_t)Hh * Wh);
+            CurIntegral l0_ws_tmp;
+            for (int n = 1; n < N; ++n) {
+                sep_gaussian_2d(g_halfs[(size_t)n].data(), gi_tmp.data(), Hh, Wh, pre_sigma, n_threads);
+                double q_re = 0.0;
+                align_frame_pyramid(g0_pre.data(), gi_tmp.data(), Hh, Wh, flows_fy[n], flows_fx[n], q_re, n_threads, true,
+                                    r1_p, r2_p, &l0_ws_tmp, &align_l1_ws, frame_init_scales[n],
+                                    nullptr, nullptr, h1_p, pg_sig0_sq, pg_gain, pre_sigma);
+                if (!stream_s3 && n < (int)gi_pres.size() && gi_pres[n].size() == gi_tmp.size()) {
+                    gi_pres[n] = gi_tmp;
+                }
+            }
+            auto pwm_plan_clean = est_pwm_from(flows_fy, flows_fx);
+            if (pwm_plan_clean.active) pwm_plan = std::move(pwm_plan_clean);
+            const auto flk = heraw_core::apply_multiframe_row_pwm_plan_in_place(
+                frames_lin, pwm_plan, cfa6x6, H1, W1, pwm_noise, core_execution);
+            rebuild_ghalfs_from_plan(nullptr);
+            build_align_pre_half(0, align_sat0, g0_pre.data());
+            if (!stream_s3 && !is_xtrans) {
+                for (int n = 1; n < N; ++n) build_align_pre_half(n, align_sat0, gi_pres[n].data());
+                heraw_s4c::refine_global_rigid_registration(
+                    H1, W1, Hh, Wh, cfa6x6, {cam_wb[0], cam_wb[1], cam_wb[2]}, sig0_1px,
+                    frames_lin, g0_pre.data(), gi_pres, frame_init_scales, flows_fy, flows_fx);
+            }
+            did_pre_deghost_pwm = true;
+            log_err("[Flicker] Demodulated multi-frame row PWM/banding pre-deghosting: %zu updates, max RMS %.6f.\n",
+                flk.changed, flk.rms_update);
+        }
+    }
+    size_t ds_mc_upd = 0;
+    if (separate_dataset_alignment && !is_astro && !bracket_exposures) {
+        const auto& ds_align_frames = (!dataset_raw_pure.empty() && !dataset_raw_pure[0].empty()) ? dataset_raw_pure : frames_lin;
+        heraw_motion_surface::estimate_g2_pg_noise(ds_align_frames[0].data(), H1, W1, cfa6x6, ds_pg_sig0_sq, ds_pg_gain);
+        const size_t nh_ds = (size_t)Hh * (size_t)Wh;
+        std::vector<std::vector<float>> ds_g2_guides((size_t)N);
+        for (int n = 0; n < N; ++n) {
+            ds_g2_guides[(size_t)n] = heraw_motion_surface::extract_g2_guide(ds_align_frames[(size_t)n].data(), H1, W1, cfa6x6, 0.85f);
+        }
+        std::vector<float> ds_g0_r1((size_t)std::max(1, H1p_ref * W1p_ref), 0.0f);
+        std::vector<float> ds_g0_r2((size_t)std::max(1, H2p_ref * W2p_ref), 0.0f);
+        if (H1p_ref > 0 && W1p_ref > 0) {
+            std::vector<float> aa_ds(nh_ds);
+            sep_gaussian_2d(ds_g2_guides[0].data(), aa_ds.data(), Hh, Wh, 0.85f, n_threads);
+            box_downsample_2x(aa_ds.data(), Hh, Wh, ds_g0_r1.data(), n_threads);
+            if (H2p_ref > 0 && W2p_ref > 0) {
+                aa_ds.resize((size_t)H1p_ref * (size_t)W1p_ref);
+                sep_gaussian_2d(ds_g0_r1.data(), aa_ds.data(), H1p_ref, W1p_ref, 0.85f, n_threads);
+                box_downsample_2x(aa_ds.data(), H1p_ref, W1p_ref, ds_g0_r2.data(), n_threads);
+            }
+        }
+        const float* ds_r1_p = (H1p_ref > 0 && W1p_ref > 0) ? ds_g0_r1.data() : nullptr;
+        const float* ds_r2_p = (H2p_ref > 0 && W2p_ref > 0) ? ds_g0_r2.data() : nullptr;
+
+        ds_flows_fy.assign((size_t)N, std::vector<float>(nh_ds, 0.0f));
+        ds_flows_fx.assign((size_t)N, std::vector<float>(nh_ds, 0.0f));
+        ds_mw_sealed.assign((size_t)N, std::vector<float>(nh_ds, 1.0f));
+        ds_shift_certs.assign((size_t)N, nj_1x::FrameShiftCert{});
+        ds_surface_maps.resize((size_t)N);
+        ds_companion_rescued.assign((size_t)N, 0u);
+
+        std::vector<float> g0_lp(nh_ds), span_raw(nh_ds, 0.0f), span_g2(nh_ds, 0.0f);
+        sep_gaussian_2d(ds_g2_guides[0].data(), g0_lp.data(), Hh, Wh, 2.5f, n_threads);
+        for (int r = 0; r < Hh; ++r) {
+            for (int c = 0; c < Wh; ++c) {
+                float mn = 1e30f, mx = -1e30f;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int yy = clamp_i(r + dy, 0, Hh - 1);
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int xx = clamp_i(c + dx, 0, Wh - 1);
+                        const float v = ds_g2_guides[0][(size_t)yy * (size_t)Wh + (size_t)xx];
+                        mn = std::min(mn, v); mx = std::max(mx, v);
+                    }
+                }
+                span_raw[(size_t)r * (size_t)Wh + (size_t)c] = std::max(0.0f, mx - mn);
+            }
+        }
+        sep_gaussian_2d(span_raw.data(), span_g2.data(), Hh, Wh, 1.4f, n_threads);
+        std::vector<float> grad_lp_sq(nh_ds, 0.0f);
+        for (int r = 0; r < Hh; ++r) {
+            const int rm = std::max(0, r - 1), rp = std::min(Hh - 1, r + 1);
+            for (int c = 0; c < Wh; ++c) {
+                const int cm = std::max(0, c - 1), cp = std::min(Wh - 1, c + 1);
+                const float gx = 0.5f * (g0_lp[(size_t)r * Wh + cp] - g0_lp[(size_t)r * Wh + cm]);
+                const float gy = 0.5f * (g0_lp[(size_t)rp * Wh + c] - g0_lp[(size_t)rm * Wh + c]);
+                grad_lp_sq[(size_t)r * Wh + c] = gx * gx + gy * gy;
+            }
+        }
+
+        const int ir0 = (cfg.has_crop_box && crop_req_h_1x > 0) ? clamp_i(crop_req_core_y0_1x / 2, 0, Hh - 1) : std::min(4, Hh / 4);
+        const int ir1 = (cfg.has_crop_box && crop_req_h_1x > 0) ? clamp_i((crop_req_core_y0_1x + crop_req_h_1x) / 2, ir0 + 1, Hh) : std::max(ir0 + 1, Hh - std::min(4, Hh / 4));
+        const int ic0 = (cfg.has_crop_box && crop_req_w_1x > 0) ? clamp_i(crop_req_core_x0_1x / 2, 0, Wh - 1) : std::min(4, Wh / 4);
+        const int ic1 = (cfg.has_crop_box && crop_req_w_1x > 0) ? clamp_i((crop_req_core_x0_1x + crop_req_w_1x) / 2, ic0 + 1, Wh) : std::max(ic0 + 1, Wh - std::min(4, Wh / 4));
+
+        CurIntegral ds_l0_ws, ds_l1_ws;
+        std::vector<float> gn_warp(nh_ds), gn_lp(nh_ds), z2_fine_raw(nh_ds), z2_fine(nh_ds);
+        size_t crop_amb_cnt = 0;
+        for (size_t k = 1; k < crop_track_ambiguous.size(); ++k) crop_amb_cnt += (crop_track_ambiguous[k] != 0u);
+        if (N >= 2 && crop_amb_cnt * 3u >= (size_t)std::max(1, N - 1)) ds_periodic_ambiguous = true;
+
+        for (int n = 1; n < N; ++n) {
+            double q_ds = 0.0;
+            align_frame_pyramid(
+                ds_g2_guides[0].data(), ds_g2_guides[(size_t)n].data(), Hh, Wh,
+                ds_flows_fy[(size_t)n], ds_flows_fx[(size_t)n], q_ds, n_threads, true,
+                ds_r1_p, ds_r2_p, &ds_l0_ws, &ds_l1_ws, frame_init_scales[n],
+                nullptr, nullptr, nullptr, ds_pg_sig0_sq, ds_pg_gain, 0.85f);
+            if (std::abs(frame_init_scales[n] - 1.0) < 0.0025 &&
+                nj_rigid::confirm(ds_g2_guides[0].data(), ds_g2_guides[(size_t)n].data(), Hh, Wh,
+                                  ds_flows_fy[(size_t)n], ds_flows_fx[(size_t)n], true)) {
+                ds_shift_certs[(size_t)n].subpixel_rigid_updated = true;
+                ds_shift_certs[(size_t)n].dy = 2.0f * ds_flows_fy[(size_t)n][nh_ds / 2u];
+                ds_shift_certs[(size_t)n].dx = 2.0f * ds_flows_fx[(size_t)n][nh_ds / 2u];
+            }
+
+            for (int r = 0; r < Hh; ++r) {
+                for (int c = 0; c < Wh; ++c) {
+                    const size_t i = (size_t)r * Wh + c;
+                    const float yw = (float)r + ds_flows_fy[(size_t)n][i];
+                    const float xw = (float)c + ds_flows_fx[(size_t)n][i];
+                    gn_warp[i] = bilerp_clamped(ds_g2_guides[(size_t)n].data(), Hh, Wh, yw, xw);
+                    const float g0 = ds_g2_guides[0][i];
+                    const float df = std::max(0.0f, std::fabs(gn_warp[i] - g0) - 0.65f * span_g2[i]);
+                    const float vf = 2.0f * (float)(ds_pg_sig0_sq + ds_pg_gain * std::max(0.0f, g0)) + 1e-7f;
+                    z2_fine_raw[i] = std::min((df * df) / vf, 64.0f);
+                }
+            }
+            sep_gaussian_2d(gn_warp.data(), gn_lp.data(), Hh, Wh, 2.5f, n_threads);
+            sep_gaussian_2d(z2_fine_raw.data(), z2_fine.data(), Hh, Wh, 2.0f, n_threads);
+
+            for (int r = 0; r < Hh; ++r) {
+                for (int c = 0; c < Wh; ++c) {
+                    const size_t i = (size_t)r * Wh + c;
+                    const float yw = (float)r + ds_flows_fy[(size_t)n][i];
+                    const float xw = (float)c + ds_flows_fx[(size_t)n][i];
+                    if (yw < 0.0f || yw > (float)(Hh - 1) || xw < 0.0f || xw > (float)(Wh - 1)) {
+                        ds_mw_sealed[(size_t)n][i] = 0.0f;
+                        continue;
+                    }
+                    const float v_lp = 0.08f * (float)(ds_pg_sig0_sq + ds_pg_gain * std::max(0.0f, g0_lp[i])) +
+                                       0.015f * grad_lp_sq[i] + 1e-7f;
+                    const float dlp = gn_lp[i] - g0_lp[i];
+                    const float z2_tot = std::max((dlp * dlp) / v_lp, z2_fine[i]);
+                    ds_mw_sealed[(size_t)n][i] = std::exp(-0.5f * std::max(0.0f, z2_tot - 3.0f) / 4.0f);
+                }
+            }
+
+            double sum_mw = 0.0;
+            size_t low_cnt = 0, tot_in = 0;
+            for (int r = ir0; r < ir1; ++r) {
+                for (int c = ic0; c < ic1; ++c) {
+                    const float w = ds_mw_sealed[(size_t)n][(size_t)r * Wh + c];
+                    sum_mw += w;
+                    if (w < 0.25f) ++low_cnt;
+                    ++tot_in;
+                }
+            }
+            const float mean_mw = tot_in ? (float)(sum_mw / (double)tot_in) : 1.0f;
+            const float low_frac = tot_in ? ((float)low_cnt / (float)tot_in) : 0.0f;
+            if ((mean_mw < 0.70f || low_frac > 0.05f) && Hh >= 24 && Wh >= 24) {
+                ds_surface_maps[(size_t)n] = heraw_motion_surface::bidirectional_g2(
+                    ds_g2_guides[(size_t)n].data(), ds_g2_guides[0].data(), Hh, Wh, false);
+                ds_companion_rescued[(size_t)n] = 1u;
+                ds_any_rescued = true;
+                for (size_t i = 0; i < nh_ds; ++i) {
+                    if (ds_surface_maps[(size_t)n].anc_wt[i] > ds_mw_sealed[(size_t)n][i]) {
+                        ds_flows_fy[(size_t)n][i] = ds_surface_maps[(size_t)n].anc_fy[i];
+                        ds_flows_fx[(size_t)n][i] = ds_surface_maps[(size_t)n].anc_fx[i];
+                        ds_mw_sealed[(size_t)n][i] = ds_surface_maps[(size_t)n].anc_wt[i];
+                    }
+                }
+            }
+            ++ds_mc_upd;
+        }
+
+        if (!ds_periodic_ambiguous && N >= 2 && (ir1 - ir0) >= 40 && (ic1 - ic0) >= 40) {
+            const int rh = ir1 - ir0, rw = ic1 - ic0;
+            auto crop_roi_g2 = [&](int fidx) {
+                std::vector<float> sub((size_t)rh * (size_t)rw);
+                for (int r = 0; r < rh; ++r) {
+                    std::copy_n(ds_g2_guides[(size_t)fidx].data() + (size_t)(ir0 + r) * Wh + ic0,
+                                (size_t)rw, sub.data() + (size_t)r * rw);
+                }
+                return sub;
+            };
+            const auto rg0 = crop_roi_g2(0);
+            const auto rg1 = crop_roi_g2(1);
+            if (heraw_motion_surface::detect_periodic_weave_g2(rg0.data(), rg1.data(), rh, rw)) {
+                ds_periodic_ambiguous = true;
+            } else if (N >= 4) {
+                const auto rgm = crop_roi_g2(N / 2);
+                if (heraw_motion_surface::detect_periodic_weave_g2(rg0.data(), rgm.data(), rh, rw)) {
+                    ds_periodic_ambiguous = true;
+                }
+            }
+        }
+        if (ds_mc_upd > 0) {
+            log_err("[W12-Align] Frozen lowpass G2-only alignment on %zu companion(s) (rescued=%d, periodic=%d).\n",
+                ds_mc_upd, int(ds_any_rescued), int(ds_periodic_ambiguous));
+        }
+    }
+    if (photo_1x_req && !is_astro && !bracket_exposures) {
+        const size_t mc_upd = nj_1x::confirm_integer_or_colour_burst(
+            frames_lin, H1, W1, cfa6x6, pg_sig0_sq, pg_gain, flows_fy, flows_fx,
+            dataset_only, &burst_shift_certs);
+        if (mc_upd > 0) {
+            log_err("[1x-Align] Multi-channel / integer-PixelShift confirmed on %zu companion frame(s).\n", mc_upd);
+        }
+    }
+    if (bracket_exposures && N >= 2) {
+        // Re-estimate exact aligned exposure gains BEFORE Stage 3 deghosting so unaligned pre-pass bias never triggers false motion
+        for (int n = 0; n < N; ++n) {
+            const float inv_init = 1.0f / std::max(1e-6f, exposure_stats.gains[n]);
+            if (std::fabs(inv_init - 1.0f) > 1e-6f) {
+                for (float& v : frames_lin[n]) v *= inv_init;
+                for (float& v : g_halfs[n]) v *= inv_init;
+            }
+        }
+        core_noise.frame_read_variances = nullptr;
+        core_noise.frame_shot_coefficients = nullptr;
+        core_noise.frame_saturation_levels = nullptr;
+        exposure_stats = heraw_core::exposure_normalize(frames_lin, g_halfs, H1, W1, core_noise,
+                                                        flows_fy, flows_fx, {}, core_execution);
+        core_noise.frame_read_variances = exposure_stats.read_variances.data();
+        core_noise.frame_shot_coefficients = exposure_stats.shot_coefficients.data();
+        core_noise.frame_saturation_levels = exposure_stats.saturation_levels.data();
     }
 
     // Continuous 3-channel physical field maps on (Hh x Wh):
@@ -8000,8 +9520,8 @@ static int execute_sr_group(
                             const float iv = std::max(0.0f, ww_acc[i] > 0.0f ? (aw_acc[i] / ww_acc[i]) : ww0[i]);
                             const float qf_1 = wctx.active ? wctx.eval_half_qvar_fine(r, iv) : 0.0f;
                             const float qw_1 = wctx.active ? wctx.eval_half_qvar_wide(r, iv) : 0.0f;
-                            const float sf_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qf_1) * 0.35f + 0.001f;
-                            const float sw_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qw_1) * 0.14f + 0.0006f;
+                            const float sf_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qf_1) * 0.35f + 0.004f * iv + 1e-7f * sc_ref0;
+                            const float sw_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qw_1) * 0.14f + 0.002f * iv + 1e-7f * sc_ref0;
                             const float thr_f = 3.5f * 1.41421356f * sf_1;
                             const float thr_w = 3.5f * 1.41421356f * sw_1;
                             if (wf_acc[i] == 0.0f) {
@@ -8052,8 +9572,8 @@ static int execute_sr_group(
                         const float iv = std::max(0.0f, ww0[i]);
                         const float qf_1 = wctx.active ? wctx.eval_half_qvar_fine(r, iv) : 0.0f;
                         const float qw_1 = wctx.active ? wctx.eval_half_qvar_wide(r, iv) : 0.0f;
-                        const float sf_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qf_1) * 0.35f + 0.001f;
-                        const float sw_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qw_1) * 0.14f + 0.0006f;
+                        const float sf_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qf_1) * 0.35f + 0.004f * iv + 1e-7f;
+                        const float sw_1 = std::sqrt(0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qw_1) * 0.14f + 0.002f * iv + 1e-7f;
 
                         float af = wf0[i], wf = 1.0f;
                         float aw = ww0[i], ww = 1.0f;
@@ -8096,7 +9616,7 @@ static int execute_sr_group(
         const float grad_tol_f = is_astro ? 0.90f : 0.65f;
         // Symmetric dual-frame 1x Nyquist oscillation envelope: prevents 0.5x aliased moire phase inversion
         // from falsely de-ghosting static super-Nyquist gratings while keeping moving-edge sensitivity intact.
-        auto compute_nyq_span_half = [&](int fn, std::vector<float>& out_env, UninitBuf<float>& raw_tmp) {
+        auto compute_nyq_span_half = [&](int fn, std::vector<float>& out_env, UninitBuf<float>& raw_tmp, float s_cap = 1e9f) {
             out_env.resize((size_t)Hh * Wh);
             const float* __restrict f_lin = frames_lin[fn].data();
             parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
@@ -8111,7 +9631,7 @@ static int execute_sr_group(
                             const float* f_row = f_lin + (size_t)yy * W1;
                             for (int xx = x0; xx <= x1; ++xx) {
                                 if (cfa6x6[r6][xx % 6] == 1) {
-                                    const float gv = f_row[xx];
+                                    const float gv = std::min(f_row[xx], s_cap);
                                     g_mn = std::min(g_mn, gv);
                                     g_mx = std::max(g_mx, gv);
                                     ++g_cnt;
@@ -8119,7 +9639,7 @@ static int execute_sr_group(
                             }
                         }
                         const size_t hi = (size_t)r * Wh + c;
-                        const float iv = std::max(0.0f, g_halfs[fn][hi]);
+                        const float iv = std::min(std::max(0.0f, g_halfs[fn][hi]), s_cap);
                         const float nyq_gain_cap = (pg_sig0_sq < 1e-6 && haar_pg_sig0_sq > 10.0 * pg_sig0_sq)
                             ? std::min(0.0020f, (float)pg_gain) : (float)pg_gain;
                         const float sig1 = std::sqrt((float)pg_sig0_sq + nyq_gain_cap * iv);
@@ -8130,61 +9650,126 @@ static int execute_sr_group(
             });
             sep_gaussian_2d(raw_tmp.data(), out_env.data(), Hh, Wh, 1.4f, n_threads);
         };
-        std::vector<float> nyq_env0 = std::move(ref_nyq_span_half), nyq_env_n;
-        if (nyq_env0.size() != (size_t)Hh * Wh) compute_nyq_span_half(0, nyq_env0, warped);
-        float w_frame_sum = 0.0f;
-        std::vector<float> gxs_stream, gys_stream;
-        if (stream_deghost) {
-            gxs_stream.assign((size_t)Hh * Wh, 0.0f);
-            gys_stream.assign((size_t)Hh * Wh, 0.0f);
+        auto build_1x_capped_g_half = [&](int fn, float s_cap, float* dst_half) {
+            const float* __restrict src1 = frames_lin[(size_t)fn].data();
             parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
                 for (int r = r0; r < r1; ++r) {
-                    const int rm = clamp_i(r - 1, 0, Hh - 1), rp = clamp_i(r + 1, 0, Hh - 1);
+                    const float* __restrict row0 = src1 + (size_t)(2 * r) * (size_t)W1;
+                    const float* __restrict row1 = row0 + (size_t)W1;
+                    const int r6_0 = (2 * r) % 6, r6_1 = (2 * r + 1) % 6;
                     for (int c = 0; c < Wh; ++c) {
-                        const int cm = clamp_i(c - 1, 0, Wh - 1), cp = clamp_i(c + 1, 0, Wh - 1);
-                        const size_t i = (size_t)r * Wh + c;
-                        gxs_stream[i] = wf0[(size_t)r * Wh + cp] - wf0[(size_t)r * Wh + cm];
-                        gys_stream[i] = wf0[(size_t)rp * Wh + c] - wf0[(size_t)rm * Wh + c];
+                        float gs = 0.0f;
+                        int gc = 0;
+                        const int c0 = 2 * c, c1 = c0 + 1;
+                        if (cfa6x6[r6_0][c0 % 6] == 1) { gs += std::min(row0[c0], s_cap); ++gc; }
+                        if (cfa6x6[r6_0][c1 % 6] == 1) { gs += std::min(row0[c1], s_cap); ++gc; }
+                        if (cfa6x6[r6_1][c0 % 6] == 1) { gs += std::min(row1[c0], s_cap); ++gc; }
+                        if (cfa6x6[r6_1][c1 % 6] == 1) { gs += std::min(row1[c1], s_cap); ++gc; }
+                        const size_t hi = (size_t)r * (size_t)Wh + (size_t)c;
+                        dst_half[hi] = (gc > 0) ? (gs / (float)gc) : std::min(g_halfs[fn][hi], s_cap);
                     }
                 }
             });
-        }
+        };
+        std::vector<float> nyq_env0 = std::move(ref_nyq_span_half), nyq_env_n, aeb_nyq0;
+        if (nyq_env0.size() != (size_t)Hh * Wh) compute_nyq_span_half(0, nyq_env0, warped);
+        float w_frame_sum = 0.0f;
+        std::vector<float> frame_w_base((size_t)N, 0.0f);
+        std::vector<uint8_t> s3_flow_modified((size_t)N, 0u);
+        std::vector<float> gxs_stream, gys_stream;
         {
             UninitBuf<float> bad((size_t)Hh * Wh), bad_clean((size_t)Hh * Wh), bad_closed((size_t)Hh * Wh), bad_blur((size_t)Hh * Wh);
+            std::vector<float> aeb_f0, aeb_w0, aeb_fn, aeb_wn, aeb_gf, aeb_gw;
             for (int n = 1; n < N; ++n) {
                 if (stream_deghost) warp_frame_scales(n, wg_fn.data(), wg_wn.data(), warped);
-                compute_nyq_span_half(n, nyq_env_n, warped);
+                const float sat_n = sat_limit_n(n);
+                if (bracket_exposures) {
+                    const float s_0n = 0.90f * std::min(sat_0, sat_n);
+                    compute_nyq_span_half(0, aeb_nyq0, warped, s_0n);
+                    compute_nyq_span_half(n, nyq_env_n, warped, s_0n);
+                } else {
+                    compute_nyq_span_half(n, nyq_env_n, warped);
+                }
                 const float* cur_wf = stream_deghost ? wg_fn.data() : wg_fine_v[n].data();
                 const float* cur_ww = stream_deghost ? wg_wn.data() : wg_wide_v[n].data();
-                double s_ratio = sharp_scores[n] / std::max(1e-12, med_sharp);
-                float w_frame = (s_ratio < 0.97) ? clamp_f((float)std::pow(s_ratio, 4.0), 0.30f, 1.0f) : 1.0f;
+                double s_ratio = bracket_exposures ? 1.0 : (sharp_scores[n] / std::max(1e-12, med_sharp));
+                float w_frame = resident_is_dup_exposure[(size_t)n]
+                    ? 0.0f
+                    : ((s_ratio < 0.97) ? clamp_f((float)std::pow(s_ratio, 4.0), 0.30f, 1.0f) : 1.0f);
+                frame_w_base[(size_t)n] = w_frame;
                 w_frame_sum += w_frame;
-                const float sat_n = sat_limit_n(n);
+                if (bracket_exposures) {
+                    const size_t nh = (size_t)Hh * Wh;
+                    const float s_0n = 0.90f * std::min(sat_0, sat_n);
+                    UninitBuf<float> cap0(nh), capn(nh), capn_w(nh);
+                    build_1x_capped_g_half(0, s_0n, cap0.data());
+                    build_1x_capped_g_half(n, s_0n, capn.data());
+                    parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
+                        for (int r = r0; r < r1; ++r)
+                            for (int c = 0; c < Wh; ++c) {
+                                const size_t idx = (size_t)r * Wh + c;
+                                capn_w[idx] = bilerp_clamped(capn.data(), Hh, Wh, (float)r + flows_fy[n][idx], (float)c + flows_fx[n][idx]);
+                            }
+                    });
+                    aeb_f0.resize(nh); aeb_w0.resize(nh);
+                    aeb_fn.resize(nh); aeb_wn.resize(nh);
+                    aeb_gf.resize(nh); aeb_gw.resize(nh);
+                    sep_gaussian_2d(cap0.data(), aeb_f0.data(), Hh, Wh, 1.4f, n_threads);
+                    sep_gaussian_2d(cap0.data(), aeb_w0.data(), Hh, Wh, 4.0f, n_threads);
+                    sep_gaussian_2d(capn_w.data(), aeb_fn.data(), Hh, Wh, 1.4f, n_threads);
+                    sep_gaussian_2d(capn_w.data(), aeb_wn.data(), Hh, Wh, 4.0f, n_threads);
+                    parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
+                        for (int r = r0; r < r1; ++r) {
+                            const int rm = clamp_i(r - 1, 0, Hh - 1), rp = clamp_i(r + 1, 0, Hh - 1);
+                            for (int c = 0; c < Wh; ++c) {
+                                const int cm = clamp_i(c - 1, 0, Wh - 1), cp = clamp_i(c + 1, 0, Wh - 1);
+                                const size_t idx = (size_t)r * Wh + c;
+                                aeb_gf[idx] = 0.5f * std::hypot(aeb_f0[(size_t)r * Wh + cp] - aeb_f0[(size_t)r * Wh + cm],
+                                                                aeb_f0[(size_t)rp * Wh + c] - aeb_f0[(size_t)rm * Wh + c]);
+                                aeb_gw[idx] = 0.5f * std::hypot(aeb_w0[(size_t)r * Wh + cp] - aeb_w0[(size_t)r * Wh + cm],
+                                                                aeb_w0[(size_t)rp * Wh + c] - aeb_w0[(size_t)rm * Wh + c]);
+                            }
+                        }
+                    });
+                }
 
                 parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
                     for (int r = r0; r < r1; ++r) {
                         for (int c = 0; c < Wh; ++c) {
                             size_t i = (size_t)r * Wh + c;
+                            if (bracket_exposures) {
+                                const float iv = std::max(0.0f, aeb_w0[i]);
+                                const float g_e = (n < (int)exposure_stats.gains.size()) ? exposure_stats.gains[(size_t)n] : 1.0f;
+                                const float base_v0 = 0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv);
+                                const float base_vn = 0.5f * ((float)pg_sig0_sq * g_e * g_e + (float)pg_gain * g_e * iv);
+                                const float eff_v = (base_vn + base_v0) / 1.125f;
+                                const float sf = (wctx.active ? std::sqrt(eff_v + wctx.eval_half_qvar_fine(r, iv)) : std::sqrt(eff_v)) * 0.32f + 0.0045f * iv + 1e-7f * sc_ref0;
+                                const float sw = (wctx.active ? std::sqrt(eff_v + wctx.eval_half_qvar_wide(r, iv)) : std::sqrt(eff_v)) * 0.13f + 0.0025f * iv + 1e-7f * sc_ref0;
+                                const float nyq_w = bilerp_clamped(nyq_env_n.data(), Hh, Wh, (float)r + flows_fy[n][i], (float)c + flows_fx[n][i]);
+                                const float nyq_both = std::max(0.0f, std::min(aeb_nyq0[i], nyq_w) - 1.4f * aeb_gf[i]);
+                                const float zf = (std::fabs(aeb_fn[i] - aeb_f0[i]) - grad_tol_f * aeb_gf[i] - 0.80f * nyq_both) / sf;
+                                const float zw = (std::fabs(aeb_wn[i] - aeb_w0[i]) - 0.55f * aeb_gw[i] - 0.38f * nyq_both) / sw;
+                                bad[i] = (zf > zf_lim || zw > zw_lim) ? 1.0f : 0.0f;
+                                continue;
+                            }
                             float iv = std::max(0.0f, ref_w[i]);
                             float base_v = 0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv);
                             float sf = ((wctx.active
                                 ? std::sqrt(base_v + wctx.eval_half_qvar_fine(r, iv))
-                                : std::sqrt(base_v)) * 0.32f + 0.0012f)
+                                : std::sqrt(base_v)) * 0.32f + 0.0045f * iv + 1e-7f * sc_ref0)
                                 * std::sqrt((1.0f + 1.0f / std::max(1.0f, wf_acc[i])) / 1.125f);
                             float sw = ((wctx.active
                                 ? std::sqrt(base_v + wctx.eval_half_qvar_wide(r, iv))
-                                : std::sqrt(base_v)) * 0.13f + 0.0007f)
+                                : std::sqrt(base_v)) * 0.13f + 0.0025f * iv + 1e-7f * sc_ref0)
                                 * std::sqrt((1.0f + 1.0f / std::max(1.0f, ww_acc[i])) / 1.125f);
-                            if (bracket_exposures &&
-                                ((cur_wf[i] >= 0.78f * sat_n && cur_wf[i] <= ref_f[i] + 2.0f * sf) ||
-                                 (wf0[i] >= 0.78f * sat_0 && cur_wf[i] < 0.78f * sat_n && cur_wf[i] >= 0.70f * sat_0))) {
-                                bad[i] = 0.0f;
-                                continue;
-                            }
                             const float nyq_w = bilerp_clamped(nyq_env_n.data(), Hh, Wh, (float)r + flows_fy[n][i], (float)c + flows_fx[n][i]);
                             const float nyq_both = std::max(0.0f, std::min(nyq_env0[i], nyq_w) - 1.4f * grad_f[i]);
-                            float zf = (std::fabs(cur_wf[i] - ref_f[i]) - grad_tol_f * grad_f[i] - 0.80f * nyq_both) / sf;
-                            float zw = (std::fabs(cur_ww[i] - ref_w[i]) - 0.55f * grad_w[i] - 0.38f * nyq_both) / sw;
+                            const float df = cur_wf[i] - ref_f[i], dw = cur_ww[i] - ref_w[i];
+                            const float tf = grad_tol_f * grad_f[i], tw = 0.55f * grad_w[i];
+                            const float rf = any_ext_float_burst ? extended_motion_residual(df, tf, wf0, cur_wf, Hh, Wh, r, c) : std::fabs(df) - tf;
+                            const float rw = any_ext_float_burst ? extended_motion_residual(dw, tw, ww0, cur_ww, Hh, Wh, r, c) : std::fabs(dw) - tw;
+                            const float zf = (rf - 0.80f * nyq_both) / sf;
+                            const float zw = (rw - 0.38f * nyq_both) / sw;
                             bad[i] = (zf > zf_lim || zw > zw_lim) ? 1.0f : 0.0f;
                         }
                     }
@@ -8208,14 +9793,15 @@ static int execute_sr_group(
                     const float* __restrict bb = bad_blur.data();
                     for (size_t i = (size_t)r0 * Wh; i < (size_t)r1 * Wh; ++i) {
                         float m = clamp_f(1.0f - 2.2f * bb[i], 0.0f, 1.0f);
-                        mwa[i] = m;
-                        if ((n==ev0 || n==ev1) && !plateau_evidence.empty() && plateau_evidence[i] && bad[i]==0.f)
+                        mwa[i] = resident_is_dup_exposure[(size_t)n] ? 0.0f : m;
+                        if (!resident_is_dup_exposure[(size_t)n] &&
+                            (n==ev0 || n==ev1) && !plateau_evidence.empty() && plateau_evidence[i] && bad[i]==0.f)
                             m=1.f;
                         mwh[i] = w_frame * m;
                     }
                 });
 
-                if (!is_astro) {
+                if (!is_astro && !bracket_exposures) {
                     const float* gi_p = stream_s3 ? ([&]() {
                         if (gi_cur_s3.size() != (size_t)Hh * Wh) gi_cur_s3.resize((size_t)Hh * Wh);
                         sep_gaussian_2d(g_halfs[n].data(), gi_cur_s3.data(), Hh, Wh, pre_sigma, n_threads);
@@ -8236,23 +9822,8 @@ static int execute_sr_group(
                             flows_fy[n], flows_fx[n], mw_half[n], n_threads, &mw_align[n], sat_p, &wctx,
                             ref_h1_half.empty() ? nullptr : ref_h1_half.data()
                         );
+                        s3_flow_modified[(size_t)n] = 1u;
                     }
-                }
-                if (stream_deghost) {
-                    parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
-                        for (int r = r0; r < r1; ++r) {
-                            const int rm = clamp_i(r - 1, 0, Hh - 1), rp = clamp_i(r + 1, 0, Hh - 1);
-                            for (int c = 0; c < Wh; ++c) {
-                                const int cm = clamp_i(c - 1, 0, Wh - 1), cp = clamp_i(c + 1, 0, Wh - 1);
-                                const size_t i = (size_t)r * Wh + c;
-                                const float w = mw_half[n][i];
-                                if (w > 0.1f) {
-                                    gxs_stream[i] += w * (cur_wf[(size_t)r * Wh + cp] - cur_wf[(size_t)r * Wh + cm]);
-                                    gys_stream[i] += w * (cur_wf[(size_t)rp * Wh + c] - cur_wf[(size_t)rm * Wh + c]);
-                                }
-                            }
-                        }
-                    });
                 }
                 if (!stream_s3) {
                     frame_l0_sats[n].sat1.release();
@@ -8266,6 +9837,44 @@ static int execute_sr_group(
         gi_cur_s3.clear(); gi_cur_s3.shrink_to_fit();
         frame_l0_sats.clear(); frame_l0_sats.shrink_to_fit();
 
+        // Motion-surface local rescue on companions where global/patch rigid registration failed (mean(mw_align) < 0.70)
+        // while keeping high-coverage static bursts (mean(mw_align) >= 0.70, e.g. wiper 20/20) 100% untouched on HQ path!
+        if (reconstruct_any_s3 && cfg.motion_mode == "standard" && !is_xtrans && !is_astro && !bracket_exposures && Hh >= 24 && Wh >= 24) {
+            std::vector<float> s3_anc_g2;
+            size_t s3_rescued_cnt = 0;
+            for (int n = 1; n < N; ++n) {
+                if (resident_is_dup_exposure[(size_t)n]) continue;
+                double smw = 0.0;
+                for (float v : mw_align[n]) smw += v;
+                const float mean_mw = mw_align[n].empty() ? 1.0f : (float)(smw / (double)mw_align[n].size());
+                if (mean_mw >= 0.70f) continue;
+                if (s3_anc_g2.empty()) {
+                    s3_anc_g2 = heraw_motion_surface::extract_g2_guide(frames_lin[0].data(), H1, W1, cfa6x6, 0.85f);
+                }
+                const auto cmp_g2 = heraw_motion_surface::extract_g2_guide(frames_lin[n].data(), H1, W1, cfa6x6, 0.85f);
+                const auto surf = heraw_motion_surface::bidirectional_g2(cmp_g2.data(), s3_anc_g2.data(), Hh, Wh, false);
+                const float w_f_base = frame_w_base[(size_t)n];
+                bool any_px = false;
+                for (size_t i = 0; i < mw_half[n].size(); ++i) {
+                    const float cand_mw = surf.anc_wt[i] * w_f_base;
+                    if (cand_mw > mw_half[n][i] + 0.15f * w_f_base) {
+                        flows_fy[n][i] = surf.anc_fy[i];
+                        flows_fx[n][i] = surf.anc_fx[i];
+                        mw_half[n][i] = cand_mw;
+                        mw_align[n][i] = std::max(mw_align[n][i], surf.anc_wt[i]);
+                        any_px = true;
+                    }
+                }
+                if (any_px) {
+                    s3_flow_modified[(size_t)n] = 1u;
+                    ++s3_rescued_cnt;
+                }
+            }
+            if (s3_rescued_cnt > 0) {
+                log_err("[Stage 3] G2 motion-surface closure rescued %zu low-coverage companion frame(s).\n", s3_rescued_cnt);
+            }
+        }
+
         // Anchor focal-plane fidelity gate (standard + anchor mode):
         // Compare 2x2 Walsh-Hadamard Plancherel contrast envelopes across all 4 Bayer sublattices
         // (each high-passed by the identical half-grid sigma=2.0 Gaussian so flat chroma DC cancels),
@@ -8276,6 +9885,7 @@ static int execute_sr_group(
             !is_astro && !bracket_exposures && N >= 2 && Hh >= 16 && Wh >= 16) {
             const size_t n_h = (size_t)Hh * (size_t)Wh;
             std::vector<float> dog_a(n_h), dog_intra(is_xtrans ? 0u : n_h), dog_b(is_xtrans ? n_h : 0u);
+            std::vector<float> mid0(n_h), mid_n(n_h);
             std::vector<float> env0(n_h), env_n(n_h), intra0(is_xtrans ? 0u : n_h), intra_n(is_xtrans ? 0u : n_h);
             float w_p[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             float wb_m1 = 1.0f, wb_m2 = 1.0f;
@@ -8307,7 +9917,10 @@ static int execute_sr_group(
                 is_xtrans ? 0u : (size_t)max_nt,
                 std::vector<float>(is_xtrans ? 0u : (size_t)(TILE_Y + 2 * RAD_LP) * (size_t)TILE_X * 4u));
 
-            auto build_dog_env = [&](int fn, std::vector<float>& dst_env, std::vector<float>& dst_intra) {
+            bool has_ext_flt_dog = false;
+            for (uint8_t ef : frame_is_ext_float) if (ef) has_ext_flt_dog = true;
+            auto build_dog_env = [&](int fn, std::vector<float>& dst_mid, std::vector<float>& dst_env, std::vector<float>& dst_intra) {
+                constexpr float kEnvHalfSigma = 2.82842712f;
                 if (is_xtrans) {
                     const float* src_h = g_halfs[(size_t)fn].data();
                     sep_gaussian_2d(src_h, dog_b.data(), Hh, Wh, 2.0f, n_threads);
@@ -8317,7 +9930,12 @@ static int execute_sr_group(
                             dog_a[i] = dh * dh;
                         }
                     });
-                    sep_gaussian_2d(dog_a.data(), dst_env.data(), Hh, Wh, 4.0f, n_threads);
+                    if (has_ext_flt_dog) {
+                        sep_gaussian_2d(dog_a.data(), dst_mid.data(), Hh, Wh, kEnvHalfSigma, n_threads);
+                        sep_gaussian_2d(dst_mid.data(), dst_env.data(), Hh, Wh, kEnvHalfSigma, n_threads);
+                    } else {
+                        sep_gaussian_2d(dog_a.data(), dst_env.data(), Hh, Wh, 4.0f, n_threads);
+                    }
                 } else {
                     const float* __restrict f1x = frames_lin[(size_t)fn].data();
                     parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int tid) {
@@ -8423,14 +10041,21 @@ static int execute_sr_group(
                             }
                         }
                     }, TILE_Y);
-                    sep_gaussian_2d(dog_a.data(), dst_env.data(), Hh, Wh, 4.0f, n_threads);
-                    sep_gaussian_2d(dog_intra.data(), dst_intra.data(), Hh, Wh, 4.0f, n_threads);
+                    if (has_ext_flt_dog) {
+                        sep_gaussian_2d(dog_a.data(), dst_mid.data(), Hh, Wh, kEnvHalfSigma, n_threads);
+                        sep_gaussian_2d(dst_mid.data(), dst_env.data(), Hh, Wh, kEnvHalfSigma, n_threads);
+                        sep_gaussian_2d(dog_intra.data(), dog_a.data(), Hh, Wh, kEnvHalfSigma, n_threads);
+                        sep_gaussian_2d(dog_a.data(), dst_intra.data(), Hh, Wh, kEnvHalfSigma, n_threads);
+                    } else {
+                        sep_gaussian_2d(dog_a.data(), dst_env.data(), Hh, Wh, 4.0f, n_threads);
+                        sep_gaussian_2d(dog_intra.data(), dst_intra.data(), Hh, Wh, 4.0f, n_threads);
+                    }
                 }
             };
-            build_dog_env(0, env0, intra0);
+            build_dog_env(0, mid0, env0, intra0);
             std::vector<float> mwa_pre(n_h);
             for (int n = 1; n < N; ++n) {
-                build_dog_env(n, env_n, intra_n);
+                build_dog_env(n, mid_n, env_n, intra_n);
                 std::copy_n(mw_align[n].data(), n_h, mwa_pre.data());
                 const float* __restrict fy_n = flows_fy[n].data();
                 const float* __restrict fx_n = flows_fx[n].data();
@@ -8457,16 +10082,22 @@ static int execute_sr_group(
                             const float iv = std::max(0.0f, ref_w[i]);
                             const float qv = wctx.active ? wctx.eval_half_qvar(r, iv) : 0.0f;
                             const float v_cell = is_xtrans
-                                ? (0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv) + qv)
+                                ? (g_cell_kappa.kappa_ref(r, c) * ((float)pg_sig0_sq + (float)pg_gain * iv) + qv)
                                 : (wb_m2 * (float)pg_sig0_sq + wb_m1 * (float)pg_gain * iv + 2.0f * qv);
                             const float n_bias = 0.936f * v_cell;
                             const float wy = (float)r + fy0;
                             const float wx = (float)c + fx0;
+                            if (has_ext_flt_dog && !(wy >= 0.0f && wy <= (float)(Hh - 1) && wx >= 0.0f && wx <= (float)(Wh - 1))) continue;
                             const float e0 = std::max(0.0f, env0[i] - n_bias);
                             const float en = std::max(0.0f, bilerp_clamped(env_n.data(), Hh, Wh, wy, wx) - n_bias);
                             const float e_max = std::max(e0, en);
+                            if (has_ext_flt_dog) {
+                                const float m0 = std::max(0.0f, mid0[i] - n_bias);
+                                const float mn = std::max(0.0f, bilerp_clamped(mid_n.data(), Hh, Wh, wy, wx) - n_bias);
+                                if (std::max(m0, mn) < 0.20f * e_max) continue;
+                            }
                             const float diff_e = std::fabs(en - e0);
-                            const float tau_e = std::max(1e-8f, 2.5f * n_bias + 1.5e-5f);
+                            const float tau_e = std::max(1e-18f, 2.5f * n_bias + 1e-4f * iv * iv + 1e-10f * (float)sc_ref0_sq);
                             float bril_t = 0.0f;
                             if (!is_xtrans) {
                                 const float i_bias = 0.702f * v_cell;
@@ -8494,49 +10125,88 @@ static int execute_sr_group(
         }
 
         // Single-pass 12-bucket symmetric multi-frame temporal-difference broadband noise calibration
-        std::array<std::vector<float>, 12> td_bins;
-        std::array<double, 12> td_isums{};
+        constexpr int TD_GRPS = 9;
+        std::array<std::array<std::vector<float>, 12>, TD_GRPS> td_bins;
+        std::array<std::array<double, 12>, TD_GRPS> td_isums{};
+        std::array<std::array<double, 12>, TD_GRPS> td_a0sums{};
+        std::array<std::array<double, 12>, TD_GRPS> td_a1isums{};
         const bool small_td_crop = ((size_t)Hh * (size_t)Wh < 500000);
         const int td_stride = small_td_crop ? 1 : 4;
-        const float td_grad_lim = small_td_crop ? 0.035f : 0.015f;
+        const float td_grad_base = small_td_crop ? 0.14f : 0.06f;
         const size_t td_min_bin = small_td_crop ? 24 : 64;
         const int n_td_rows = (Hh > 16) ? ((Hh - 9 - 8) / td_stride + 1) : 0;
         const int td_nt = std::max(1, std::min(n_threads, n_td_rows));
-        auto accum_td_site = [&](int r, int c, std::array<std::vector<float>, 12>& bins_dst, std::array<double, 12>& sums_dst) {
+        const float td_bin_eps = 1e-6f * std::max(1e-6f, bin_edges[NBINS] - bin_edges[0]);
+        auto td_ext_ceiling = [&](int k) noexcept -> float {
+            const float b_avg = 0.25f * (frame_blacks_c[(size_t)k][0] + frame_blacks_c[(size_t)k][1] +
+                                         frame_blacks_c[(size_t)k][2] + frame_blacks_c[(size_t)k][3]);
+            return (65500.0f - b_avg) / std::max(1e-6f, frame_whites[(size_t)k] - b_avg);
+        };
+        const float sat0_td = (bracket_exposures && !exposure_stats.saturation_levels.empty())
+            ? (0.82f * exposure_stats.saturation_levels[0])
+            : (0.92f * (frame_is_ext_float[0] ? td_ext_ceiling(0) : (frame_is_float[0] ? 0.985f : 1.0f)));
+        auto accum_td_site = [&](int r, int c,
+                                 std::array<std::array<std::vector<float>, 12>, TD_GRPS>& bins_dst,
+                                 std::array<std::array<double, 12>, TD_GRPS>& sums_dst,
+                                 std::array<std::array<double, 12>, TD_GRPS>& a0_dst,
+                                 std::array<std::array<double, 12>, TD_GRPS>& a1i_dst) {
             const size_t i = (size_t)r * Wh + c;
             const float iv = ref_w[i];
-            const float loc_sig_1px = std::sqrt(std::max(1e-10f, (float)pg_sig0_sq + (float)pg_gain * std::max(0.0f, iv)));
+            const float td_grad_lim = td_grad_base * std::clamp(std::max(0.0f, iv), 1e-4f * sc_ref0, 0.25f * sc_ref0);
+            const float loc_sig_1px = std::sqrt(std::max(1e-16f, (float)pg_sig0_sq + (float)pg_gain * std::max(0.0f, iv)));
             if (grad_f[i] >= std::max(td_grad_lim, 2.5f * loc_sig_1px)) return;
             if (!nyq_env0.empty() && nyq_env0[i] > 2.2f * loc_sig_1px) return;
             // Reject high-frequency oscillatory gratings where smoothed grad_f is small
             const float gh0 = g_halfs[0][i];
+            if (gh0 >= sat0_td) return;
             const float hf_osc = std::fabs(g_halfs[0][i + 1] - gh0) + std::fabs(g_halfs[0][i - 1] - gh0) +
                                  std::fabs(g_halfs[0][i + Wh] - gh0) + std::fabs(g_halfs[0][i - Wh] - gh0);
             if (hf_osc >= std::max(4.0f * td_grad_lim, 6.5f * loc_sig_1px)) return;
             int hit_b = -1;
             for (int b = 0; b < NBINS; ++b) {
-                if (iv >= bin_edges[b] && iv <= bin_edges[b + 1] + 1e-6f) { hit_b = b; break; }
+                if (iv >= bin_edges[b] && iv <= bin_edges[b + 1] + td_bin_eps) { hit_b = b; break; }
             }
             if (hit_b < 0) return;
             const double iv_pos = std::max(0.0f, iv);
             for (int fn = 1; fn < N; ++fn) {
                 if (!(mw_align[fn][i] > 0.85f && mw_half[fn][i] > 0.85f)) continue;
-                const float wn = bilerp_clamped(g_halfs[fn].data(), Hh, Wh, (float)r + flows_fy[fn][i], (float)c + flows_fx[fn][i]);
-                bins_dst[hit_b].push_back(std::fabs(wn - gh0));
-                sums_dst[hit_b] += iv_pos;
+                const float g_fn = (bracket_exposures && fn < (int)exposure_stats.gains.size())
+                    ? std::max(1e-4f, exposure_stats.gains[fn]) : 1.0f;
+                const float satn_td = (bracket_exposures && fn < (int)exposure_stats.saturation_levels.size())
+                    ? (0.82f * exposure_stats.saturation_levels[fn])
+                    : (0.92f * (frame_is_ext_float[(size_t)fn] ? td_ext_ceiling(fn) : (frame_is_float[(size_t)fn] ? 0.985f : 1.0f)));
+                const float dy_h = flows_fy[fn][i], dx_h = flows_fx[fn][i];
+                const float wn = bilerp_clamped(g_halfs[fn].data(), Hh, Wh, (float)r + dy_h, (float)c + dx_h);
+                if (wn >= satn_td) continue;
+                const float f_tot = std::max(0.25f, g_cell_kappa.diff_var_factor(Hh, Wh, r, c, dy_h, dx_h, cfg.noise_row_rho));
+                const float inv_k = 1.0f / std::sqrt(f_tot);
+                const int td_grp = bracket_exposures
+                    ? std::clamp(4 + (int)std::lround(std::log2((double)g_fn) * 2.0), 0, TD_GRPS - 1)
+                    : 4;
+                double a0_s = 1.0, a1_s = 1.0;
+                if (bracket_exposures && std::fabs(g_fn - 1.0f) > 0.05f) {
+                    const double c_n = std::max(0.125, (double)f_tot - 0.5);
+                    a0_s = (0.5 + c_n * (double)g_fn * (double)g_fn) / (double)f_tot;
+                    a1_s = (0.5 + c_n * (double)g_fn) / (double)f_tot;
+                }
+                bins_dst[td_grp][hit_b].push_back(std::fabs(wn - gh0) * inv_k);
+                sums_dst[td_grp][hit_b] += iv_pos;
+                a0_dst[td_grp][hit_b] += a0_s;
+                a1i_dst[td_grp][hit_b] += a1_s * iv_pos;
             }
         };
         if (td_nt <= 1) {
-            for (int b = 0; b < NBINS; ++b) td_bins[b].reserve(((size_t)(Hh / td_stride) * (size_t)(Wh / td_stride) * (size_t)std::max(1, N - 1)) / NBINS + 64);
             for (int r = 8; r + 8 < Hh; r += td_stride) {
                 for (int c = 8; c + 8 < Wh; c += td_stride) {
-                    accum_td_site(r, c, td_bins, td_isums);
+                    accum_td_site(r, c, td_bins, td_isums, td_a0sums, td_a1isums);
                 }
             }
         } else {
             struct alignas(64) TdSlice {
-                std::array<std::vector<float>, 12> bins;
-                std::array<double, 12> sums{};
+                std::array<std::array<std::vector<float>, 12>, TD_GRPS> bins;
+                std::array<std::array<double, 12>, TD_GRPS> sums{};
+                std::array<std::array<double, 12>, TD_GRPS> a0s{};
+                std::array<std::array<double, 12>, TD_GRPS> a1is{};
             };
             std::vector<TdSlice> slices(td_nt);
             const int rows_per_slice = (n_td_rows + td_nt - 1) / td_nt;
@@ -8546,109 +10216,132 @@ static int execute_sr_group(
                     const int ri0 = si * rows_per_slice;
                     const int ri1 = std::min(n_td_rows, ri0 + rows_per_slice);
                     if (ri0 >= ri1) continue;
-                    for (int b = 0; b < NBINS; ++b) sl.bins[b].reserve((size_t)(ri1 - ri0) * (size_t)(Wh / td_stride) * (size_t)std::max(1, N - 1) / NBINS + 32);
                     for (int ri = ri0; ri < ri1; ++ri) {
                         const int r = 8 + td_stride * ri;
                         for (int c = 8; c + 8 < Wh; c += td_stride) {
-                            accum_td_site(r, c, sl.bins, sl.sums);
+                            accum_td_site(r, c, sl.bins, sl.sums, sl.a0s, sl.a1is);
                         }
                     }
                 }
             }, 1);
-            for (int b = 0; b < NBINS; ++b) {
-                size_t tot = 0;
-                for (int si = 0; si < td_nt; ++si) tot += slices[si].bins[b].size();
-                td_bins[b].reserve(tot);
-                for (int si = 0; si < td_nt; ++si) {
-                    td_bins[b].insert(td_bins[b].end(), slices[si].bins[b].begin(), slices[si].bins[b].end());
-                    td_isums[b] += slices[si].sums[b];
+            for (int g = 0; g < TD_GRPS; ++g) {
+                for (int b = 0; b < NBINS; ++b) {
+                    size_t tot = 0;
+                    for (int si = 0; si < td_nt; ++si) tot += slices[si].bins[g][b].size();
+                    if (tot == 0) continue;
+                    td_bins[g][b].reserve(tot);
+                    for (int si = 0; si < td_nt; ++si) {
+                        td_bins[g][b].insert(td_bins[g][b].end(), slices[si].bins[g][b].begin(), slices[si].bins[g][b].end());
+                        td_isums[g][b] += slices[si].sums[g][b];
+                        td_a0sums[g][b] += slices[si].a0s[g][b];
+                        td_a1isums[g][b] += slices[si].a1is[g][b];
+                    }
                 }
             }
         }
-        std::vector<double> t_A, t_y, t_mi;
-        for (int b = 0; b < NBINS; ++b) {
-            if (td_bins[b].size() >= td_min_bin) {
-                float s_td = quick_percentile(td_bins[b], 0.50f) / 0.67448975f;
-                double mean_i = td_isums[b] / (double)td_bins[b].size();
-                double v_1px = 1.25 * (double)s_td * (double)s_td;
-                if (wctx.active) {
-                    v_1px = std::max(1e-8, v_1px - wctx.eval_td_equiv_1px_qvar((float)mean_i));
+        std::vector<double> t_A, t_y, t_mi, t_a0, t_a1i;
+        for (int g = 0; g < TD_GRPS; ++g) {
+            for (int b = 0; b < NBINS; ++b) {
+                if (td_bins[g][b].size() >= td_min_bin) {
+                    const double cnt = (double)td_bins[g][b].size();
+                    float s_td = quick_percentile(td_bins[g][b], 0.50f) / 0.67448975f;
+                    double mean_i = td_isums[g][b] / cnt;
+                    double mean_a0 = std::max(0.25, td_a0sums[g][b] / cnt);
+                    double mean_a1i = std::max(0.0, td_a1isums[g][b] / cnt);
+                    double v_1px = (double)s_td * (double)s_td;
+                    if (wctx.active) {
+                        v_1px = std::max(1e-8, v_1px - mean_a0 * wctx.eval_td_equiv_1px_qvar((float)mean_i));
+                    }
+                    t_A.push_back(mean_a0);
+                    t_A.push_back(mean_a1i);
+                    t_y.push_back(v_1px);
+                    t_mi.push_back(mean_i);
+                    t_a0.push_back(mean_a0);
+                    t_a1i.push_back(mean_a1i);
                 }
-                t_A.push_back(1.0);
-                t_A.push_back(mean_i);
-                t_y.push_back(v_1px);
-                t_mi.push_back(mean_i);
             }
         }
         std::vector<double> t_coef;
         if (t_y.size() >= 3 && solve_least_squares((int)t_y.size(), 2, t_A, t_y, t_coef)) {
-            double min_tmi = t_mi[0], max_tmi = t_mi[0], min_ty = t_y[0], max_ty = t_y[0];
+            double min_tmi = t_mi[0], max_tmi = t_mi[0], min_ty = t_y[0] / t_a0[0], max_ty = t_y[0] / t_a0[0];
             size_t min_ty_idx = 0;
             for (size_t m = 1; m < t_y.size(); ++m) {
                 min_tmi = std::min(min_tmi, t_mi[m]);
                 max_tmi = std::max(max_tmi, t_mi[m]);
-                if (t_y[m] < min_ty) { min_ty = t_y[m]; min_ty_idx = m; }
-                max_ty = std::max(max_ty, t_y[m]);
+                const double y_norm = t_y[m] / t_a0[m];
+                if (y_norm < min_ty) { min_ty = y_norm; min_ty_idx = m; }
+                max_ty = std::max(max_ty, y_norm);
             }
-            const bool slope_valid = ((max_tmi - min_tmi) >= 0.08 && t_coef[1] <= 0.25 &&
+            const double td_span_req = std::max(std::min(0.08, 0.35 * std::max(max_tmi, 1e-12)),
+                                                12.0 * std::sqrt(std::max(1e-16, std::min(min_ty, haar_pg_sig0_sq))));
+            const bool slope_valid = ((max_tmi - min_tmi) >= td_span_req && t_coef[1] <= 0.25 &&
                                       (!wctx.active || max_ty <= 8.0 * min_ty + 1e-5) &&
-                                      t_coef[0] >= -0.20 * max_ty - 1e-5);
-            const bool pos_slope_valid = (slope_valid && t_coef[1] >= 1e-6);
-            double td_gain = std::clamp(0.05 * std::sqrt(std::max(1e-10, min_ty)), 1e-8, 0.015);
+                                      t_coef[0] >= -0.20 * max_ty - 1e-14);
+            const bool pos_slope_valid = (slope_valid && t_coef[1] >= 1e-9);
+            double td_gain = std::clamp(0.05 * std::sqrt(std::max(1e-16, min_ty)), 1e-12, 0.25);
             double td_sig0_sq = min_ty;
             if (pos_slope_valid) {
-                if (t_coef[0] >= 1e-8) {
-                    td_gain = std::max(1e-6, t_coef[1]);
+                if (t_coef[0] >= 1e-16) {
+                    td_gain = std::max(1e-12, t_coef[1]);
                     td_sig0_sq = t_coef[0];
                 } else {
                     double s_ixy = 0.0, s_ixx = 0.0;
                     for (size_t m = 0; m < t_y.size(); ++m) {
-                        s_ixy += t_mi[m] * std::max(0.0, t_y[m] - 1e-8);
-                        s_ixx += t_mi[m] * t_mi[m];
+                        s_ixy += t_a1i[m] * std::max(0.0, t_y[m] - 1e-16 * t_a0[m]);
+                        s_ixx += t_a1i[m] * t_a1i[m];
                     }
-                    td_gain = std::clamp(s_ixy / std::max(1e-12, s_ixx), 1e-6, 0.25);
-                    td_sig0_sq = 1e-8;
+                    td_gain = std::clamp(s_ixy / std::max(1e-18, s_ixx), 1e-12, 0.25);
+                    std::vector<float> res0(t_y.size());
+                    for (size_t m = 0; m < t_y.size(); ++m) {
+                        res0[m] = (float)std::max(1e-16, (t_y[m] - td_gain * t_a1i[m]) / t_a0[m]);
+                    }
+                    td_sig0_sq = std::max(1e-16, (double)quick_percentile(res0, 0.50f));
                 }
             }
             if (!pos_slope_valid) {
                 if (!slope_valid && !wctx.active) {
-                    td_gain = (max_tmi >= 0.06)
-                        ? std::clamp(max_ty / max_tmi, 1e-6, 0.25)
+                    td_gain = (max_tmi >= 1e-12)
+                        ? std::clamp(std::min(pg_gain, 0.20 * min_ty / max_tmi), 1e-12, 0.25)
                         : pg_gain;
                 }
                 std::vector<float> res_ty(t_y.size());
                 double s_int = 0.0;
                 for (size_t m = 0; m < t_y.size(); ++m) {
-                    const double rv = t_y[m] - td_gain * t_mi[m];
+                    const double rv = (t_y[m] - td_gain * t_a1i[m]) / t_a0[m];
                     s_int += rv;
                     res_ty[m] = static_cast<float>(rv);
                 }
                 const double med_res_ty = static_cast<double>(quick_percentile(res_ty, 0.50f));
-                const double anchor_min_ty = std::max(1e-8, min_ty - td_gain * t_mi[min_ty_idx]);
-                td_sig0_sq = std::max(1e-8, slope_valid
+                const double anchor_min_ty = std::max(1e-16, (t_y[min_ty_idx] - td_gain * t_a1i[min_ty_idx]) / t_a0[min_ty_idx]);
+                td_sig0_sq = std::max(1e-16, slope_valid
                     ? std::max(anchor_min_ty * 0.5, med_res_ty)
                     : std::min(min_ty * 1.25, std::max(anchor_min_ty, s_int / double(t_y.size()))));
             } else {
-                td_sig0_sq = std::max(1e-8, td_sig0_sq);
+                td_sig0_sq = std::max(1e-16, td_sig0_sq);
             }
             if (wctx.active) {
                 pg_sig0_sq = std::max(pg_sig0_sq, td_sig0_sq);
                 pg_gain = std::min(0.25, std::max(pg_gain, td_gain));
             } else {
-                pg_sig0_sq = std::clamp(td_sig0_sq, 1e-8, pg_sig0_sq);
-                pg_gain = std::clamp(td_gain, 1e-6, std::min(0.25, pg_gain));
+                pg_sig0_sq = std::min(std::max(1e-10, pg_sig0_sq), std::max(1e-10, td_sig0_sq));
+                pg_gain = std::min(std::max(1e-12, std::min(0.25, pg_gain)), std::max(1e-12, td_gain));
             }
         } else if (!wctx.active) {
             std::vector<float> all_td;
-            double all_isum = 0.0;
-            for (int b = 0; b < NBINS; ++b) {
-                all_td.insert(all_td.end(), td_bins[b].begin(), td_bins[b].end());
-                all_isum += td_isums[b];
+            double all_a0 = 0.0, all_a1i = 0.0;
+            for (int g = 0; g < TD_GRPS; ++g) {
+                for (int b = 0; b < NBINS; ++b) {
+                    all_td.insert(all_td.end(), td_bins[g][b].begin(), td_bins[g][b].end());
+                    all_a0 += td_a0sums[g][b];
+                    all_a1i += td_a1isums[g][b];
+                }
             }
             if (all_td.size() >= 32) {
+                const double cnt = (double)all_td.size();
                 float s_td = quick_percentile(all_td, 0.50f) / 0.67448975f;
-                double v_1px = std::max(1e-8, 1.25 * (double)s_td * (double)s_td - pg_gain * (all_isum / (double)all_td.size()));
-                pg_sig0_sq = std::clamp(v_1px, 1e-8, pg_sig0_sq);
+                const double ma0 = std::max(0.25, all_a0 / cnt);
+                double v_1px = std::max(1e-10, ((double)s_td * (double)s_td - pg_gain * (all_a1i / cnt)) / ma0);
+                pg_sig0_sq = std::min(std::max(1e-10, pg_sig0_sq), v_1px);
             }
         }
 
@@ -8698,6 +10391,45 @@ static int execute_sr_group(
             for (int fn = 1; fn < N; ++fn) sup += std::max(0.0f, mw_half[fn][pi]);
             measured_support_half[pi] = std::clamp(sup, 0.0f, 1.0f);
         }
+        if (stream_deghost) {
+            gxs_stream.assign((size_t)Hh * Wh, 0.0f);
+            gys_stream.assign((size_t)Hh * Wh, 0.0f);
+            parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
+                for (int r = r0; r < r1; ++r) {
+                    const int rm = clamp_i(r - 1, 0, Hh - 1), rp = clamp_i(r + 1, 0, Hh - 1);
+                    for (int c = 0; c < Wh; ++c) {
+                        const int cm = clamp_i(c - 1, 0, Wh - 1), cp = clamp_i(c + 1, 0, Wh - 1);
+                        const size_t i = (size_t)r * Wh + c;
+                        const float w0 = std::max(0.0f, 1.0f - anchor_excl_half[i]);
+                        gxs_stream[i] = w0 * (wf0[(size_t)r * Wh + cp] - wf0[(size_t)r * Wh + cm]);
+                        gys_stream[i] = w0 * (wf0[(size_t)rp * Wh + c] - wf0[(size_t)rm * Wh + c]);
+                    }
+                }
+            });
+            for (int n = 1; n < N; ++n) {
+                warp_frame_scales(n, wg_fn.data(), wg_wn.data(), warped);
+                parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
+                    for (int r = r0; r < r1; ++r) {
+                        const int rm = clamp_i(r - 1, 0, Hh - 1), rp = clamp_i(r + 1, 0, Hh - 1);
+                        for (int c = 0; c < Wh; ++c) {
+                            const int cm = clamp_i(c - 1, 0, Wh - 1), cp = clamp_i(c + 1, 0, Wh - 1);
+                            const size_t i = (size_t)r * Wh + c;
+                            const float w = mw_half[n][i];
+                            if (w > 0.1f) {
+                                gxs_stream[i] += w * (wg_fn[(size_t)r * Wh + cp] - wg_fn[(size_t)r * Wh + cm]);
+                                gys_stream[i] += w * (wg_fn[(size_t)rp * Wh + c] - wg_fn[(size_t)rm * Wh + c]);
+                            }
+                        }
+                    }
+                });
+            }
+        } else {
+            for (int n = 1; n < N; ++n) {
+                if (s3_flow_modified[(size_t)n]) {
+                    warp_frame_scales(n, wg_fine_v[n].data(), wg_wide_v[n].data(), warped);
+                }
+            }
+        }
         // Build field_motion (R), field_phase (G), field_coherence, and wide 160-px anti-cutout field m_wide_half
         parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
             auto round_parity = [](float x) -> int {
@@ -8712,11 +10444,18 @@ static int execute_sr_group(
                     const float w0 = std::max(0.0f, 1.0f - anchor_excl_half[i]);
                     float sum_w = w0, sum_w2 = w0 * w0;
                     float w_nb = 0.0f;
+                    float w_nb_inb = 0.0f, w_frame_sum_i = 0.0f;
                     float q_occ[4] = {w0, 0.0f, 0.0f, 0.0f};
-                    float gxs = stream_deghost ? gxs_stream[i] : (wf0[(size_t)r * Wh + cp] - wf0[(size_t)r * Wh + cm]);
-                    float gys = stream_deghost ? gys_stream[i] : (wf0[(size_t)rp * Wh + c] - wf0[(size_t)rm * Wh + c]);
+                    float gxs = stream_deghost ? gxs_stream[i] : (w0 * (wf0[(size_t)r * Wh + cp] - wf0[(size_t)r * Wh + cm]));
+                    float gys = stream_deghost ? gys_stream[i] : (w0 * (wf0[(size_t)rp * Wh + c] - wf0[(size_t)rm * Wh + c]));
                     for (int n = 1; n < N; ++n) {
                         float w = mw_half[n][i];
+                        const float sy_n = (float)r + flows_fy[n][i];
+                        const float sx_n = (float)c + flows_fx[n][i];
+                        if (sy_n >= 0.0f && sy_n <= (float)(Hh - 1) && sx_n >= 0.0f && sx_n <= (float)(Wh - 1)) {
+                            w_nb_inb += w;
+                            w_frame_sum_i += frame_w_base[(size_t)n];
+                        }
                         w_nb += w;
                         sum_w += w;
                         sum_w2 += w * w;
@@ -8730,7 +10469,8 @@ static int execute_sr_group(
                             }
                         }
                     }
-                    float mot = clamp_f(1.0f - w_nb / std::max(1e-6f, w_frame_sum), 0.0f, 1.0f);
+                    (void)w_frame_sum;
+                    float mot = (w_frame_sum_i > 1e-6f) ? clamp_f(1.0f - w_nb_inb / w_frame_sum_i, 0.0f, 1.0f) : 0.0f;
                     float quad_cov = 0.25f * (q_occ[0] + q_occ[1] + q_occ[2] + q_occ[3]);
                     float w_tot = 1.0f + w_nb;
                     float cnt_cov = clamp_f(w_tot / (float)N, 0.0f, 1.0f);
@@ -8745,7 +10485,7 @@ static int execute_sr_group(
                     float q_c2 = wctx.active
                         ? (0.32f / w_tot) * wctx.eval_half_qvar_fine(r, std::max(0.0f, ref_w[i]))
                         : 0.0f;
-                    float n_g2 = (0.16f / w_tot) * ((float)pg_sig0_sq + (float)pg_gain * std::max(0.0f, ref_w[i])) + q_c2 + 1e-7f;
+                    float n_g2 = (0.16f / w_tot) * ((float)pg_sig0_sq + (float)pg_gain * std::max(0.0f, ref_w[i])) + q_c2 + 1e-12f * (float)sc_ref0_sq;
                     float t_multi = clamp_f((w_tot - 1.5f) / 2.0f, 0.0f, 1.0f);
                     field_coherence[i] = t_multi * clamp_f((coh_e2 - 1.05f * n_g2) / (coh_e2 + 2.0f * n_g2), 0.0f, 1.0f);
                 }
@@ -8794,7 +10534,86 @@ static int execute_sr_group(
     }
     core_noise.read_variance = (float)pg_sig0_sq;
     core_noise.shot = (float)pg_gain;
-    std::vector<float> non_aeb_sat_levels((size_t)N, 1.0f);
+    auto float_norm_ceiling = [&](int n) noexcept -> float {
+        const float b_avg = 0.25f * (frame_blacks_c[(size_t)n][0] + frame_blacks_c[(size_t)n][1] +
+                                     frame_blacks_c[(size_t)n][2] + frame_blacks_c[(size_t)n][3]);
+        return (65500.0f - b_avg) / std::max(1e-6f, frame_whites[(size_t)n] - b_avg);
+    };
+    std::vector<float> non_aeb_sat_levels((size_t)N, 0.999f);
+    for (int n = 0; n < N; ++n) {
+        const float gs_scale = (n < (int)gs_flicker_sat_levels.size() && gs_flicker_sat_levels[(size_t)n] > 0.0f)
+            ? (gs_flicker_sat_levels[(size_t)n] / 0.985f) : 1.0f;
+        if (frame_is_ext_float[(size_t)n]) {
+            non_aeb_sat_levels[(size_t)n] = float_norm_ceiling(n) * gs_scale;
+        } else if (frame_is_float[(size_t)n]) {
+            non_aeb_sat_levels[(size_t)n] = 0.985f * gs_scale;
+        } else {
+            const float b_avg = 0.25f * (frame_blacks_c[(size_t)n][0] + frame_blacks_c[(size_t)n][1] +
+                                         frame_blacks_c[(size_t)n][2] + frame_blacks_c[(size_t)n][3]);
+            const float inv_sp = 1.0f / std::max(1.0f, frame_whites[(size_t)n] - b_avg);
+            non_aeb_sat_levels[(size_t)n] = std::max(0.1f, (1.0f - 0.5f * inv_sp) * gs_scale);
+        }
+    }
+    std::vector<std::vector<float>> ds_mw_motion;
+    std::vector<float> ds_field_motion, ds_field_phase;
+    if (bracket_exposures && !cfg.dataset_dir.empty()) {
+        ds_mw_motion = mw_half;
+    } else if (!bracket_exposures && !ds_mw_sealed.empty() && !ds_flows_fy.empty() && N >= 2) {
+        const size_t nh_ds = (size_t)Hh * (size_t)Wh;
+        ds_mw_motion = std::move(ds_mw_sealed);
+        std::vector<float> ds_w_base((size_t)N, 1.0f);
+        for (int n = 1; n < N; ++n) {
+            float max_m = 0.0f;
+            for (float mv : ds_mw_motion[(size_t)n]) max_m = std::max(max_m, mv);
+            const float w_fr = (max_m > 1e-4f) ? max_m : 1.0f;
+            ds_w_base[(size_t)n] = w_fr;
+            const bool cert_upd = (n < (int)ds_shift_certs.size()) &&
+                (ds_shift_certs[(size_t)n].int_basin_locked ||
+                 ds_shift_certs[(size_t)n].subpixel_rigid_updated ||
+                 ds_shift_certs[(size_t)n].affine_updated) &&
+                !(n < (int)ds_companion_rescued.size() && ds_companion_rescued[(size_t)n]);
+            if (cert_upd && w_fr > 0.70f) {
+                double s_mw = 0.0;
+                for (float mv : ds_mw_motion[(size_t)n]) s_mw += mv;
+                if (s_mw >= 0.70 * (double)nh_ds) {
+                    ds_mw_motion[(size_t)n].assign(nh_ds, w_fr);
+                }
+            }
+        }
+        ds_field_motion.assign(nh_ds, 0.0f);
+        ds_field_phase.assign(nh_ds, 1.0f);
+        auto round_par_ds = [](float x) -> int {
+            const int q = (x >= 0.0f) ? (int)(x + 0.5f) : -(int)(-x + 0.5f);
+            return q & 1;
+        };
+        for (int r = 0; r < Hh; ++r) {
+            for (int c = 0; c < Wh; ++c) {
+                const size_t i = (size_t)r * (size_t)Wh + (size_t)c;
+                float w_nb = 0.0f, w_inb = 0.0f, w_fsum = 0.0f;
+                float q_occ[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                for (int n = 1; n < N; ++n) {
+                    const float w = ds_mw_motion[(size_t)n][i];
+                    const float sy_n = (float)r + ds_flows_fy[(size_t)n][i];
+                    const float sx_n = (float)c + ds_flows_fx[(size_t)n][i];
+                    if (sy_n >= 0.0f && sy_n <= (float)(Hh - 1) && sx_n >= 0.0f && sx_n <= (float)(Wh - 1)) {
+                        w_inb += w;
+                        w_fsum += ds_w_base[(size_t)n];
+                    }
+                    w_nb += w;
+                    if (w > 0.1f) {
+                        const int qy = round_par_ds(ds_flows_fy[(size_t)n][i] * 4.0f);
+                        const int qx = round_par_ds(ds_flows_fx[(size_t)n][i] * 4.0f);
+                        q_occ[qy * 2 + qx] = std::max(q_occ[qy * 2 + qx], w);
+                    }
+                }
+                ds_field_motion[i] = (w_fsum > 1e-6f) ? clamp_f(1.0f - w_inb / w_fsum, 0.0f, 1.0f) : 0.0f;
+                const float qcov = 0.25f * (q_occ[0] + q_occ[1] + q_occ[2] + q_occ[3]);
+                const float ccov = clamp_f((1.0f + w_nb) / (float)N, 0.0f, 1.0f);
+                ds_field_phase[i] = clamp_f(0.55f * qcov + 0.45f * ccov, 0.0f, 1.0f);
+            }
+        }
+    }
+    bool post_align_confirmed_hdr = false;
     if (bracket_exposures) {
         for (int n = 0; n < N; ++n) {
             float inv_init = 1.0f / std::max(1e-6f, exposure_stats.gains[n]);
@@ -8808,6 +10627,46 @@ static int execute_sr_group(
         core_noise.frame_saturation_levels = nullptr;
         exposure_stats = heraw_core::exposure_normalize(frames_lin, g_halfs, H1, W1, core_noise,
                                                         flows_fy, flows_fx, mw_align, core_execution);
+        if (c7_evidence.provenance == heraw_c7::C7Provenance::PIXEL_UNCERTAIN &&
+            exposure_stats.samples >= 512u && Hh >= 16 && Wh >= 16) {
+            const float min_hdr_gain = std::exp2(0.65f);
+            const size_t min_stat_cells = std::max<size_t>(512u, (size_t(Hh) * size_t(Wh)) / 4u);
+            const size_t min_q_cells = std::max<size_t>(16u, (size_t(Hh) * size_t(Wh)) / 32u);
+            for (int n = 1; n < N && n < (int)exposure_stats.gains.size(); ++n) {
+                const float gn = exposure_stats.gains[(size_t)n];
+                if (!(gn > min_hdr_gain)) continue;
+                size_t stat_cells = 0;
+                std::array<size_t, 4> q_cnt{};
+                for (int y = 0; y < Hh; ++y) {
+                    const int qy = (y >= Hh / 2) ? 2 : 0;
+                    for (int x = 0; x < Wh; ++x) {
+                        const size_t i = size_t(y) * size_t(Wh) + size_t(x);
+                        if (mw_align[n][i] < 0.5f) continue;
+                        const float wy = float(y) + flows_fy[n][i];
+                        const float wx = float(x) + flows_fx[n][i];
+                        if (wy < 0.0f || wy > float(Hh - 1) || wx < 0.0f || wx > float(Wh - 1)) continue;
+                        const float g0 = g_halfs[0][i];
+                        if (!(g0 > 0.01f && g0 < 0.72f)) continue;
+                        ++stat_cells;
+                        ++q_cnt[size_t(qy + ((x >= Wh / 2) ? 1 : 0))];
+                    }
+                }
+                int q_ok = 0;
+                for (size_t qc : q_cnt) if (qc >= min_q_cells) ++q_ok;
+                if (stat_cells >= min_stat_cells && q_ok >= 3) {
+                    post_align_confirmed_hdr = true;
+                    break;
+                }
+            }
+        }
+        for (int n = 0; n < N && n < (int)exposure_stats.saturation_levels.size(); ++n) {
+            const float g_n = (n < (int)exposure_stats.gains.size()) ? std::max(1e-4f, exposure_stats.gains[(size_t)n]) : 1.0f;
+            if (frame_is_ext_float[(size_t)n]) {
+                exposure_stats.saturation_levels[(size_t)n] = float_norm_ceiling(n) * g_n;
+            } else if (frame_is_float[(size_t)n]) {
+                exposure_stats.saturation_levels[(size_t)n] = std::min(64.0f, 0.98f * g_n);
+            }
+        }
         core_noise.frame_read_variances = exposure_stats.read_variances.data();
         core_noise.frame_shot_coefficients = exposure_stats.shot_coefficients.data();
         core_noise.frame_saturation_levels = exposure_stats.saturation_levels.data();
@@ -8829,8 +10688,25 @@ static int execute_sr_group(
                 }
         }
     } else {
-        core_noise.frame_saturation_levels = non_aeb_sat_levels.data();
+        if (gs_flicker_sat_levels.empty()) {
+            core_noise.frame_saturation_levels = non_aeb_sat_levels.data();
+        }
+        bool has_ext_flt_mw = false;
+        for (int n = 0; n < N; ++n) if (frame_is_ext_float[(size_t)n]) has_ext_flt_mw = true;
         for (int n = 1; n < N; ++n) {
+            if (has_ext_flt_mw && !is_astro) {
+                const bool cert_skip = (n < (int)burst_shift_certs.size()) &&
+                    (burst_shift_certs[(size_t)n].int_basin_locked || burst_shift_certs[(size_t)n].subpixel_rigid_updated);
+                if (!cert_skip) {
+                    heraw_stream_spline::refine_mw_in_raw_domain(
+                        frames_lin[0].data(), frames_lin[(size_t)n].data(),
+                        H1, W1, 0, 0, cfa6x6,
+                        flows_fy[(size_t)n].data(), flows_fx[(size_t)n].data(), mw_half[(size_t)n].data(),
+                        (float)pg_sig0_sq, (float)pg_gain,
+                        (float)pg_sig0_sq, (float)pg_gain,
+                        non_aeb_sat_levels[0], non_aeb_sat_levels[(size_t)n], cfg.deghost_strength);
+                }
+            }
             const float sat_n = non_aeb_sat_levels[(size_t)n];
             const float sat_lo = 0.9998f * sat_n;
             const float inv_sat_span = 1.0f / std::max(1e-5f, 1.0005f * sat_n - sat_lo);
@@ -8847,48 +10723,12 @@ static int execute_sr_group(
         }
     }
     cost_mark("row-flow-exposure-weights");
-    // E11 Tap-0: Capture untouched raw row photometric means BEFORE rolling-shutter destripe & silicon cleanup.
-    heraw_meas::PreDestripeTapSet pre_destripe_tap;
-    {
-        std::vector<float> tap_sat(N, 0.98f);
-        if (bracket_exposures && !exposure_stats.saturation_levels.empty()) {
-            for (int n = 0; n < N; ++n) tap_sat[n] = exposure_stats.saturation_levels[n];
-        }
-        pre_destripe_tap = heraw_meas::capture_pre_destripe_tap(
-            N, H1, W1, cfa6x6, tap_sat, burst_clocks,
-            [&](int fn, int r) -> const float* { return frames_lin[fn].data() + (size_t)r * W1; });
-    }
-    if (cfg.silicon_clean && shutter_kind == 1 && N >= 2 && !is_astro) {
+    if (!did_pre_deghost_pwm && cfg.silicon_clean && !bracket_exposures && shutter_kind == 1 && N >= 2 && !is_astro) {
         auto flk = heraw_core::demodulate_rolling_shutter_flicker(
-            frames_lin, g_halfs, flows_fy, flows_fx, mw_align, H1, W1, core_noise, core_execution);
+            frames_lin, g_halfs, flows_fy, flows_fx, mw_align, H1, W1, core_noise, core_execution, &crop_track_shifts_yx);
         if (flk.changed) {
-            for (int n = 1; n < N; ++n) {
-                parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
-                    if (!is_xtrans) {
-                        for (int y = r0; y < r1; ++y) {
-                            const float* row0 = frames_lin[n].data() + (size_t)(2 * y) * W1;
-                            const float* row1 = row0 + W1;
-                            float* dst = g_halfs[n].data() + (size_t)y * Wh;
-                            for (int x = 0; x < Wh; ++x) dst[x] = 0.5f * (row0[2 * x + g0_dx] + row1[2 * x + g1_dx]);
-                        }
-                    } else {
-                        for (int y = r0; y < r1; ++y) {
-                            const int ym0 = (2 * y) % 6, ym1 = (2 * y + 1) % 6;
-                            const float* row0 = frames_lin[n].data() + (size_t)(2 * y) * W1;
-                            const float* row1 = row0 + W1;
-                            float* dst = g_halfs[n].data() + (size_t)y * Wh;
-                            for (int x = 0; x < Wh; ++x) {
-                                int xm0 = (2 * x) % 6, xm1 = (2 * x + 1) % 6;
-                                float sum = 0.0f; int cnt = 0;
-                                if (cfa6x6[ym0][xm0] == 1) { sum += row0[2 * x]; ++cnt; }
-                                if (cfa6x6[ym0][xm1] == 1) { sum += row0[2 * x + 1]; ++cnt; }
-                                if (cfa6x6[ym1][xm0] == 1) { sum += row1[2 * x]; ++cnt; }
-                                if (cfa6x6[ym1][xm1] == 1) { sum += row1[2 * x + 1]; ++cnt; }
-                                dst[x] = sum / std::max(1, cnt);
-                            }
-                        }
-                    }
-                });
+            for (int n = 0; n < N; ++n) {
+                fill_half_green_plane(frames_lin[n].data(), g_halfs[n].data(), nullptr);
             }
             log_err("[Flicker] Demodulated rolling-shutter banding: %zu updates, max RMS %.6f.\n", flk.changed, flk.rms_update);
         }
@@ -8900,28 +10740,9 @@ static int execute_sr_group(
         gpu_auto_disabled = true;
     }
 #endif
-    if (cfg.silicon_clean && N >= 3) {
-        if (cfg.backend != heraw_gpu::BackendPref::CPU && !gpu_auto_disabled &&
-            N >= 4 && N <= 16 && size_t(H1) * W1 >= 64 * 64) {
-            core_execution.silicon_cleanup = [&](heraw_core::Frames& raw_io, int h, int w, const uint8_t* cfa,
-                                                 const heraw_core::Frames& fy, const heraw_core::Frames& fx,
-                                                 const heraw_core::Frames& mw, const heraw_core::Noise& noise,
-                                                 heraw_core::StageStats& st_out) {
-                heraw_gpu::SiliconCleanupGpuJob job;
-                job.H = h; job.W = w; job.raw = &raw_io;
-                job.fy = &fy; job.fx = &fx; job.mw = &mw; job.cfa = cfa;
-                job.read_variance = noise.read_variance; job.shot = noise.shot; job.quad = noise.quad;
-                job.n_threads = n_threads;
-                if (!heraw_gpu::run_silicon_cleanup_gpu(job)) return false;
-                st_out.before = job.out_before;
-                st_out.after = job.out_after;
-                st_out.rms_update = job.out_rms_update;
-                st_out.samples = job.out_samples;
-                st_out.changed = job.out_changed;
-                st_out.peak_scratch_bytes = job.out_peak_scratch_bytes;
-                return true;
-            };
-        }
+    if (cfg.silicon_clean && N >= 3 && !bracket_exposures) {
+        core_execution.silicon_cleanup = nullptr;
+        core_execution.crop_shifts_yx = &crop_track_shifts_yx;
         if(cfg.backend!=heraw_gpu::BackendPref::CPU && !gpu_auto_disabled && size_t(H1)*W1>=1024*1024)
             core_execution.sensor_residual=[&](const float* scene,heraw_core::Frames& residual) {
                 heraw_gpu::SensorResidualJob job;
@@ -8932,39 +10753,12 @@ static int execute_sr_group(
             };
         auto stats = heraw_core::silicon_residual_cleanup(frames_lin, H1, W1, &cfa6x6[0][0],
             flows_fy, flows_fx, mw_align, core_noise, nullptr, core_execution);
-        core_execution.silicon_cleanup = nullptr;
+        core_execution.sensor_residual = nullptr;
+        core_execution.crop_shifts_yx = nullptr;
         auto rebuild_g_halfs_all = [&]() {
-            for (int n = 0; n < N; ++n)
-                parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
-                    if (!is_xtrans) {
-                        for (int y = r0; y < r1; ++y) {
-                            const float* row0 = frames_lin[n].data() + (size_t)(2 * y) * W1;
-                            const float* row1 = row0 + W1;
-                            float* dst = g_halfs[n].data() + (size_t)y * Wh;
-                            for (int x = 0; x < Wh; ++x)
-                                dst[x] = 0.5f * (row0[2 * x + g0_dx] + row1[2 * x + g1_dx]);
-                        }
-                    } else {
-                        for (int y = r0; y < r1; ++y) {
-                            const int ym0 = (2 * y) % 6, ym1 = (2 * y + 1) % 6;
-                            const float* row0 = frames_lin[n].data() + (size_t)(2 * y) * W1;
-                            const float* row1 = row0 + W1;
-                            float* dst = g_halfs[n].data() + (size_t)y * Wh;
-                            int xm0 = 0, xm1 = 1;
-                            for (int x = 0; x < Wh; ++x) {
-                                float sum = 0.0f;
-                                int count = 0;
-                                if (cfa6x6[ym0][xm0] == 1) { sum += row0[2 * x]; ++count; }
-                                if (cfa6x6[ym0][xm1] == 1) { sum += row0[2 * x + 1]; ++count; }
-                                if (cfa6x6[ym1][xm0] == 1) { sum += row1[2 * x]; ++count; }
-                                if (cfa6x6[ym1][xm1] == 1) { sum += row1[2 * x + 1]; ++count; }
-                                dst[x] = sum / std::max(1, count);
-                                xm0 = (xm0 + 2 >= 6) ? (xm0 - 4) : (xm0 + 2);
-                                xm1 = (xm1 + 2 >= 6) ? (xm1 - 4) : (xm1 + 2);
-                            }
-                        }
-                    }
-                });
+            for (int n = 0; n < N; ++n) {
+                fill_half_green_plane(frames_lin[n].data(), g_halfs[n].data(), nullptr);
+            }
         };
         if (stats.changed) rebuild_g_halfs_all();
         log_err("[C13] Sensor-coordinate correction: %zu samples, %zu updates, RMS %.7f.\n",
@@ -8973,14 +10767,23 @@ static int execute_sr_group(
             std::vector<float> ff_dy(N, 0.0f), ff_dx(N, 0.0f), ff_w(N, 1.0f);
             const int step_r = std::max(4, Hh / 16), step_c = std::max(4, Wh / 16);
             for (int n = 1; n < N; ++n) {
+                const float sh_y = ((size_t)n < crop_track_shifts_yx.size()) ? (float)crop_track_shifts_yx[(size_t)n][0] : 0.0f;
+                const float sh_x = ((size_t)n < crop_track_shifts_yx.size()) ? (float)crop_track_shifts_yx[(size_t)n][1] : 0.0f;
+                const bool shifted_n = (sh_y != 0.0f || sh_x != 0.0f);
                 double sy = 0.0, sx = 0.0, sw = 0.0;
                 for (int r = Hh / 8; r < 7 * Hh / 8; r += step_r) {
                     for (int c = Wh / 8; c < 7 * Wh / 8; c += step_c) {
                         const size_t i = (size_t)r * Wh + c;
                         const float w = mw_align[n][i];
                         if (w > 0.2f) {
-                            sy += w * (2.0f * flows_fy[n][i]);
-                            sx += w * (2.0f * flows_fx[n][i]);
+                            if (shifted_n && r >= 1 && r + 1 < Hh && c >= 1 && c + 1 < Wh) {
+                                const float g0 = g_halfs[0][i];
+                                const float gy = g_halfs[0][i + (size_t)Wh] - g_halfs[0][i - (size_t)Wh];
+                                const float gx = g_halfs[0][i + 1u] - g_halfs[0][i - 1u];
+                                if (!(gx * gx + gy * gy > 8.0f * core_noise.variance(std::max(0.0f, g0)))) continue;
+                            }
+                            sy += w * (2.0f * flows_fy[n][i] + sh_y);
+                            sx += w * (2.0f * flows_fx[n][i] + sh_x);
                             sw += w;
                         }
                     }
@@ -9006,7 +10809,8 @@ static int execute_sr_group(
             }
             if (ff_identifiable) {
                 auto ff_stats = heraw_core::silicon_flatfield_dust_prnu_cleanup(
-                    frames_lin, H1, W1, &cfa6x6[0][0], flows_fy, flows_fx, mw_align, core_noise, core_execution);
+                    frames_lin, H1, W1, &cfa6x6[0][0], flows_fy, flows_fx, mw_align, core_noise,
+                    core_execution, &crop_track_shifts_yx);
                 if (ff_stats.changed) {
                     rebuild_g_halfs_all();
                     log_err("[C13-DustPRNU] Flat-field dust/PRNU self-calibration: %zu samples, %zu updates, RMS %.7f.\n",
@@ -9107,6 +10911,11 @@ static int execute_sr_group(
         opts.focus_is_infinity=focus_is_infinity; opts.infinity_in_dof=infinity_in_dof;
         opts.noise_sigma=std::sqrt(pg_sig0_sq); opts.ois=ois_active;
         opts.stars=is_astro; opts.far_field=!is_astro && !clearly_near_macro;
+        const int full_opt_H1 = geom_contract.effective_full_H1(H1);
+        const int full_opt_W1 = geom_contract.effective_full_W1(W1);
+        opts.opt_cy_1x = (double)geom_contract.local_opt_cy_1x(H1, 0);
+        opts.opt_cx_1x = (double)geom_contract.local_opt_cx_1x(W1, 0);
+        opts.opt_r_max_1x = 0.5 * (double)std::max(1, std::max(full_opt_H1, full_opt_W1));
         optics=heraw_optics::analyze(input,opts);
         if (optics.focal_plane_tilt.valid) {
             log_err("[Optics-A13] Transient focal-plane blur gradient: c0=%.4f px^2, gx=%+.4f px^2, gy=%+.4f px^2 (cond=%.1f, %zu edges).\n",
@@ -9115,10 +10924,11 @@ static int execute_sr_group(
                 optics.focal_plane_tilt.samples);
         }
         if (cfg.auto_lca) {
-            const float norm=(float)std::max(H1,W1);
-            const double rc_norm = std::hypot(0.5 * (double)W1 / (double)norm, 0.5 * (double)H1 / (double)norm);
+            const float norm=(float)std::max(1, std::max(full_opt_H1, full_opt_W1));
+            const double rc_norm = std::hypot(0.5 * (double)full_opt_W1 / (double)norm, 0.5 * (double)full_opt_H1 / (double)norm);
             const double rc_norm2 = rc_norm * rc_norm;
             bool lca_fit_accepted[2] = {false, false};
+            std::vector<uint8_t> ois_drift_measured((size_t)N * 2u, 0u);
             for(int c=0;c<2;++c) {
                 const auto& fit=optics.lca.channels[c];
                 if(!fit.valid) continue;
@@ -9137,6 +10947,7 @@ static int execute_sr_group(
                     if(ois_active && n > 0 && drift[c*2].valid && drift[c*2+1].valid) {
                         frame_ois_shifts[n*4+c*2]+=(float)drift[c*2+1].value;
                         frame_ois_shifts[n*4+c*2+1]+=(float)drift[c*2].value;
+                        ois_drift_measured[(size_t)n * 2u + (size_t)c] = 1u;
                     }
                 }
             }
@@ -9146,7 +10957,7 @@ static int execute_sr_group(
                     lca_coeffs[0] = lca_coeffs[1] = lca_coeffs[2] = lca_coeffs[3] = 0.0f;
                 } else if (!lca_fit_accepted[0] || !lca_fit_accepted[1]) {
                     const double pitch_um = (cam_pixel_pitch_um > 0.2f) ? (double)cam_pixel_pitch_um : 4.35;
-                    const double r_edge_mm = 0.5 * (double)std::max(H1, W1) * pitch_um * 1e-3;
+                    const double r_edge_mm = 0.5 * (double)std::max(full_opt_H1, full_opt_W1) * pitch_um * 1e-3;
                     const auto fp_edge = heraw_nlens::evaluate_field_point(
                         nlens_prof, focal_mm > 0.5f ? focal_mm : 50.0,
                         focus_distance_m > 0.05f ? focus_distance_m : 10.0,
@@ -9155,6 +10966,25 @@ static int execute_sr_group(
                     if (fp_edge.valid) {
                         if (!lca_fit_accepted[0]) lca_coeffs[0] = (float)fp_edge.lca_r_frac;
                         if (!lca_fit_accepted[1]) lca_coeffs[2] = (float)fp_edge.lca_b_frac;
+                    }
+                }
+            }
+            if ((std::fabs(lca_coeffs[0]) + std::fabs(lca_coeffs[1]) +
+                 std::fabs(lca_coeffs[2]) + std::fabs(lca_coeffs[3])) > 1e-8f) {
+                const size_t mid_hi = (Hh > 0 && Wh > 0) ? ((size_t)(Hh / 2) * Wh + (Wh / 2)) : 0u;
+                for (int n = 1; n < N; ++n) {
+                    if ((size_t)n >= crop_track_shifts_yx.size()) continue;
+                    const int sy_t = crop_track_shifts_yx[(size_t)n][0];
+                    const int sx_t = crop_track_shifts_yx[(size_t)n][1];
+                    if (sy_t == 0 && sx_t == 0) continue;
+                    const float fy_m = (!flows_fy[n].empty() && mid_hi < flows_fy[n].size()) ? (2.0f * flows_fy[n][mid_hi]) : 0.0f;
+                    const float fx_m = (!flows_fx[n].empty() && mid_hi < flows_fx[n].size()) ? (2.0f * flows_fx[n][mid_hi]) : 0.0f;
+                    const float phys_dy = (float)sy_t + fy_m;
+                    const float phys_dx = (float)sx_t + fx_m;
+                    for (int c = 0; c < 2; ++c) {
+                        if (ois_drift_measured[(size_t)n * 2u + (size_t)c]) continue;
+                        frame_ois_shifts[(size_t)n * 4u + (size_t)c * 2u] += lca_coeffs[c * 2] * phys_dy;
+                        frame_ois_shifts[(size_t)n * 4u + (size_t)c * 2u + 1u] += lca_coeffs[c * 2] * phys_dx;
                     }
                 }
             }
@@ -9662,8 +11492,7 @@ static int execute_sr_group(
     cost_mark("optional-fields-temporal");
     std::vector<float> g0_ha_1x((size_t)H1 * W1);
     std::vector<float> aeb_clean_anchor;
-    if (is_xtrans) {
-        const float* __restrict raw0 = frames_lin[0].data();
+    auto build_xtrans_directional_green_1x = [&](const float* __restrict raw0, float* __restrict dst_g) {
         parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
             constexpr int kDirs[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
             for (int r = r0; r < r1; ++r) {
@@ -9671,7 +11500,7 @@ static int execute_sr_group(
                     const int cc0 = cfa6x6[r % 6][c % 6];
                     const float c_val = raw0[(size_t)r * W1 + c];
                     if (cc0 == 1) {
-                        g0_ha_1x[(size_t)r * W1 + c] = c_val;
+                        dst_g[(size_t)r * W1 + c] = c_val;
                         continue;
                     }
                     double sum_wg = 0.0;
@@ -9724,12 +11553,13 @@ static int execute_sr_group(
                         sum_wg += double(w) * double(g_d);
                         sum_w += double(w);
                     }
-                    g0_ha_1x[(size_t)r * W1 + c] =
+                    dst_g[(size_t)r * W1 + c] =
                         sum_w > 0.0 ? float(sum_wg / sum_w) : c_val;
                 }
             }
         });
-    } else if (N >= 2) {
+    };
+    if (N >= 2) {
         std::vector<float> bayer_clean((size_t)H1 * W1);
         std::vector<float> direct_g_val((size_t)H1 * W1, 0.0f), direct_g_wt((size_t)H1 * W1, 0.0f);
         parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
@@ -9813,7 +11643,11 @@ static int execute_sr_group(
                 }
             }
         });
-        build_hamilton_adams_green_1x(bayer_clean.data(), g0_ha_1x.data(), H1, W1, cfa6x6, n_threads, cam_wb);
+        if (is_xtrans) {
+            build_xtrans_directional_green_1x(bayer_clean.data(), g0_ha_1x.data());
+        } else {
+            build_hamilton_adams_green_1x(bayer_clean.data(), g0_ha_1x.data(), H1, W1, cfa6x6, n_threads, cam_wb);
+        }
         parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
             for (size_t i = (size_t)r0 * W1; i < (size_t)r1 * W1; ++i) {
                 const float dw = direct_g_wt[i];
@@ -9824,6 +11658,8 @@ static int execute_sr_group(
             }
         });
         if (bracket_exposures) aeb_clean_anchor = std::move(bayer_clean);
+    } else if (is_xtrans) {
+        build_xtrans_directional_green_1x(frames_lin[0].data(), g0_ha_1x.data());
     } else {
         build_hamilton_adams_green_1x(frames_lin[0].data(), g0_ha_1x.data(), H1, W1, cfa6x6, n_threads, cam_wb);
     }
@@ -9879,6 +11715,18 @@ static int execute_sr_group(
     // Track 1 (A3): Compute structure tensor (jxx, jxy, jyy) on 1x g0_ha_1x for smooth/low-freq regions,
     // upgrading high-frequency cells with multi-frame subpixel support to a stack-local 4x4 2x quincunx pilot patch
     // so super-Nyquist 1D gratings (0.45..0.85 cy/1x-px) resolve true bar orientation instead of 90-deg Bayer row parity.
+    float sc_gd = 1.0f;
+    {
+        const size_t np_gd = g_guide.size();
+        const size_t st_gd = std::max<size_t>(1, np_gd / 4096);
+        double s2_gd = 0.0;
+        size_t cnt_gd = 0;
+        for (size_t i = 0; i < np_gd; i += st_gd) {
+            const double v = g_guide[i];
+            if (std::isfinite(v) && v > 0.0) { s2_gd += v * v; ++cnt_gd; }
+        }
+        if (cnt_gd > 0) sc_gd = (float)std::clamp(std::sqrt(s2_gd / (double)cnt_gd) / 0.20, 1e-6, 1e4);
+    }
     std::vector<float> jxx((size_t)Hh * Wh, 0.0f), jxy((size_t)Hh * Wh, 0.0f), jyy((size_t)Hh * Wh, 0.0f);
     std::vector<float> rho_nyq_half((size_t)Hh * Wh, 0.0f);
     struct PilotQuadUpd { float v[4]; float a; };
@@ -9891,7 +11739,7 @@ static int execute_sr_group(
                 const size_t hi = (size_t)rh * Wh + ch;
                 const float iv = std::max(0.0f, g_guide[hi]);
                 const float sig_loc = std::sqrt((float)pg_sig0_sq + (float)pg_gain * iv);
-                const float osc_floor = 3.5f * sig_loc + 1e-4f;
+                const float osc_floor = 3.5f * sig_loc + 1e-4f * sc_gd;
                 float s_xx_c = 0.0f, s_xy_c = 0.0f, s_yy_c = 0.0f, max_rho_2d = 0.0f;
                 for (int dy = 0; dy < 2; ++dy) {
                     const int r = clamp_i(2 * rh + dy, 0, H1 - 1);
@@ -9927,8 +11775,8 @@ static int execute_sr_group(
                         const float eff_osc_floor = std::max(osc_floor, 0.55f * max_tv4);
                         for (int d = 0; d < 4; ++d) {
                             if (tv_dirs[d] > eff_osc_floor) {
-                                const float r_d = clamp_f((tv_dirs[d] - net_dirs[d]) / (tv_dirs[d] + 1e-6f), 0.0f, 1.0f);
-                                const float ramp = clamp_f((tv_dirs[d] - eff_osc_floor) / (eff_osc_floor + 1e-5f), 0.0f, 1.0f);
+                                const float r_d = clamp_f((tv_dirs[d] - net_dirs[d]) / (tv_dirs[d] + 1e-12f), 0.0f, 1.0f);
+                                const float ramp = clamp_f((tv_dirs[d] - eff_osc_floor) / (eff_osc_floor + 1e-12f), 0.0f, 1.0f);
                                 r_dirs[d] = r_d * ramp;
                             }
                         }
@@ -10056,15 +11904,15 @@ static int execute_sr_group(
                                 const float eff_osc_2x = std::max(osc_floor, 0.55f * std::max(max_tvh, max_tvv));
                                 for (int k = 0; k < 4; ++k) {
                                     const float tvh = std::fabs(g2[k][1] - g2[k][0]) + std::fabs(g2[k][2] - g2[k][1]) + std::fabs(g2[k][3] - g2[k][2]);
-                                    if (tvh > eff_osc_2x) rh_2x = std::max(rh_2x, clamp_f((tvh - std::fabs(g2[k][3] - g2[k][0])) / (tvh + 1e-6f), 0.0f, 1.0f));
+                                    if (tvh > eff_osc_2x) rh_2x = std::max(rh_2x, clamp_f((tvh - std::fabs(g2[k][3] - g2[k][0])) / (tvh + 1e-12f), 0.0f, 1.0f));
                                     const float tvv = std::fabs(g2[1][k] - g2[0][k]) + std::fabs(g2[2][k] - g2[1][k]) + std::fabs(g2[3][k] - g2[2][k]);
-                                    if (tvv > eff_osc_2x) rv_2x = std::max(rv_2x, clamp_f((tvv - std::fabs(g2[3][k] - g2[0][k])) / (tvv + 1e-6f), 0.0f, 1.0f));
+                                    if (tvv > eff_osc_2x) rv_2x = std::max(rv_2x, clamp_f((tvv - std::fabs(g2[3][k] - g2[0][k])) / (tvv + 1e-12f), 0.0f, 1.0f));
                                 }
                                 max_rho_2d = (1.0f - w_blend) * max_rho_2d + w_blend * std::min(rh_2x, rv_2x);
                                 float q_upd[4] = {g2[0][0], g2[0][2], g2[2][0], g2[2][2]};
                                 const float d_xy = s_xx - s_yy;
                                 const float rad_p = std::sqrt(d_xy * d_xy + 4.0f * s_xy * s_xy);
-                                const float coh_p = clamp_f(rad_p / (s_xx + s_yy + 1e-6f), 0.0f, 1.0f) * (1.0f - max_rho_2d);
+                                const float coh_p = clamp_f(rad_p / (s_xx + s_yy + 1e-14f), 0.0f, 1.0f) * (1.0f - max_rho_2d);
                                 if (coh_p > 0.20f && rad_p > 1e-10f) {
                                     float vx = (d_xy >= 0.0f) ? (0.5f * (d_xy + rad_p)) : s_xy;
                                     float vy = (d_xy >= 0.0f) ? s_xy : (0.5f * (-d_xy + rad_p));
@@ -10175,7 +12023,7 @@ static int execute_sr_group(
     std::vector<float> inv_cov((size_t)Hh * Wh * 3);
     std::vector<float> focus_raw((size_t)Hh * Wh, 0.0f);
     std::vector<float> edge_pres_half((size_t)Hh * Wh, 0.0f);
-    const float iso_rad = clamp_f(0.39f + 1.0f * sig0_1px / std::sqrt((float)N), 0.38f, 0.46f);
+    const float iso_rad = clamp_f(0.39f + 1.0f * (sig0_1px / sc_gd) / std::sqrt((float)N), 0.38f, 0.46f);
     const float* __restrict g0_raw_half = g_halfs[0].data();
     parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
         for (int r = r0; r < r1; ++r) {
@@ -10191,14 +12039,14 @@ static int execute_sr_group(
                 float n_var_1f = 0.5f * ((float)pg_sig0_sq + (float)pg_gain * iv)
                                + (wctx.active ? wctx.eval_half_qvar(r, iv) : 0.0f);
                 float n_var = n_var_1f / (float)N;
-                float edge_s = clamp_f((lam1 - 1.3f * n_var) / (5.0f * n_var + 1e-6f), 0.0f, 1.0f);
+                float edge_s = clamp_f((lam1 - 1.3f * n_var) / (5.0f * n_var + 1e-16f), 0.0f, 1.0f);
                 const float mono_keep = 1.0f - rho_nyq_half[i];
-                float anis = clamp_f((lam1 - lam2) / (lam1 + lam2 + n_var + 1e-7f), 0.0f, 1.0f) * edge_s * (mono_keep * mono_keep);
+                float anis = clamp_f((lam1 - lam2) / (lam1 + lam2 + n_var + 1e-16f), 0.0f, 1.0f) * edge_s * (mono_keep * mono_keep);
 
                 float gx0 = 0.5f * (g0_pre[(size_t)r * Wh + cp] - g0_pre[(size_t)r * Wh + cm]);
                 float gy0 = 0.5f * (g0_pre[(size_t)rp * Wh + c] - g0_pre[(size_t)rm * Wh + c]);
                 float e0_sq = gx0 * gx0 + gy0 * gy0;
-                edge_pres_half[i] = clamp_f((e0_sq - 1.5f * n_var_1f) / (8.0f * n_var_1f + 1e-6f), 0.0f, 1.0f);
+                edge_pres_half[i] = clamp_f((e0_sq - 1.5f * n_var_1f) / (8.0f * n_var_1f + 1e-16f), 0.0f, 1.0f);
 
                 float lap0 = 4.0f * g0_raw_half[i]
                            - g0_raw_half[(size_t)rm * Wh + c] - g0_raw_half[(size_t)rp * Wh + c]
@@ -10254,7 +12102,7 @@ static int execute_sr_group(
                     float n_var_1f = 0.5f * ((float)pg_sig0_sq + (float)pg_gain * mean_iv)
                                    + (wctx.active ? (1.0f + 0.5f * wctx.luma_scale_psd[5]) * wctx.eval_half_qvar(std::min(Hh - 1, sy0), mean_iv) : 0.0f);
                     float hf_sig = std::max(0.0f, mean_l2 - 20.0f * n_var_1f);
-                    fq0[(size_t)r * Wq + c] = clamp_f(hf_sig / (hf_sig + 16.0f * n_var_1f + 1.0e-6f), 0.0f, 1.0f);
+                    fq0[(size_t)r * Wq + c] = clamp_f(hf_sig / (hf_sig + 16.0f * n_var_1f + 1.0e-16f), 0.0f, 1.0f);
                 }
             }
         });
@@ -10378,7 +12226,7 @@ static int execute_sr_group(
                     }
                     const float grd_05 = 0.5f * std::hypot(g_guide[(size_t)r * Wh + cp] - g_guide[(size_t)r * Wh + cm],
                                                            g_guide[(size_t)rp * Wh + c] - g_guide[(size_t)rm * Wh + c]);
-                    moire_raw_half[hi] = clamp_f((nyq_sp - 1.2f * grd_05) / (0.04f + grd_05), 0.0f, 1.0f);
+                    moire_raw_half[hi] = clamp_f((nyq_sp - 1.2f * grd_05) / (0.04f * sc_gd + grd_05), 0.0f, 1.0f);
                 }
             }
         });
@@ -10802,16 +12650,16 @@ static int execute_sr_group(
         (cfg.refocus_mode == "synthetic-aperture" ||
          (cfg.refocus_mode == "auto" && cfg.see_through == "on" && N >= 12 &&
           2.0f * suite_fields.geometry.disparity_span_px >= 24.0f));
-    const bool pure_1x_pref = (cfg.rgb_scale_mode == 1) && out_raw_path.empty() && out_rgb_path.empty() &&
-        !(cfg.rgb_1x_tier == "joint" && N >= 2);
-    const bool want_1x_joint = (cfg.rgb_1x_tier == "joint" && !out_rgb_1x_path.empty() && N >= 2);
-    const bool need_2x = !out_raw_path.empty() || !out_rgb_path.empty() || want_1x_joint ||
-        ((!cfg.bus_export_path.empty() || cfg.eval_self) && cfg.rgb_scale_mode != 1) ||
-        ((do_refocus || do_parallax_html) && !pure_1x_pref && out_rgb_1x_path.empty());
-    const bool need_1x = !out_rgb_1x_path.empty() ||
-        ((!cfg.bus_export_path.empty() || cfg.eval_self) && cfg.rgb_scale_mode == 1) ||
-        ((do_refocus || do_parallax_html) && !need_2x);
-    const bool reconstruct_any = need_2x || need_1x;
+    const std::string& out_raw_1x_path = cfg.out_raw_1x_path;
+    const ExecutionPlan group_exec_plan = resolve_execution_plan(
+        cfg, !out_raw_path.empty(), !out_raw_1x_path.empty(),
+        !out_rgb_path.empty(), !out_rgb_1x_path.empty(),
+        do_refocus || do_parallax_html, false, N, true);
+    const bool want_1x_joint = group_exec_plan.want_1x_joint;
+    const bool pure_1x_pref = !group_exec_plan.requests_2x_deliverable && !want_1x_joint;
+    const bool need_2x = group_exec_plan.need_2x;
+    const bool need_1x = group_exec_plan.need_1x;
+    const bool reconstruct_any = group_exec_plan.reconstruct_any;
 
     bool is_phase_balanced = false;
     if (need_2x && !cfg.relay_raw && cfg.denoise_strength > 0 && N >= 6) {
@@ -10845,9 +12693,21 @@ static int execute_sr_group(
         censor_specs[size_t(n)].adc_step = inv_full_range * g_n;
         censor_specs[size_t(n)].sigma_read = std::sqrt(rv_n);
         for (int p = 0; p < 4; ++p) {
+            const float min_sp_n = frame_is_float[size_t(n)] ? 1e-6f : 1.0f;
             const float b_np = frame_blacks_c[size_t(n)][size_t(p)] + frame_black_delta[n][p];
-            const float span_np = std::max(1.0f, frame_whites[size_t(n)] - b_np);
-            censor_specs[size_t(n)].clip_level[size_t(p)] = std::max(0.1f, ((frame_whites[size_t(n)] - b_np) / span_np) * g_n);
+            const float span_np = std::max(min_sp_n, frame_whites[size_t(n)] - b_np);
+            censor_specs[size_t(n)].clip_level[size_t(p)] = frame_is_ext_float[size_t(n)]
+                ? (((65500.0f - b_np) / span_np) * g_n)
+                : std::max(0.1f, ((frame_whites[size_t(n)] - b_np) / span_np) * g_n);
+        }
+        if (!bracket_exposures && !frame_is_ext_float[size_t(n)]) {
+            const float min_cl = std::min({
+                censor_specs[size_t(n)].clip_level[0], censor_specs[size_t(n)].clip_level[1],
+                censor_specs[size_t(n)].clip_level[2], censor_specs[size_t(n)].clip_level[3]
+            }) - 0.5f * censor_specs[size_t(n)].adc_step;
+            non_aeb_sat_levels[size_t(n)] = frame_is_float[size_t(n)]
+                ? std::min(non_aeb_sat_levels[size_t(n)], min_cl)
+                : std::max(0.1f, std::min(non_aeb_sat_levels[size_t(n)], min_cl));
         }
         if (!raw_clipped_mask[n].empty() && frames_lin[n].size() == size_t(H1) * size_t(W1)) {
             const uint8_t* cm = raw_clipped_mask[n].data();
@@ -10877,19 +12737,54 @@ static int execute_sr_group(
             }
         }
     }
+    int n_unique_companions = 0;
+    for (int n = 1; n < N; ++n) {
+        if (n >= (int)resident_is_dup_exposure.size() || !resident_is_dup_exposure[(size_t)n]) {
+            ++n_unique_companions;
+        }
+    }
+    const bool can_flux_m5b = !is_astro && (n_unique_companions >= 2);
+    const bool auto_flux_m5b = !is_astro && (n_unique_companions >= 4);
+    const bool defer_rgb_psf_to_6b = (cfg.preset == PipelinePreset::SCI || cfg.preset == PipelinePreset::ARC) &&
+        (cfg.psf_iters == 0) && (cfg.rgb_psf_iters > 0);
+    const bool has_main_m5b_budget = reconstruct_any && !cfg.relay_raw && !defer_rgb_psf_to_6b &&
+        (cfg.psf_iters > 0 || cfg.rgb_psf_iters > 0);
+    const bool auto_photo_anchored = (cfg.motion_mode == "standard" && cfg.shutter_mode == "anchor" && temporal_anchor.empty());
+    const bool want_flux_m5b = has_main_m5b_budget &&
+        ((cfg.m5b_mode == "flux" && can_flux_m5b) ||
+         (cfg.m5b_mode == "auto" && auto_flux_m5b && cfg.preset == PipelinePreset::PHOTO && auto_photo_anchored));
+    const bool will_finish_rgb_6b = !out_rgb_path.empty() || !out_rgb_1x_path.empty() ||
+        do_refocus || do_parallax_html || !cfg.bus_export_path.empty();
+    const bool has_6b_m5b_budget = reconstruct_any && will_finish_rgb_6b && (cfg.m5b_mode != "off") &&
+        ((cfg.relay_raw && (requested_cfg.psf_iters > 0 || cfg.rgb_psf_iters > 0)) || (!cfg.relay_raw && defer_rgb_psf_to_6b));
+    const bool want_flux_m5b_6b = has_6b_m5b_budget &&
+        ((cfg.m5b_mode == "flux" && can_flux_m5b) ||
+         (cfg.m5b_mode == "auto" && auto_flux_m5b && requested_cfg.preset == PipelinePreset::PHOTO && auto_photo_anchored));
+
     const bool need_stage4c = reconstruct_any && !is_astro && !cfg.relay_raw &&
         (any_clipped_in_burst || (need_2x && !is_xtrans && N >= 4));
-    const bool need_sources_post_s45 = !cfg.dataset_dir.empty() || cfg.eval_self || use_synthetic_aperture ||
-        want_1x_joint || need_stage4c ||
-        (reconstruct_any && (cfg.ibp_iters > 0 || (!cfg.relay_raw && cfg.denoise_strength > 0) ||
+    const bool m5a_enabled = (cfg.m5a_mode != "off");
+    const bool want_m5a_pass = m5a_enabled && (cfg.ibp_iters > 0 || (!cfg.relay_raw && cfg.denoise_strength > 0));
+    const bool native_refine_enabled = reconstruct_any && cfg.preset == PipelinePreset::PHOTO && !cfg.relay_raw &&
+        !bracket_exposures && cfg.rgb_1x_tier != "fast";
+    const bool flat_band_enabled = reconstruct_any && !need_2x && !cfg.relay_raw && !is_astro && !bracket_exposures &&
+        cfg.chroma_pyr_levels>=5 && cfg.chroma_denoise>0 && N>=4;
+    const bool want_hq_manifold = reconstruct_any && !cfg.relay_raw && !is_xtrans && !is_astro &&
+        !bracket_exposures && auto_photo_anchored && !use_synthetic_aperture &&
+        cfg.chroma_denoise > 0.0f && n_unique_companions >= 7 && H1 >= 24 && W1 >= 24;
+    const bool need_sources_post_s45 = native_refine_enabled || flat_band_enabled || want_flux_m5b || want_flux_m5b_6b ||
+        want_hq_manifold ||
+        !cfg.dataset_dir.empty() || cfg.eval_self || use_synthetic_aperture ||
+        want_1x_joint || need_stage4c || (!need_2x && reconstruct_any && !cfg.relay_raw && N >= 2) ||
+        (reconstruct_any && (want_m5a_pass ||
          cfg.codec_constraint != "off" || cfg.sat_model == "probit"));
 
     const int active_H = need_2x ? H2 : H1;
     const int active_W = need_2x ? W2 : W1;
     const int stream_pref = (cfg.streaming_mode == "on") ? 1 : ((cfg.streaming_mode == "off") ? -1 : 0);
     const auto splan = heraw_stream::plan_streaming_execution(N, H1, W1, need_2x ? 2 : 1, stream_pref, cfg.mem_budget_gb);
-    const bool auto_fits_single_pass = (stream_pref == 0 && cfg.mem_budget_gb >= 4 && N <= 12 &&
-                                        splan.est_full_stack_bytes <= (uint64_t)std::max(4, cfg.mem_budget_gb) * 1024ULL * 1024ULL * 1024ULL);
+    const bool auto_fits_single_pass = (stream_pref == 0 && cfg.mem_budget_gb >= 4.0 && N <= 12 &&
+                                        (double)splan.est_full_stack_bytes <= std::max(4.0, cfg.mem_budget_gb) * 1073741824.0);
     const bool use_stripe_2pass = reconstruct_any && !auto_fits_single_pass && splan.use_streaming && splan.use_stripe;
 
     UninitBuf<float> rgb_2x;
@@ -10904,7 +12799,13 @@ static int execute_sr_group(
     std::vector<float> fisher_comp;
     std::vector<float> joint_1x_delta(want_1x_joint ? (size_t)H1 * (size_t)W1 * 3 : 0, 0.0f);
     bool ran_unified_v3 = false;
-    bool ran_stripe_m5a_q45 = false;
+    bool flux_done_in_stripes = false;
+    heraw_photo_flux::RestoreStats stripe_flux_stats{};
+    int actual_gls_iters = 0;
+    bool actual_jac_prox = false;
+    int tracked_roi_reads = 0;
+    int tracked_full_decode_calls = resident_full_decode_calls;
+    std::vector<int> stripe_boundaries_out_y;
     std::vector<float> sharp_f(sharp_scores.begin(), sharp_scores.end());
     RlWorkspace rl_ws;
     double eta_eff = 0.25, g_eff = 0.0, sig_eff_sq = 1e-10;
@@ -10918,27 +12819,56 @@ static int execute_sr_group(
         c_noise_wv.shot += wctx.mean_q_luma_code_var * wctx.q_nlt_s1;
         c_noise_wv.quad += wctx.mean_q_luma_code_var * wctx.q_nlt_s2;
     }
+    std::array<double, 3> flux_noise2 = {1e-6, 1e-6, 1e-6};
+    std::vector<float> flux_rel_weights;
+    if ((want_flux_m5b || want_flux_m5b_6b) && !frames_lin.empty() && frames_lin[0].size() == (size_t)H1 * (size_t)W1) {
+        const float sat0_fl = (core_noise.frame_saturation_levels && core_noise.frame_saturation_levels[0] > 0.0f)
+            ? core_noise.frame_saturation_levels[0] : 0.985f;
+        flux_noise2 = heraw_photo_flux::estimate_anchor_channel_noise2(
+            frames_lin[0].data(), H1, W1, 0, cfa6x6, sat0_fl,
+            (double)c_noise_wv.read_variance, (double)c_noise_wv.shot);
+        if (bracket_exposures && (int)exposure_stats.gains.size() == N) {
+            flux_rel_weights.assign((size_t)N, 1.0f);
+            const double v0_fl = std::max(1e-8, (double)c_noise_wv.frame_variance(0, 0.18f));
+            for (int n = 1; n < N; ++n) {
+                const double vn_fl = std::max(1e-8, (double)c_noise_wv.frame_variance((size_t)n, 0.18f));
+                flux_rel_weights[(size_t)n] = clamp_f((float)(v0_fl / vn_fl), 0.05f, 16.0f);
+            }
+        }
+    }
     std::vector<float> nlens_otf_re_store, nlens_otf_im_store;
     bool nlens_zones_active = false;
     bool nlens_partial_field = false;
+    float max_emp_lept = 0.0f;
     auto build_empirical_zones_3ch = [&]() {
         std::vector<heraw_core::OpticalZone3Ch> zones3;
         const float psf_scale = need_2x ? 2.0f : 1.0f;
+        const float sig_core = need_2x ? 0.84f : 0.40f;
+        const float sig_cap = need_2x ? 2.50f : 1.25f;
         const float centers[5][2] = {{0.5f, 0.5f}, {0.2f, 0.2f}, {0.8f, 0.2f}, {0.2f, 0.8f}, {0.8f, 0.8f}};
         if (optics.frames > 0) {
             for (size_t i = 0; i < optics.zones.size() && i < 5; ++i) {
                 const auto& z = optics.zones[i];
                 if (!z.mtf50.valid) continue;
+                const double r_tail = (z.mtf10.valid && z.mtf50.value > 1e-4) ? (z.mtf10.value / z.mtf50.value) : 1.75;
+                const float u_lept = (z.mtf50.value >= 0.13) ? clamp_f((float)((r_tail - 1.98) / 0.16), 0.0f, 1.0f) : 0.0f;
+                const float t_lept = u_lept * u_lept * (3.0f - 2.0f * u_lept);
+                max_emp_lept = std::max(max_emp_lept, t_lept);
+                auto cap_emp_sig = [&](float s_meas) -> float {
+                    const float hi = clamp_f(s_meas, sig_core, sig_cap);
+                    return sig_core + t_lept * (hi - sig_core);
+                };
                 const float isotropic = (float)((0.18739 * psf_scale) / std::max(0.03, z.mtf50.value));
                 heraw_core::OpticalZone3Ch mz;
                 mz.cx = centers[i][0]; mz.cy = centers[i][1];
-                mz.sigma_major_px = z.fwhm_major.valid ? (float)(z.fwhm_major.value * psf_scale / heraw_optics::kFwhmPerSigma) : isotropic;
-                mz.sigma_minor_px = z.fwhm_minor.valid ? (float)(z.fwhm_minor.value * psf_scale / heraw_optics::kFwhmPerSigma) : isotropic;
+                mz.sigma_major_px = cap_emp_sig(z.fwhm_major.valid ? (float)(z.fwhm_major.value * psf_scale / heraw_optics::kFwhmPerSigma) : isotropic);
+                mz.sigma_minor_px = cap_emp_sig(z.fwhm_minor.valid ? (float)(z.fwhm_minor.value * psf_scale / heraw_optics::kFwhmPerSigma) : isotropic);
                 mz.angle_rad = z.angle_deg.valid ? (float)(z.angle_deg.value * std::numbers::pi_v<double> / 180.0) : 0.0f;
                 for (int k = 0; k < 3; ++k) {
-                    mz.sigma_rgb_px[k] = z.fwhm_rgb[k].valid
+                    const float raw_rgb = z.fwhm_rgb[k].valid
                         ? (float)(z.fwhm_rgb[k].value * psf_scale / heraw_optics::kFwhmPerSigma)
-                        : mz.sigma_major_px;
+                        : (z.fwhm_major.valid ? (float)(z.fwhm_major.value * psf_scale / heraw_optics::kFwhmPerSigma) : isotropic);
+                    mz.sigma_rgb_px[k] = cap_emp_sig(raw_rgb);
                 }
                 mz.valid = true;
                 zones3.push_back(mz);
@@ -11076,6 +13006,11 @@ static int execute_sr_group(
         const std::vector<std::vector<float>>& slice_fx,
         const std::vector<std::vector<float>>& slice_mw,
         heraw_core::StageStats& stats_out, double& dt_out, bool allow_gpu) -> bool {
+        if (!m5a_enabled) {
+            stats_out = {};
+            dt_out = 0.0;
+            return true;
+        }
         const auto start = std::chrono::steady_clock::now();
         heraw_core::UnifiedGlsOptions uo;
         uo.out_scale = need_2x ? 2 : 1;
@@ -11094,15 +13029,16 @@ static int execute_sr_group(
         uo.wavelet_deadzone_halfwidth = wctx.active ? (1.25f * wctx.mean_q_luma_code_std) : 0.0f;
         uo.jacobian_prox_strength = (!cfg.relay_raw && cfg.denoise_strength > 0.0f)
             ? clamp_f(0.35f * cfg.chroma_denoise, 0.0f, 0.65f) : 0.0f;
-        uo.origin_y = origin_y_1x;
-        uo.full_h = H1;
+        uo.origin_y = cfg.crop_origin_y_1x + origin_y_1x;
+        uo.origin_x = cfg.crop_origin_x_1x;
+        uo.full_h = geom_contract.effective_full_H1(H1);
+        uo.full_w = geom_contract.effective_full_W1(W1);
         bool m5a_gpu_done = false;
-        const bool has_radial_lca = (std::fabs(uo.lca_r_k1) + std::fabs(uo.lca_r_k2) +
-            std::fabs(uo.lca_b_k1) + std::fabs(uo.lca_b_k2)) > 1e-7f;
-        if (allow_gpu && cfg.backend != heraw_gpu::BackendPref::CPU && !gpu_auto_disabled &&
-            !(origin_y_1x > 0 && has_radial_lca)) {
+        if (allow_gpu && cfg.backend != heraw_gpu::BackendPref::CPU && !gpu_auto_disabled) {
             heraw_gpu::M5aGlsGpuJob m5a_job;
             m5a_job.H1 = sub_H1; m5a_job.W1 = W1; m5a_job.N = N;
+            m5a_job.full_H1 = uo.full_h; m5a_job.full_W1 = uo.full_w;
+            m5a_job.origin_y = uo.origin_y; m5a_job.origin_x = uo.origin_x;
             m5a_job.out_scale = uo.out_scale;
             m5a_job.n_threads = n_threads;
             m5a_job.tile = core_execution.tile;
@@ -11141,6 +13077,8 @@ static int execute_sr_group(
                 stats_out.rms_update = m5a_job.out_rms_update;
                 stats_out.samples = m5a_job.out_samples;
                 stats_out.changed = m5a_job.out_changed;
+                stats_out.gls_active_tiles = m5a_job.out_gls_active_tiles;
+                stats_out.gls_total_tiles = m5a_job.out_gls_total_tiles;
                 stats_out.iterations = m5a_job.out_iterations;
             } else if (cfg.backend == heraw_gpu::BackendPref::GPU) {
                 log_err("Error: GPU M5-A backend failed: %s\n", m5a_job.out_err.c_str());
@@ -11224,8 +13162,9 @@ static int execute_sr_group(
             }
         };
 
-        const float opt_cy = 0.5f * (float)H1, opt_cx = 0.5f * (float)W1;
-        const float inv_opt_r = 1.0f / std::max(1.0f, std::max(opt_cy, opt_cx));
+        const float opt_cy = geom_contract.local_opt_cy_1x(H1, 0);
+        const float opt_cx = geom_contract.local_opt_cx_1x(W1, 0);
+        const float inv_opt_r = geom_contract.inv_opt_radius_1x(H1, W1);
         auto chroma_lca_ois = [&](int ch, int n, float gy, float gx, float& dy_add, float& dx_add) {
             if (ch == 1) { dy_add = 0.0f; dx_add = 0.0f; return; }
             const int b = (ch == 2) ? 1 : 0;
@@ -11529,8 +13468,9 @@ static int execute_sr_group(
                    wy * ((1.0 - wx) * p10 + wx * p11);
         };
 
-        const float opt_cy_j = 0.5f * (float)H1, opt_cx_j = 0.5f * (float)W1;
-        const float inv_opt_r_j = 1.0f / std::max(1.0f, std::max(opt_cy_j, opt_cx_j));
+        const float opt_cy_j = geom_contract.local_opt_cy_1x(H1, 0);
+        const float opt_cx_j = geom_contract.local_opt_cx_1x(W1, 0);
+        const float inv_opt_r_j = geom_contract.inv_opt_radius_1x(H1, W1);
         parallel_for_rows(ty_cnt, n_threads, [&](int r0, int r1, int) {
             std::vector<double> B_vec, U_vec, J_vec, w_vec, y_vec;
             heraw_spec::ArrowHeadSchurSolver schur;
@@ -11561,7 +13501,8 @@ static int execute_sr_group(
                     for (int k = 0; k < N; ++k) {
                         B_vec.clear(); U_vec.clear(); J_vec.clear(); w_vec.clear(); y_vec.clear();
                         const float sat_k = (bracket_exposures && k < (int)exposure_stats.saturation_levels.size())
-                            ? 0.94f * exposure_stats.saturation_levels[k] : 0.94f;
+                            ? 0.94f * exposure_stats.saturation_levels[k]
+                            : (0.94f * ((size_t)k < non_aeb_sat_levels.size() ? non_aeb_sat_levels[(size_t)k] : 1.0f));
                         int m_obs = 0;
                         for (int rl = l_y0; rl < l_y1; ++rl) {
                             const float hy = clamp_f(0.5f * (float)rl, 0.0f, (float)std::max(0, sub_Hh - 1));
@@ -11614,7 +13555,7 @@ static int execute_sr_group(
                                 const float v_obs = slice_frames[k][(size_t)best_yy * W1 + best_xx];
                                 if (!std::isfinite(v_obs) || v_obs >= sat_k) continue;
                                 const double base_k = (k == 0)
-                                    ? (double)slice_rgb_2x[((size_t)ry2 * W2 + rx2) * 3 + best_ch]
+                                    ? bilerp_2x_ch(2.0f * (float)rl, 2.0f * (float)c, best_ch)
                                     : bilerp_2x_ch(2.0f * ((float)rl + ((float)best_yy - sy)),
                                                    2.0f * ((float)c  + ((float)best_xx - sx)), best_ch);
                                 const double resid = (double)v_obs - base_k;
@@ -11709,16 +13650,96 @@ static int execute_sr_group(
     };
 
     heraw_eval::StreamingSplitHalfFrc split_frc;
+    nj_phase::Plan observed_phase;
+    const bool need_post_rigid_censored = need_2x && !cfg.child_area_centers() && !cfg.relay_raw && !bracket_exposures && any_clipped_in_burst;
     std::vector<double> patch_phi_2d, patch_phi_x, patch_phi_y, patch_n_eff;
     double tracked_loo_chi2 = -1.0;
-    const bool allow_photo_hl_prior = (cfg.preset == PipelinePreset::PHOTO && !is_astro);
+    const bool allow_photo_hl_prior = (cfg.preset == PipelinePreset::PHOTO && !is_astro && !any_ext_float_burst && !cfg.relay_raw);
     size_t photo_hl_prior_px = 0;
     std::vector<uint8_t> bound_only_rgb_mask((size_t)active_H * (size_t)active_W, 0u);
+    std::vector<uint8_t> photo_completion_mask(
+        allow_photo_hl_prior && any_clipped_in_burst && !need_2x ? (size_t)H1 * W1 : 0u, 0u);
+
+    // Track 4 (A12): Two-scale wide spherical aberration skirt pre-subtraction when .nlens declares skirt.weight > 0.005
+    bool nlens_skirt_logged = false;
+    auto apply_nlens_wide_skirt_presub = [&](float* rgb_io, int H_s, int W_s, int out_sc, int slice_origin_y_1x = 0) {
+        if (!nlens_prof.loaded || is_astro || !rgb_io || H_s < 32 || W_s < 32) return;
+        const double pitch_um = (cam_pixel_pitch_um > 0.2f) ? (double)cam_pixel_pitch_um : 4.35;
+        const auto fp_c = heraw_nlens::evaluate_field_point(
+            nlens_prof, focal_mm > 0.5f ? focal_mm : 50.0,
+            focus_distance_m > 0.05f ? focus_distance_m : 10.0,
+            lens_aperture > 0.5f ? lens_aperture : 2.8,
+            0.0, 0.0, pitch_um, out_sc, 0.0);
+        const float w_sk = (float)std::clamp(fp_c.skirt.weight, 0.0, 0.28);
+        const float sig_out_px = (float)((fp_c.skirt.sigma_um / std::max(0.5, pitch_um)) * (double)out_sc);
+        if (w_sk <= 0.005f || sig_out_px < 2.2f) return;
+        const float eff_sig = clamp_f(sig_out_px, 2.2f, 28.0f);
+        const float sat0_s = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
+        const float wr = std::max(0.25f, cam_wb[0]), wb_c = std::max(0.25f, cam_wb[2]);
+        const float inv_wsum = 1.0f / (wr + 2.0f + wb_c);
+        std::vector<float> y_lum((size_t)H_s * (size_t)W_s), y_blur((size_t)H_s * (size_t)W_s);
+        parallel_for_rows(H_s, n_threads, [&](int r0, int r1, int) {
+            for (int r = r0; r < r1; ++r) {
+                const float* sp = rgb_io + (size_t)r * W_s * 3;
+                float* dp = y_lum.data() + (size_t)r * W_s;
+                for (int c = 0; c < W_s; ++c) {
+                    dp[c] = std::min(0.95f * sat0_s, (wr * sp[c * 3 + 0] + 2.0f * sp[c * 3 + 1] + wb_c * sp[c * 3 + 2]) * inv_wsum);
+                }
+            }
+        });
+        sep_gaussian_2d(y_lum.data(), y_blur.data(), H_s, W_s, eff_sig, n_threads);
+        const float gain_sk = w_sk / std::max(0.65f, 1.0f - w_sk);
+        const float n_knee = 3.0f * std::max(1e-5f, resid_noise_2x);
+        const int orig_W1_s = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
+        const int orig_H1_s = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
+        const int band_H1_s = std::max(1, H_s / std::max(1, out_sc));
+        const double win_x0_mm_s = ((double)cfg.crop_origin_x_1x - 0.5 * (double)orig_W1_s) * pitch_um * 1e-3;
+        const double win_x1_mm_s = ((double)(cfg.crop_origin_x_1x + W1) - 0.5 * (double)orig_W1_s) * pitch_um * 1e-3;
+        const double win_y0_mm_s = ((double)(cfg.crop_origin_y_1x + slice_origin_y_1x) - 0.5 * (double)orig_H1_s) * pitch_um * 1e-3;
+        const double win_y1_mm_s = ((double)(cfg.crop_origin_y_1x + slice_origin_y_1x + band_H1_s) - 0.5 * (double)orig_H1_s) * pitch_um * 1e-3;
+        const double eff_foc_s = focal_mm > 0.5f ? focal_mm : 50.0;
+        const double eff_dist_s = focus_distance_m > 0.05f ? focus_distance_m : 10.0;
+        const double eff_fnum_s = lens_aperture > 0.5f ? lens_aperture : 2.8;
+        parallel_for_rows(H_s, n_threads, [&](int r0, int r1, int) {
+            for (int r = r0; r < r1; ++r) {
+                float* dp = rgb_io + (size_t)r * W_s * 3;
+                const float* yl = y_lum.data() + (size_t)r * W_s;
+                const float* yb = y_blur.data() + (size_t)r * W_s;
+                const double y_mm = win_y0_mm_s + (((double)r + 0.5) / (double)H_s) * (win_y1_mm_s - win_y0_mm_s);
+                for (int c = 0; c < W_s; ++c) {
+                    if (nlens_partial_field) {
+                        const double x_mm = win_x0_mm_s + (((double)c + 0.5) / (double)W_s) * (win_x1_mm_s - win_x0_mm_s);
+                        if (!heraw_nlens::does_box_intersect_profile_field_hull(
+                                nlens_prof, eff_foc_s, eff_dist_s, eff_fnum_s,
+                                x_mm, x_mm, y_mm, y_mm)) {
+                            continue;
+                        }
+                    }
+                    const float peak = std::max({dp[c * 3 + 0], dp[c * 3 + 1], dp[c * 3 + 2]});
+                    if (peak >= 0.88f * sat0_s) continue;
+                    const float y0 = std::max(0.0f, yl[c]);
+                    const float snr_g = y0 / (y0 + n_knee);
+                    const float dy = gain_sk * snr_g * (yl[c] - yb[c]);
+                    dp[c * 3 + 0] += dy / wr;
+                    dp[c * 3 + 1] += dy;
+                    dp[c * 3 + 2] += dy / wb_c;
+                }
+            }
+        });
+        if (!nlens_skirt_logged) {
+            nlens_skirt_logged = true;
+            log_err("[NLens-A12] Wide spherical skirt pre-subtraction: w=%.3f, sigma=%.2f px (%dx).\n", w_sk, eff_sig, out_sc);
+        }
+    };
 
     if (reconstruct_any) {
         cost_mark("modulation-canvas");
         heraw_gpu::Stage45GpuJob gjob;
         gjob.H1 = H1; gjob.W1 = W1; gjob.N = N; gjob.n_threads = n_threads;
+        gjob.opt_full_H1 = geom_contract.effective_full_H1(H1);
+        gjob.opt_full_W1 = geom_contract.effective_full_W1(W1);
+        gjob.opt_origin_y = cfg.crop_origin_y_1x;
+        gjob.opt_origin_x = cfg.crop_origin_x_1x;
         gjob.is_clean_plate = (cfg.motion_mode == "clean-plate" || cfg.motion_mode == "strobe" || cfg.motion_mode == "focus-stack");
         gjob.is_virtual_nd = false;
         gjob.is_astro = is_astro;
@@ -11768,7 +13789,7 @@ static int execute_sr_group(
         gjob.psf_iters = cfg.psf_iters;
         gjob.psf_sigma = cfg.psf_sigma;
         gjob.edge_polish = cfg.edge_polish;
-        gjob.glint_desat = cfg.glint_desat;
+        gjob.glint_desat = cfg.glint_desat && !any_ext_float_burst;
         gjob.rgb_2x_out = active_rgb;
         gjob.eta_quarter_out = fusion_eta.empty() ? nullptr : fusion_eta.data();
 
@@ -11799,18 +13820,19 @@ static int execute_sr_group(
             gjob.tile_spec_px = q3_tspec.tile_px;
         }
         gjob.highlight_mode = (cfg.highlight_mode == "oklab-stage") ? 1 : (cfg.highlight_mode == "hard-clip" ? 2 : 0);
+        gjob.chroma_pyr_levels = cfg.chroma_pyr_levels;
 
         heraw_stream::StreamingTelemetry stel;
         stel.streaming_active = splan.use_streaming;
         stel.stripe_mode = splan.use_stripe;
-        stel.budget_bytes = (uint64_t)std::max(1, cfg.mem_budget_gb) * 1024ULL * 1024ULL * 1024ULL;
+        stel.budget_bytes = (uint64_t)(std::clamp(cfg.mem_budget_gb, 0.0625, 256.0) * 1073741824.0);
         stel.stripe_height_1x = splan.stripe_h1;
         stel.num_stripes = splan.n_stripes;
         stel.effective_tier = splan.effective_tier;
-        stel.full_decode_calls = 1;
+        stel.full_decode_calls = resident_full_decode_calls;
         gjob.max_tile_pixels = SIZE_MAX;
         if (splan.use_streaming && !auto_fits_single_pass) {
-            gjob.tile_size_1x = std::clamp(splan.stripe_h1, 256, 1536);
+            gjob.tile_size_1x = std::clamp(splan.stripe_h1, 128, 1536);
         } else if ((size_t)H1 * (size_t)W1 <= 52000000ULL && N <= 8) {
             gjob.tile_size_1x = 0;
         } else if (N > 16) {
@@ -11818,34 +13840,78 @@ static int execute_sr_group(
         }
         ran_unified_v3 = true;
 
+        // Precompute invariant global Stage 4/5 statistics from g0_ha_1x + frames_lin BEFORE whole/stripe branch
+        // so --streaming off and --streaming on share identical global_eta, global_mean_g, edge_p80, and VST range.
+        double pass1_mean_g = 0.08;
+        float pass1_edge_p80 = 0.01f;
+        double pass1_eta = 0.25;
+        float mn_g = 0.0f, mx_g = 1.0f;
+        if (reconstruct_any && !frames_lin.empty() && !g0_ha_1x.empty()) {
+            const size_t n1x = (size_t)H1 * (size_t)W1;
+            double gm_sum = 0.0;
+            for (size_t i = 0; i < n1x; i += 16) gm_sum += std::max(0.0f, g0_ha_1x[i]);
+            pass1_mean_g = gm_sum / double((n1x + 15) / 16);
+            std::vector<float> p1_edges;
+            for (int r = 0; r < H1; r += 8)
+                for (int c = 0; c + 2 < W1; c += 8)
+                    p1_edges.push_back(std::fabs(g0_ha_1x[(size_t)r * W1 + c + 2] - g0_ha_1x[(size_t)r * W1 + c]));
+            if (!p1_edges.empty()) pass1_edge_p80 = quick_percentile(p1_edges, 0.80f);
+            mn_g = frames_lin[0][0]; mx_g = mn_g;
+            for (int n = 0; n < N; ++n) {
+                const auto& fr = frames_lin[n];
+                for (size_t i = 0; i < fr.size(); i += 16) {
+                    mn_g = std::min(mn_g, fr[i]);
+                    mx_g = std::max(mx_g, fr[i]);
+                }
+            }
+            for (size_t i = 0; i < n1x; i += 16) {
+                mn_g = std::min(mn_g, g0_ha_1x[i]);
+                mx_g = std::max(mx_g, g0_ha_1x[i]);
+            }
+            gjob.global_mean_g = pass1_mean_g;
+            gjob.global_edge_p80 = pass1_edge_p80;
+            pass1_eta = heraw_gpu::compute_global_eta_direct_v3(gjob);
+            gjob.global_eta = pass1_eta;
+            gjob.global_min_g = mn_g;
+            gjob.global_max_g = mx_g;
+            gjob.has_global_g_range = true;
+        }
+
         // Track 5 (A14): Streaming <= 4.75 MiB 16-patch Split-Half Stage-4A Linear-Green Repeatability
         // Accumulated BEFORE stripe compression or release_burst_sources() so even 256-frame bursts need zero RAW reload!
         if (reconstruct_any && !frames_lin.empty() && H1 >= 64 && W1 >= 64) {
             const float sat0_frc = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
             split_frc.init_from_anchor(frames_lin[0].data(), H1, W1, need_2x ? 2 : 1, &cfa6x6[0][0], 0.85f * sat0_frc);
-            std::vector<std::array<float, 2>> global_shifts_frc((size_t)N, {0.0f, 0.0f});
+            std::vector<int> uniq_frc_idx;
+            uniq_frc_idx.reserve((size_t)N);
+            for (int n = 0; n < N; ++n) {
+                if (n == 0 || !resident_is_dup_exposure[(size_t)n]) uniq_frc_idx.push_back(n);
+            }
+            std::vector<std::array<float, 2>> global_shifts_frc(uniq_frc_idx.size(), {0.0f, 0.0f});
             if (Hh > 0 && Wh > 0) {
                 const size_t mid_hi = (size_t)(Hh / 2) * Wh + (Wh / 2);
-                for (int n = 1; n < N; ++n) {
+                for (size_t ui = 1; ui < uniq_frc_idx.size(); ++ui) {
+                    const int n = uniq_frc_idx[ui];
                     if (!flows_fy[n].empty() && !flows_fx[n].empty()) {
-                        global_shifts_frc[(size_t)n] = {2.0f * flows_fy[n][mid_hi], 2.0f * flows_fx[n][mid_hi]};
+                        global_shifts_frc[ui] = {2.0f * flows_fy[n][mid_hi], 2.0f * flows_fx[n][mid_hi]};
                     }
                 }
             }
             const std::vector<int> frc_parities = heraw_eval::StreamingSplitHalfFrc::choose_phase_balanced_parities(global_shifts_frc);
-            for (int n = 0; n < N; ++n) {
+            for (size_t ui = 0; ui < uniq_frc_idx.size(); ++ui) {
+                const int n = uniq_frc_idx[ui];
                 const float sat_n = core_noise.frame_saturation_levels ? (0.92f * core_noise.frame_saturation_levels[n]) : 0.90f;
                 const float v_n = std::max(1e-8f, core_noise.frame_variance((size_t)n, 0.18f));
                 const float v_0 = std::max(1e-8f, core_noise.frame_variance(0, 0.18f));
                 const float fw_rel = clamp_f(v_0 / v_n, 0.05f, 16.0f);
                 split_frc.accumulate_frame(
-                    n, frames_lin[n].data(),
+                    (int)ui, frames_lin[n].data(),
                     (n > 0 && !flows_fy[n].empty()) ? flows_fy[n].data() : nullptr,
                     (n > 0 && !flows_fx[n].empty()) ? flows_fx[n].data() : nullptr,
                     (n > 0 && !mw_half[n].empty()) ? mw_half[n].data() : nullptr,
                     Hh, Wh,
                     nullptr, nullptr,
-                    fw_rel, sat_n, frc_parities[(size_t)n]);
+                    fw_rel, sat_n, frc_parities[ui]);
             }
             const int crop_1x_p = heraw_eval::StreamingSplitHalfFrc::PATCH_N / (need_2x ? 2 : 1);
             auto push_schur_at_half = [&](int hr, int hc) {
@@ -11854,9 +13920,9 @@ static int execute_sr_group(
                 const size_t hi = (size_t)hr * Wh + hc;
                 std::vector<std::array<float, 2>> p_shifts;
                 std::vector<float> p_weights;
-                p_shifts.reserve((size_t)N);
-                p_weights.reserve((size_t)N);
-                for (int n = 0; n < N; ++n) {
+                p_shifts.reserve(uniq_frc_idx.size());
+                p_weights.reserve(uniq_frc_idx.size());
+                for (int n : uniq_frc_idx) {
                     const float mw = (n == 0 || mw_half[n].empty()) ? 1.0f : mw_half[n][hi];
                     if (mw < 0.20f) continue;
                     const float dy = (n == 0 || flows_fy[n].empty()) ? 0.0f : (2.0f * flows_fy[n][hi]);
@@ -11886,35 +13952,303 @@ static int execute_sr_group(
             }
         }
 
-        if (use_stripe_2pass) {
-            ran_stripe_m5a_q45 = true;
-            const int out_s = need_2x ? 2 : 1;
-            const size_t n1x = (size_t)H1 * (size_t)W1;
-            double gm_sum = 0.0;
-            for (size_t i = 0; i < n1x; i += 16) gm_sum += std::max(0.0f, g0_ha_1x[i]);
-            const double pass1_mean_g = gm_sum / double((n1x + 15) / 16);
-            std::vector<float> p1_edges;
-            for (int r = 0; r < H1; r += 8)
-                for (int c = 0; c + 2 < W1; c += 8)
-                    p1_edges.push_back(std::fabs(g0_ha_1x[(size_t)r * W1 + c + 2] - g0_ha_1x[(size_t)r * W1 + c]));
-            const float pass1_edge_p80 = quick_percentile(p1_edges, 0.80f);
-            p1_edges.clear(); p1_edges.shrink_to_fit();
+        if (((need_2x && cfg.child_area_centers()) || !need_2x) && reconstruct_any && !is_astro &&
+            cfg.shutter_mode == "anchor" && cfg.motion_mode == "standard" && !cfg.relay_raw && !frames_lin.empty()) {
+            observed_phase = nj_phase::prepare(H1, W1, cfa6x6, frames_lin, flows_fy, flows_fx);
+        }
 
-            gjob.global_mean_g = pass1_mean_g;
-            gjob.global_edge_p80 = pass1_edge_p80;
-            const double pass1_eta = heraw_gpu::compute_global_eta_direct_v3(gjob);
-            float mn_g = frames_lin[0][0], mx_g = mn_g;
-            for (int n = 0; n < N; ++n) {
-                const auto& fr = frames_lin[n];
-                for (size_t i = 0; i < fr.size(); i += 16) {
-                    mn_g = std::min(mn_g, fr[i]);
-                    mx_g = std::max(mx_g, fr[i]);
+        heraw_hq_manifold::HqManifoldCombinedStats hqm_agg{};
+        double hqm_rms_sq[3] = {0.0, 0.0, 0.0};
+        size_t hqm_weight_px = 0;
+        double hqm_sec_tot = 0.0;
+
+        auto run_post_stage45_band = [&](
+            float* band_rgb, int sub_H1, int sy0, int core_y0_1x, int core_y1_1x,
+            const float* band_fcomp,
+            const std::vector<std::vector<float>>& band_frames,
+            const std::vector<std::vector<float>>& band_fy,
+            const std::vector<std::vector<float>>& band_fx,
+            const std::vector<std::vector<float>>& band_mw,
+            uint8_t* band_bmask, std::vector<uint8_t>& band_completion,
+            heraw_core::StageStats& m5a_agg_io, double& m5a_sec_io,
+            size_t& q4_px_io, size_t& q5_px_io, size_t& coloc_px_io,
+            bool log_whole_band) -> bool {
+            const int band_out_s = need_2x ? 2 : 1;
+            const int band_aH = sub_H1 * band_out_s;
+            if (need_stage4c && !band_frames.empty()) {
+                heraw_s4c::Stage4cOpticsShift s4c_opt;
+                s4c_opt.full_H1 = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
+                s4c_opt.full_W1 = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
+                s4c_opt.origin_y_1x = cfg.crop_origin_y_1x + sy0;
+                s4c_opt.origin_x_1x = cfg.crop_origin_x_1x;
+                s4c_opt.lca_r_k1 = lca_coeffs[0]; s4c_opt.lca_r_k2 = lca_coeffs[1];
+                s4c_opt.lca_b_k1 = lca_coeffs[2]; s4c_opt.lca_b_k2 = lca_coeffs[3];
+                s4c_opt.frame_ois_shifts = &frame_ois_shifts;
+                if (any_clipped_in_burst) {
+                    photo_hl_prior_px += heraw_s4c::enforce_censored_site_projections(
+                        band_rgb, sub_H1, W1, band_out_s, core_y0_1x, core_y1_1x,
+                        cfa6x6, band_frames, band_fy, band_fx, band_mw, censor_specs, s4c_opt,
+                        {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
+                        allow_photo_hl_prior, band_bmask,
+                        band_completion.empty() ? nullptr : band_completion.data());
+                }
+                if (need_2x && !is_xtrans && N >= 4) {
+                    const bool lock_s4c_pb = (N >= 5 && !is_astro && !bracket_exposures && !cfg.relay_raw &&
+                                              sub_H1 >= 32 && W1 >= 32);
+                    std::vector<float> pre_s4c;
+                    if (lock_s4c_pb) {
+                        pre_s4c.assign(band_rgb, band_rgb + (size_t)band_aH * (size_t)(W1 * 2) * 3u);
+                    }
+                    heraw_s4c::reconstruct_sublattice_and_nyquist_subspace(
+                        band_rgb, sub_H1, W1, core_y0_1x, core_y1_1x,
+                        cfa6x6, {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
+                        band_frames, band_fy, band_fx, band_mw, censor_specs, s4c_opt,
+                        core_execution.parallel);
+                    if (lock_s4c_pb) {
+                        uint8_t band_cfa[6][6]{};
+                        for (int r6 = 0; r6 < 6; ++r6)
+                            for (int c6 = 0; c6 < 6; ++c6) band_cfa[r6][c6] = cfa6x6[(sy0 + r6) % 6][c6];
+                        heraw_motion_surface::passband_lock_stage4c_band_2x(
+                            pre_s4c.data(), band_rgb, sub_H1, W1, core_y0_1x, core_y1_1x,
+                            band_cfa, band_frames, band_fy, band_fx, band_mw,
+                            resident_is_dup_exposure, core_noise.frame_saturation_levels,
+                            pg_sig0_sq, pg_gain, lca_coeffs, &frame_ois_shifts,
+                            geom_contract.local_opt_cy_1x(H1, sy0),
+                            geom_contract.local_opt_cx_1x(W1),
+                            geom_contract.inv_opt_radius_1x(H1, W1));
+                    }
                 }
             }
-            for (size_t i = 0; i < n1x; i += 16) {
-                mn_g = std::min(mn_g, g0_ha_1x[i]);
-                mx_g = std::max(mx_g, g0_ha_1x[i]);
+            if (reconstruct_any && !cfg.relay_raw && !need_2x && !is_xtrans && N >= 4 && !is_astro &&
+                !band_frames.empty() && cfg.rgb_1x_tier != "fast" && cfg.direct1x_mode != "off") {
+                const auto t_d1 = std::chrono::steady_clock::now();
+                const auto rmode = (cfg.direct1x_mode == "2fold")
+                    ? heraw_direct1x::RiskMode::O1_2FOLD
+                    : heraw_direct1x::RiskMode::ON_LOO;
+                const float sat0_d1 = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
+                const float sig_g_d1 = std::sqrt(std::max(1e-12f, (float)pg_sig0_sq));
+                const float gain_g_d1 = std::max(0.0f, (float)pg_gain);
+                double mean_w_d1 = 0.0;
+                const size_t d1_upd = heraw_direct1x::apply_bayer_1x_flow_router(
+                    band_rgb, sub_H1, W1, cfa6x6,
+                    band_frames, band_fy, band_fx, band_mw,
+                    sig_g_d1, sat0_d1, rmode, log_whole_band ? &mean_w_d1 : nullptr, n_threads, gain_g_d1);
+                if (log_whole_band) {
+                    log_err("[Direct-1x] Same-color risk router (%s): updated=%zu R/B sites, w_global=%.4f (%.3fs).\n",
+                        (rmode == heraw_direct1x::RiskMode::O1_2FOLD) ? "O(1)-2fold" : "O(N)-LOO",
+                        d1_upd, mean_w_d1, elapsed_s(t_d1));
+                }
             }
+            if (reconstruct_any && want_m5a_pass) {
+                heraw_core::StageStats st_s;
+                double m5a_dt = 0.0;
+                const int core_h_1x = core_y1_1x - core_y0_1x;
+                if (core_h_1x > 0 && sub_H1 > core_h_1x + 192 && !band_frames.empty()) {
+                    const int my0 = (std::max(0, core_y0_1x - 64) / 64) * 64;
+                    int my1 = std::min(sub_H1, ((core_y1_1x + 64 + 63) / 64) * 64);
+                    if (((my1 - my0) & 1) != 0 && my1 < sub_H1) ++my1;
+                    const int m5_H1 = my1 - my0;
+                    const int m5_Hh = m5_H1 / 2;
+                    std::vector<std::vector<float>> m5_frames((size_t)N), m5_fy((size_t)N), m5_fx((size_t)N), m5_mw((size_t)N);
+                    for (int n = 0; n < N; ++n) {
+                        m5_frames[(size_t)n].assign(
+                            band_frames[(size_t)n].data() + (size_t)my0 * (size_t)W1,
+                            band_frames[(size_t)n].data() + (size_t)my1 * (size_t)W1);
+                        auto slice_h = [&](const std::vector<float>& s_in, std::vector<float>& d_out) {
+                            if (s_in.empty()) return;
+                            d_out.assign(s_in.data() + (size_t)(my0 / 2) * (size_t)Wh,
+                                         s_in.data() + (size_t)(my0 / 2 + m5_Hh) * (size_t)Wh);
+                        };
+                        slice_h(band_fy[(size_t)n], m5_fy[(size_t)n]);
+                        slice_h(band_fx[(size_t)n], m5_fx[(size_t)n]);
+                        slice_h(band_mw[(size_t)n], m5_mw[(size_t)n]);
+                    }
+                    float* m5_rgb = band_rgb + (size_t)(my0 * band_out_s) * (size_t)active_W * 3u;
+                    const float* m5_fcomp = band_fcomp ? (band_fcomp + (size_t)(my0 * band_out_s) * (size_t)active_W) : nullptr;
+                    if (!run_m5a_slice(m5_rgb, m5_H1, sy0 + my0, m5_fcomp,
+                                       m5_frames, m5_fy, m5_fx, m5_mw, st_s, m5a_dt, true)) {
+                        return false;
+                    }
+                } else {
+                    if (!run_m5a_slice(band_rgb, sub_H1, sy0, band_fcomp,
+                                       band_frames, band_fy, band_fx, band_mw, st_s, m5a_dt, true)) {
+                        return false;
+                    }
+                }
+                m5a_agg_io.before += st_s.before;
+                m5a_agg_io.after += st_s.after;
+                m5a_agg_io.samples += st_s.samples;
+                m5a_agg_io.changed += st_s.changed;
+                m5a_agg_io.gls_active_tiles += st_s.gls_active_tiles;
+                m5a_agg_io.gls_total_tiles += st_s.gls_total_tiles;
+                m5a_agg_io.iterations = std::max(m5a_agg_io.iterations, st_s.iterations);
+                m5a_sec_io += m5a_dt;
+                if (any_clipped_in_burst && !band_frames.empty()) {
+                    heraw_s4c::Stage4cOpticsShift s4c_opt;
+                    s4c_opt.full_H1 = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
+                    s4c_opt.full_W1 = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
+                    s4c_opt.origin_y_1x = cfg.crop_origin_y_1x + sy0;
+                    s4c_opt.origin_x_1x = cfg.crop_origin_x_1x;
+                    s4c_opt.lca_r_k1 = lca_coeffs[0]; s4c_opt.lca_r_k2 = lca_coeffs[1];
+                    s4c_opt.lca_b_k1 = lca_coeffs[2]; s4c_opt.lca_b_k2 = lca_coeffs[3];
+                    s4c_opt.frame_ois_shifts = &frame_ois_shifts;
+                    photo_hl_prior_px += heraw_s4c::enforce_censored_site_projections(
+                        band_rgb, sub_H1, W1, band_out_s, core_y0_1x, core_y1_1x,
+                        cfa6x6, band_frames, band_fy, band_fx, band_mw, censor_specs, s4c_opt,
+                        {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
+                        allow_photo_hl_prior, band_bmask,
+                        band_completion.empty() ? nullptr : band_completion.data());
+                }
+            }
+            if (native_refine_enabled && !need_2x && !band_frames.empty()) {
+                heraw_s4c::refine_preserving_completion(band_rgb, band_completion, [&] {
+                    nj_col::refine_flow(
+                        band_rgb, sub_H1, W1, cfa6x6, band_frames,
+                        &band_fy, &band_fx, &band_mw, &resident_is_dup_exposure,
+                        pg_sig0_sq, pg_gain,
+                        cfg.crop_origin_y_1x + sy0, cfg.crop_origin_x_1x,
+                        core_y0_1x, 0, core_y1_1x, W1, n_threads);
+                });
+                if (N >= 2) {
+                    nj_1x::complete_missing_colour_strokes_1x(
+                        band_rgb, sub_H1, W1, cfa6x6, band_frames,
+                        cfg.crop_origin_y_1x + sy0, cfg.crop_origin_x_1x, pg_sig0_sq, pg_gain,
+                        core_y0_1x, 0, core_y1_1x, W1, n_threads,
+                        band_completion.empty() ? nullptr : band_completion.data(),
+                        static_cast<size_t>(sy0) * static_cast<size_t>(W1) * 3u,
+                        nullptr,
+                        &band_fy, &band_fx, &band_mw, &resident_is_dup_exposure);
+                }
+            }
+            if (want_hq_manifold && !band_frames.empty() && sub_H1 >= 24 && W1 >= 24) {
+                const auto t_hqm = std::chrono::steady_clock::now();
+                const float sat0_hqm = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
+                int hq_y0 = std::max(0, core_y0_1x - 48);
+                int hq_y1 = std::min(sub_H1, core_y1_1x + 48);
+                if (hq_y1 - hq_y0 < 24) {
+                    hq_y0 = 0;
+                    hq_y1 = sub_H1;
+                }
+                const int hq_h = hq_y1 - hq_y0;
+                const int hq_Ho = hq_h * band_out_s;
+                float* hq_rgb_ptr = band_rgb + (size_t)(hq_y0 * band_out_s) * (size_t)active_W * 3u;
+                std::vector<std::pair<size_t, float>> bmask_saved;
+                if (band_bmask) {
+                    const size_t apx_off = (size_t)(hq_y0 * band_out_s) * (size_t)active_W;
+                    const size_t n_apx = (size_t)hq_Ho * (size_t)active_W;
+                    for (size_t pi = 0; pi < n_apx; ++pi) {
+                        if (band_bmask[apx_off + pi]) {
+                            for (int c = 0; c < 3; ++c) {
+                                bmask_saved.emplace_back(pi * 3u + (size_t)c, hq_rgb_ptr[pi * 3u + (size_t)c]);
+                            }
+                        }
+                    }
+                }
+                heraw_hq_manifold::HqManifoldCombinedStats hq_st{};
+                auto run_hqm = [&]() {
+                    hq_st = heraw_hq_manifold::run_hq_manifold_and_rb_peaks(
+                        hq_rgb_ptr, hq_Ho, active_W, band_out_s,
+                        sub_H1, W1, sy0, cfa6x6,
+                        band_frames, band_fy, band_fx, band_mw,
+                        nullptr, &resident_is_dup_exposure, nullptr,
+                        core_noise.frame_saturation_levels, sat0_hqm,
+                        flux_rel_weights.empty() ? nullptr : &flux_rel_weights,
+                        lca_coeffs, &frame_ois_shifts,
+                        static_cast<float>(geom_contract.local_opt_cy_1x(H1, sy0)),
+                        static_cast<float>(geom_contract.local_opt_cx_1x(W1)),
+                        static_cast<float>(geom_contract.inv_opt_radius_1x(H1, W1)),
+                        0.0f, hq_y0, hq_h, 0, W1, n_threads);
+                };
+                if (!need_2x && !band_completion.empty()) {
+                    std::vector<uint8_t> sub_comp(
+                        band_completion.begin() + (size_t)hq_y0 * (size_t)W1,
+                        band_completion.begin() + (size_t)hq_y1 * (size_t)W1);
+                    heraw_s4c::refine_preserving_completion(hq_rgb_ptr, sub_comp, run_hqm);
+                } else {
+                    run_hqm();
+                }
+                for (const auto& [idx3, v_old] : bmask_saved) {
+                    hq_rgb_ptr[idx3] = std::max(hq_rgb_ptr[idx3], v_old);
+                }
+                const double dt_hqm = elapsed_s(t_hqm);
+                hqm_sec_tot += dt_hqm;
+                if (hq_st.manifold.applied) hqm_agg.manifold.applied = true;
+                if (hq_st.peaks.applied) hqm_agg.peaks.applied = true;
+                hqm_agg.peaks.r.candidates += hq_st.peaks.r.candidates;
+                hqm_agg.peaks.r.accepted += hq_st.peaks.r.accepted;
+                hqm_agg.peaks.b.candidates += hq_st.peaks.b.candidates;
+                hqm_agg.peaks.b.accepted += hq_st.peaks.b.accepted;
+                const size_t w_px = (size_t)std::max(1, core_y1_1x - core_y0_1x) * (size_t)W1;
+                hqm_weight_px += w_px;
+                for (int c = 0; c < 3; ++c) {
+                    hqm_rms_sq[c] += hq_st.manifold.rms_removed[c] * hq_st.manifold.rms_removed[c] * (double)w_px;
+                }
+                if (log_whole_band && (hqm_agg.manifold.applied || hqm_agg.peaks.applied)) {
+                    log_err("[HQ-Manifold] %dx colour manifold + raw R/B peaks: rem_rms=(%.5g,%.5g,%.5g), R_peaks=%zu/%zu, B_peaks=%zu/%zu (%.3fs).\n",
+                        band_out_s,
+                        hq_st.manifold.rms_removed[0], hq_st.manifold.rms_removed[1], hq_st.manifold.rms_removed[2],
+                        hq_st.peaks.r.accepted, hq_st.peaks.r.candidates,
+                        hq_st.peaks.b.accepted, hq_st.peaks.b.candidates,
+                        dt_hqm);
+                }
+            }
+            if (flat_band_enabled && !band_frames.empty()) {
+                nj_noise::refine_flow(
+                    band_rgb, sub_H1, W1, cfa6x6,
+                    band_frames, band_fy, band_fx, band_mw,
+                    resident_is_dup_exposure, core_noise.frame_saturation_levels,
+                    pg_sig0_sq, pg_gain, cam_wb, lca_coeffs, frame_ois_shifts,
+                    sy0,
+                    geom_contract.local_opt_cy_1x(H1, sy0),
+                    geom_contract.local_opt_cx_1x(W1),
+                    geom_contract.inv_opt_radius_1x(H1, W1),
+                    core_y0_1x, core_y1_1x, n_threads, cfg.chroma_denoise);
+            }
+            if (!need_2x && reconstruct_any && !cfg.relay_raw && !is_astro && !bracket_exposures && N >= 2 && !band_frames.empty()) {
+                const float sat0_c1x = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
+                coloc_px_io += nj_1x::apply_colocated_1x_imaging(
+                    band_rgb, sub_H1, W1, cfa6x6, band_frames, band_fy, band_fx, band_mw, pg_sig0_sq, pg_gain, sat0_c1x,
+                    burst_shift_certs.empty() ? nullptr : &burst_shift_certs,
+                    core_noise.frame_saturation_levels, cfg.crop_origin_y_1x + sy0, cfg.crop_origin_x_1x,
+                    core_y0_1x, 0, core_y1_1x, W1, n_threads);
+            }
+            run_q4_q5_slice(band_rgb, band_aH, sy0, core_y0_1x * band_out_s, core_y1_1x * band_out_s,
+                band_frames, sub_H1, band_fy, band_fx, band_mw, q4_px_io, q5_px_io);
+            if (want_1x_joint && !band_frames.empty()) {
+                compute_joint_1x_slice(band_rgb, band_aH, sy0, core_y0_1x, core_y1_1x,
+                    band_frames, sub_H1, band_fy, band_fx, band_mw);
+            }
+            if (!log_whole_band && want_flux_m5b && !band_frames.empty()) {
+                apply_nlens_wide_skirt_presub(band_rgb, band_aH, active_W, band_out_s, sy0);
+                const auto fst = heraw_photo_flux::restore_band(
+                    band_rgb, sub_H1, W1, band_out_s,
+                    sy0, H1, W1, core_y0_1x, core_y1_1x, 0, W1,
+                    cfa6x6, band_frames, band_fy, band_fx, band_mw,
+                    &resident_is_dup_exposure, core_noise.frame_saturation_levels,
+                    flux_rel_weights.empty() ? nullptr : &flux_rel_weights,
+                    flux_noise2, lca_coeffs, frame_ois_shifts,
+                    geom_contract.local_opt_cy_1x(H1, sy0),
+                    geom_contract.local_opt_cx_1x(W1),
+                    geom_contract.inv_opt_radius_1x(H1, W1),
+                    n_threads, cfg.mem_budget_gb, 0.0f,
+                    (!need_2x && !band_completion.empty()) ? band_completion.data() : nullptr,
+                    (double)c_noise_wv.read_variance, (double)c_noise_wv.shot);
+                stripe_flux_stats.tiles += fst.tiles;
+                stripe_flux_stats.proposals += fst.proposals;
+                stripe_flux_stats.step1_fits += fst.step1_fits;
+                stripe_flux_stats.ridge_fits += fst.ridge_fits;
+                stripe_flux_stats.colour_fits += fst.colour_fits;
+                stripe_flux_stats.changed_over_1dn += fst.changed_over_1dn;
+                stripe_flux_stats.rms_update += fst.rms_update * fst.rms_update * double(fst.total_samples);
+                stripe_flux_stats.total_samples += fst.total_samples;
+                stripe_flux_stats.elapsed_s += fst.elapsed_s;
+                flux_done_in_stripes = true;
+            }
+            return true;
+        };
+
+        if (use_stripe_2pass) {
+            const int out_s = need_2x ? 2 : 1;
             float max_flow_1x = 0.0f;
             for (int n = 1; n < N; ++n) {
                 for (size_t i = 0; i < flows_fy[n].size(); i += 8) {
@@ -11927,18 +14261,26 @@ static int execute_sr_group(
             const int optics_halo_1x = (int)std::ceil(0.5 * (double)std::max(H1, W1) *
                 (double)std::max(std::fabs(lca_coeffs[0]) + 2.0f * std::fabs(lca_coeffs[1]),
                                  std::fabs(lca_coeffs[2]) + 2.0f * std::fabs(lca_coeffs[3])));
-            const int halo = std::min(H1, ((192 + (int)std::ceil(max_flow_1x) + optics_halo_1x + (int)std::ceil(max_ois) + 23) / 24) * 24);
-            const int stripe_step = std::clamp(((std::max(std::max(480, 2 * halo), splan.stripe_h1) / 24) * 24), 24, H1);
+            const int stripe_align = (cfg.chroma_pyr_levels >= 5 || is_xtrans) ? 192 : 96;
+            const int base_halo_1x = need_2x ? 320 : 148;
+            const int halo = std::min(H1, ((base_halo_1x + (int)std::ceil(max_flow_1x) + optics_halo_1x + (int)std::ceil(max_ois) + (stripe_align - 1)) / stripe_align) * stripe_align);
+            const uint64_t active_rgb_bytes = (uint64_t)active_H * (uint64_t)active_W * 3ULL * sizeof(float);
+            int min_step_1x = 128;
+            if (H1 >= 1024 && active_rgb_bytes >= stel.budget_bytes) {
+                min_step_1x = std::min(H1 / 2, ((std::max(256, 4 * halo) + 255) / 256) * 256);
+            }
+            const int raw_step = std::max(min_step_1x, splan.stripe_h1);
+            const int step_quantum = (raw_step >= 256 && H1 >= 512) ? 256 : 64;
+            const int stripe_step = std::clamp(((raw_step + step_quantum - 1) / step_quantum) * step_quantum, 128, H1);
             stel.stripe_height_1x = stripe_step;
             stel.halo_rows_1x = halo;
             stel.num_stripes = (H1 + stripe_step - 1) / stripe_step;
 
-            const uint64_t active_rgb_bytes = (uint64_t)active_H * (uint64_t)active_W * 3ULL * sizeof(float);
             const uint64_t min_stripe_rows = (uint64_t)std::min(H1, stripe_step + 2 * halo);
             const uint64_t min_stripe_work_b = min_stripe_rows * (uint64_t)W1 *
                 (4ULL * (uint64_t)N + 16ULL * (uint64_t)(out_s * out_s));
             const uint64_t raw_frames_bytes = (uint64_t)N * (uint64_t)H1 * (uint64_t)W1 * sizeof(float);
-            const uint64_t in_ram_bypass_cap = (cfg.streaming_mode == "auto" && cfg.mem_budget_gb == 4)
+            const uint64_t in_ram_bypass_cap = (cfg.streaming_mode == "auto" && std::fabs(cfg.mem_budget_gb - 4.0) < 1e-6)
                 ? (5ULL * 1024ULL * 1024ULL * 1024ULL)
                 : stel.budget_bytes;
             const bool use_zstore = (active_rgb_bytes + raw_frames_bytes + min_stripe_work_b > in_ram_bypass_cap);
@@ -11990,13 +14332,13 @@ static int execute_sr_group(
             active_rgb = need_2x ? rgb_2x.data() : rgb_1x.data();
             const uint64_t resident_floor_b = active_rgb_bytes + zstore_bytes + min_stripe_work_b;
             if (resident_floor_b > stel.budget_bytes) {
-                log_err("[MemBudget] Note: --mem-budget-gb=%d targets the Stage 4/5 streaming stripe working set; "
+                log_err("[MemBudget] Note: --mem-budget-gb=%.3g targets the Stage 4/5 streaming stripe working set; "
                         "whole-frame RGB canvas + compressed burst store floor is ~%.2f GiB (continuing without abort, stripe_h1=%d).\n",
                         cfg.mem_budget_gb, (double)resident_floor_b / (1024.0 * 1024.0 * 1024.0), stripe_step);
             }
 
             double total_dt4 = 0.0;
-            size_t q4_tot_px = 0, q5_tot_px = 0;
+            size_t q4_tot_px = 0, q5_tot_px = 0, coloc_tot_px = 0;
             heraw_core::StageStats m5a_agg;
             double m5a_sec_tot = 0.0;
             std::vector<std::vector<float>> stripe_frames((size_t)N), stripe_fy((size_t)N), stripe_fx((size_t)N), stripe_mw((size_t)N);
@@ -12007,9 +14349,15 @@ static int execute_sr_group(
             std::string last_dev_lbl = "CPU";
 
             for (int y0 = 0; y0 < H1; y0 += stripe_step) {
+                if (y0 > 0) {
+                    const int c_off = (cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_core_y0_1x : 0;
+                    const int b_out = (y0 - c_off) * out_s;
+                    const int max_out_h = ((cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_h_1x : H1) * out_s;
+                    if (b_out > 0 && b_out < max_out_h) stripe_boundaries_out_y.push_back(b_out);
+                }
                 const int y1 = std::min(H1, y0 + stripe_step);
-                const int sy0 = (std::max(0, y0 - halo) / 24) * 24;
-                int sy1 = std::min(H1, ((y1 + halo + 23) / 24) * 24);
+                const int sy0 = (std::max(0, y0 - halo) / stripe_align) * stripe_align;
+                int sy1 = std::min(H1, ((y1 + halo + (stripe_align - 1)) / stripe_align) * stripe_align);
                 if (((sy1 - sy0) & 1) != 0 && sy1 < H1) ++sy1;
                 if (((sy1 - sy0) & 1) != 0 && sy0 > 0) --sy1;
                 const int sub_H1 = sy1 - sy0;
@@ -12083,7 +14431,9 @@ static int execute_sr_group(
                 sub.H1 = sub_H1; sub.W1 = W1;
                 sub.full_H1 = H1; sub.full_W1 = W1;
                 sub.origin_y = sy0; sub.fcomp_origin_y = sy0; sub.origin_x = 0;
+                sub.opt_origin_y = gjob.opt_origin_y + sy0; sub.opt_origin_x = gjob.opt_origin_x;
                 sub.core_y0 = 0; sub.core_y1 = 0; sub.core_x0 = 0; sub.core_x1 = 0;
+                sub.tile_size_1x = 0;
                 sub.global_mean_g = pass1_mean_g;
                 sub.global_edge_p80 = pass1_edge_p80;
                 sub.global_eta = pass1_eta;
@@ -12100,7 +14450,9 @@ static int execute_sr_group(
                 sub.snr_boost_half = snr_boost_half.data() + (size_t)(sy0 / 2) * Wh;
                 sub.rl_mod_f16 = rl_mod_f16.data() + (size_t)(sy0 / 2) * Wh;
                 sub.g0_ha_1x = g0_ha_1x.data() + (size_t)sy0 * W1;
-                sub.c_anc_1x = temporal_anchor.empty() ? stripe_frames[0].data() : (temporal_anchor.data() + (size_t)sy0 * W1);
+                sub.c_anc_1x = !temporal_anchor.empty()
+                    ? (temporal_anchor.data() + (size_t)sy0 * W1)
+                    : (!aeb_clean_anchor.empty() ? (aeb_clean_anchor.data() + (size_t)sy0 * W1) : stripe_frames[0].data());
                 sub.rgb_2x_out = stripe_rgb.data();
                 sub.fisher_comp_out = stripe_fcomp.data();
                 sub.eta_quarter_out = nullptr;
@@ -12143,70 +14495,22 @@ static int execute_sr_group(
                 const int core_y0_1x = y0 - sy0;
                 const int core_y1_1x = y1 - sy0;
                 std::vector<uint8_t> stripe_bmask((size_t)sub_aH * (size_t)active_W, 0u);
-                if (need_stage4c) {
-                    heraw_s4c::Stage4cOpticsShift s4c_opt;
-                    s4c_opt.full_H1 = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
-                    s4c_opt.full_W1 = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
-                    s4c_opt.origin_y_1x = cfg.crop_origin_y_1x + sy0;
-                    s4c_opt.origin_x_1x = cfg.crop_origin_x_1x;
-                    s4c_opt.lca_r_k1 = lca_coeffs[0]; s4c_opt.lca_r_k2 = lca_coeffs[1];
-                    s4c_opt.lca_b_k1 = lca_coeffs[2]; s4c_opt.lca_b_k2 = lca_coeffs[3];
-                    s4c_opt.frame_ois_shifts = &frame_ois_shifts;
-                    if (need_2x && !is_xtrans && N >= 4) {
-                        heraw_s4c::reconstruct_sublattice_and_nyquist_subspace(
-                            stripe_rgb.data(), sub_H1, W1, core_y0_1x, core_y1_1x,
-                            cfa6x6, {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
-                            stripe_frames, stripe_fy, stripe_fx, stripe_mw, censor_specs, s4c_opt,
-                            core_execution.parallel);
-                    }
-                    if (any_clipped_in_burst) {
-                        photo_hl_prior_px += heraw_s4c::enforce_censored_site_projections(
-                            stripe_rgb.data(), sub_H1, W1, out_s, core_y0_1x, core_y1_1x,
-                            cfa6x6, stripe_frames, stripe_fy, stripe_fx, stripe_mw, censor_specs, s4c_opt,
-                            {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
-                            allow_photo_hl_prior, stripe_bmask.data());
-                    }
-                }
-                if (cfg.ibp_iters > 0 || (!cfg.relay_raw && cfg.denoise_strength > 0)) {
-                    heraw_core::StageStats st_s;
-                    double m5a_dt = 0.0;
-                    if (!run_m5a_slice(stripe_rgb.data(), sub_H1, sy0, stripe_fcomp.data(),
-                                       stripe_frames, stripe_fy, stripe_fx, stripe_mw, st_s, m5a_dt, true)) {
-                        return 1;
-                    }
-                    m5a_agg.before += st_s.before;
-                    m5a_agg.after += st_s.after;
-                    m5a_agg.samples += st_s.samples;
-                    m5a_agg.changed += st_s.changed;
-                    m5a_agg.iterations = std::max(m5a_agg.iterations, st_s.iterations);
-                    m5a_sec_tot += m5a_dt;
-                    if (any_clipped_in_burst) {
-                        heraw_s4c::Stage4cOpticsShift s4c_opt;
-                        s4c_opt.full_H1 = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
-                        s4c_opt.full_W1 = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
-                        s4c_opt.origin_y_1x = cfg.crop_origin_y_1x + sy0;
-                        s4c_opt.origin_x_1x = cfg.crop_origin_x_1x;
-                        s4c_opt.lca_r_k1 = lca_coeffs[0]; s4c_opt.lca_r_k2 = lca_coeffs[1];
-                        s4c_opt.lca_b_k1 = lca_coeffs[2]; s4c_opt.lca_b_k2 = lca_coeffs[3];
-                        s4c_opt.frame_ois_shifts = &frame_ois_shifts;
-                        photo_hl_prior_px += heraw_s4c::enforce_censored_site_projections(
-                            stripe_rgb.data(), sub_H1, W1, out_s, core_y0_1x, core_y1_1x,
-                            cfa6x6, stripe_frames, stripe_fy, stripe_fx, stripe_mw, censor_specs, s4c_opt,
-                            {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
-                            allow_photo_hl_prior, stripe_bmask.data());
-                    }
-                }
-
-                run_q4_q5_slice(stripe_rgb.data(), sub_aH, sy0, core_y0_1x * out_s, core_y1_1x * out_s,
-                    stripe_frames, sub_H1, stripe_fy, stripe_fx, stripe_mw, q4_tot_px, q5_tot_px);
-
-                if (want_1x_joint) {
-                    compute_joint_1x_slice(stripe_rgb.data(), sub_aH, sy0, core_y0_1x, core_y1_1x,
-                        stripe_frames, sub_H1, stripe_fy, stripe_fx, stripe_mw);
+                std::vector<uint8_t> stripe_completion(photo_completion_mask.empty() ? 0u : (size_t)sub_H1 * (size_t)W1, 0u);
+                if (!run_post_stage45_band(
+                        stripe_rgb.data(), sub_H1, sy0, core_y0_1x, core_y1_1x,
+                        stripe_fcomp.data(), stripe_frames, stripe_fy, stripe_fx, stripe_mw,
+                        stripe_bmask.data(), stripe_completion,
+                        m5a_agg, m5a_sec_tot, q4_tot_px, q5_tot_px, coloc_tot_px, false)) {
+                    return 1;
                 }
 
                 const int stitch_y0 = core_y0_1x * out_s;
                 const int stitch_rows = (core_y1_1x - core_y0_1x) * out_s;
+                if (!photo_completion_mask.empty() && !stripe_completion.empty()) {
+                    std::copy_n(stripe_completion.data() + (size_t)core_y0_1x * (size_t)W1,
+                                (size_t)(core_y1_1x - core_y0_1x) * (size_t)W1,
+                                photo_completion_mask.data() + (size_t)y0 * (size_t)W1);
+                }
                 std::copy_n(stripe_bmask.data() + (size_t)stitch_y0 * active_W,
                             (size_t)stitch_rows * (size_t)active_W,
                             bound_only_rgb_mask.data() + (size_t)(y0 * out_s) * active_W);
@@ -12219,7 +14523,7 @@ static int execute_sr_group(
                 max_stripe_work_bytes = std::max(max_stripe_work_bytes, cur_work);
             }
 
-            const bool need_full_frames_after_stripe = !cfg.dataset_dir.empty() || cfg.eval_self || use_synthetic_aperture;
+            const bool need_full_frames_after_stripe = !cfg.dataset_dir.empty() || cfg.eval_self || use_synthetic_aperture || need_post_rigid_censored || want_flux_m5b_6b;
             if (use_zstore && need_full_frames_after_stripe) {
                 frames_lin.resize((size_t)N);
                 std::atomic<bool> r_ok{true};
@@ -12260,7 +14564,7 @@ static int execute_sr_group(
             stel.pixel_working_bytes = active_rgb_bytes + max_stripe_work_bytes;
             stel.frame_index_bytes = zstore_bytes;
             stel.peak_bytes = stel.pixel_working_bytes + stel.frame_index_bytes;
-            log_err("[Streaming] tier=%s stripe_h1=%d n_stripes=%d stripe_work=%.2f MiB canvas=%.2f MiB zstore=%.2f MiB resident_est=%.2f MiB stripe_target=%d GiB full_decode_calls=%d roi_reads=%d completed_passes=%d\n",
+            log_err("[Streaming] tier=%s stripe_h1=%d n_stripes=%d stripe_work=%.2f MiB canvas=%.2f MiB zstore=%.2f MiB resident_est=%.2f MiB stripe_target=%.3g GiB full_decode_calls=%d roi_reads=%d completed_passes=%d\n",
                 stel.effective_tier.c_str(), stel.stripe_height_1x, stel.num_stripes,
                 (double)max_stripe_work_bytes / (1024.0 * 1024.0),
                 (double)active_rgb_bytes / (1024.0 * 1024.0),
@@ -12268,6 +14572,8 @@ static int execute_sr_group(
                 (double)stel.peak_bytes / (1024.0 * 1024.0),
                 cfg.mem_budget_gb,
                 stel.full_decode_calls, stel.roi_reads, stel.completed_passes);
+            tracked_roi_reads = stel.roi_reads;
+            tracked_full_decode_calls = stel.full_decode_calls;
             heraw_gpu::gpu_stage5_gat_params(gjob, eta_eff, sig_eff_sq, g_eff);
             compute_tiles = gjob.out_tile_count;
             compute_peak_pixels = gjob.out_peak_tile_pixels;
@@ -12287,21 +14593,48 @@ static int execute_sr_group(
             }
             char msg5[240];
             double dt5 = std::max(0.0, elapsed_s(t_stage45) - stage4_seconds);
-            std::snprintf(msg5, sizeof(msg5),
-                "[5/6] GAT-DCT Wiener (%.2fx) + A-Trous chroma + PSF RL (%d iters) [%s] done in %.2fs",
-                cfg.denoise_strength, cfg.psf_iters, gjob.out_device_label.c_str(), dt5);
+            if (gjob.math_v3_unified) {
+                if (!gjob.defer_optical_psf && cfg.psf_iters > 0) {
+                    std::snprintf(msg5, sizeof(msg5),
+                        "[5/6] VST-FFT64 SURE (%.2fx) + GC2S-%dL chroma + PSF RL (%d iters) [%s] done in %.2fs",
+                        cfg.denoise_strength, gjob.chroma_pyr_levels, cfg.psf_iters, gjob.out_device_label.c_str(), dt5);
+                } else {
+                    std::snprintf(msg5, sizeof(msg5),
+                        "[5/6] VST-FFT64 SURE (%.2fx) + GC2S-%dL chroma [%s] done in %.2fs",
+                        cfg.denoise_strength, gjob.chroma_pyr_levels, gjob.out_device_label.c_str(), dt5);
+                }
+            } else {
+                std::snprintf(msg5, sizeof(msg5),
+                    "[5/6] GAT-DCT Wiener (%.2fx) + A-Trous chroma + PSF RL (%d iters) [%s] done in %.2fs",
+                    cfg.denoise_strength, cfg.psf_iters, gjob.out_device_label.c_str(), dt5);
+            }
             emit_stage(5, 88, dt5, msg5);
             if (m5a_agg.samples > 0) {
+                actual_gls_iters = m5a_agg.iterations;
+                actual_jac_prox = (m5a_agg.iterations > 0 && !cfg.relay_raw &&
+                                   cfg.denoise_strength > 0.0f && cfg.chroma_denoise > 0.0f && m5a_agg.changed > 0);
                 const auto q6_dof = heraw_spec::compute_residual_dof(
                     (double)std::max<size_t>(1, m5a_agg.samples),
                     !q3_h_eigs.empty() ? q3_h_eigs
                         : std::vector<double>{0.25 * (double)N / std::max(1.0, (double)N + 0.5)});
-                log_err("[M5-A] Unified GLS (%dx): chi2=%.4f -> %.4f (expected_norm=%.4f, %zu samples, %d iters, Jacobian chg=%zu, %.3fs).\n",
+                log_err("[M5-A] Unified GLS (%dx): chi2=%.4f -> %.4f (expected_norm=%.4f, %zu samples, %d iters, gls_open=%zu/%zu, Jacobian chg=%zu, %.3fs).\n",
                     need_2x ? 2 : 1,
                     m5a_agg.before / std::max<size_t>(1, m5a_agg.samples),
                     m5a_agg.after / std::max<size_t>(1, m5a_agg.samples),
                     q6_dof.expected_norm_rss,
-                    m5a_agg.samples, m5a_agg.iterations, m5a_agg.changed, m5a_sec_tot);
+                    m5a_agg.samples, m5a_agg.iterations, m5a_agg.gls_active_tiles, m5a_agg.gls_total_tiles, m5a_agg.changed, m5a_sec_tot);
+            }
+            if (coloc_tot_px > 0) {
+                log_err("[1x-Coloc] Direct co-located multi-phase CFA fusion updated %zu native pixels.\n", coloc_tot_px);
+            }
+            if (hqm_agg.manifold.applied || hqm_agg.peaks.applied) {
+                const double inv_w = 1.0 / (double)std::max<size_t>(1u, hqm_weight_px);
+                log_err("[HQ-Manifold] %dx colour manifold + raw R/B peaks: rem_rms=(%.5g,%.5g,%.5g), R_peaks=%zu/%zu, B_peaks=%zu/%zu (%.3fs).\n",
+                    need_2x ? 2 : 1,
+                    std::sqrt(hqm_rms_sq[0] * inv_w), std::sqrt(hqm_rms_sq[1] * inv_w), std::sqrt(hqm_rms_sq[2] * inv_w),
+                    hqm_agg.peaks.r.accepted, hqm_agg.peaks.r.candidates,
+                    hqm_agg.peaks.b.accepted, hqm_agg.peaks.b.candidates,
+                    hqm_sec_tot);
             }
             if (cfg.codec_constraint != "off" || cfg.sat_model == "probit") {
                 log_err("[Q4/Q5] Refined %zu codec-interval and %zu upper-tail pixels (codec=%s, sat=%s).\n",
@@ -12351,11 +14684,13 @@ static int execute_sr_group(
                 stel.peak_bytes = live_bytes;
                 stel.completed_passes = 1;
                 stel.roi_reads = std::max(1, gjob.out_tile_count);
-                log_err("[Streaming] tier=%s stripe_h1=%d n_stripes=%d peak_bytes=%.2f MiB budget=%d GiB full_decode_calls=%d roi_reads=%d completed_passes=%d\n",
+                log_err("[Streaming] tier=%s stripe_h1=%d n_stripes=%d peak_bytes=%.2f MiB budget=%.3g GiB full_decode_calls=%d roi_reads=%d completed_passes=%d\n",
                     stel.effective_tier.c_str(), stel.stripe_height_1x, stel.num_stripes,
                     (double)stel.peak_bytes / (1024.0 * 1024.0), cfg.mem_budget_gb,
                     stel.full_decode_calls, stel.roi_reads, stel.completed_passes);
             }
+            tracked_roi_reads = stel.roi_reads;
+            tracked_full_decode_calls = stel.full_decode_calls;
             eta_eff = gjob.out_eta_eff;
             if (wctx.active && gjob.global_mean_g < 0.0) {
                 double gm = 0.0;
@@ -12368,7 +14703,9 @@ static int execute_sr_group(
             compute_tiles = gjob.out_tile_count;
             compute_peak_pixels = gjob.out_peak_tile_pixels;
             if (!gjob.out_tile_diagnostics.empty()) log_err("[Tiles] %s\n", gjob.out_tile_diagnostics.c_str());
-            const char* cost_names[] = {"setup", "green", "chroma-fusion", "GAT-DCT", "chroma-filter", "RL", "readback"};
+            const char* cost_names_legacy[] = {"setup", "green", "chroma-fusion", "GAT-DCT", "chroma-filter", "RL", "readback"};
+            const char* cost_names_v3[] = {"setup", "green", "chroma-fusion", "VST-FFT64", "GC2S-chroma", "RL", "readback"};
+            const char* const* cost_names = gjob.math_v3_unified ? cost_names_v3 : cost_names_legacy;
             for (size_t i = 0; i < gjob.out_wall_seconds.size(); ++i) {
                 log_err("[BackendCost] %s wall=%.6f", cost_names[i], gjob.out_wall_seconds[i]);
                 if (gjob.out_has_device_timing) log_err(" device=%.6f", gjob.out_device_seconds[i]);
@@ -12378,10 +14715,57 @@ static int execute_sr_group(
                 gjob.out_plan_seconds, gjob.out_crop_seconds, gjob.out_stitch_seconds);
             char msg5[240];
             double dt5 = std::max(0.0, elapsed_s(t_stage45) - stage4_seconds);
-            std::snprintf(msg5, sizeof(msg5),
-                "[5/6] GAT-DCT Wiener (%.2fx) + A-Trous chroma + PSF RL (%d iters) [%s] done in %.2fs",
-                cfg.denoise_strength, cfg.psf_iters, gjob.out_device_label.c_str(), dt5);
+            if (gjob.math_v3_unified) {
+                if (!gjob.defer_optical_psf && cfg.psf_iters > 0) {
+                    std::snprintf(msg5, sizeof(msg5),
+                        "[5/6] VST-FFT64 SURE (%.2fx) + GC2S-%dL chroma + PSF RL (%d iters) [%s] done in %.2fs",
+                        cfg.denoise_strength, gjob.chroma_pyr_levels, cfg.psf_iters, gjob.out_device_label.c_str(), dt5);
+                } else {
+                    std::snprintf(msg5, sizeof(msg5),
+                        "[5/6] VST-FFT64 SURE (%.2fx) + GC2S-%dL chroma [%s] done in %.2fs",
+                        cfg.denoise_strength, gjob.chroma_pyr_levels, gjob.out_device_label.c_str(), dt5);
+                }
+            } else {
+                std::snprintf(msg5, sizeof(msg5),
+                    "[5/6] GAT-DCT Wiener (%.2fx) + A-Trous chroma + PSF RL (%d iters) [%s] done in %.2fs",
+                    cfg.denoise_strength, cfg.psf_iters, gjob.out_device_label.c_str(), dt5);
+            }
             emit_stage(5, 88, dt5, msg5);
+
+            heraw_core::StageStats whole_m5a;
+            double whole_m5a_dt = 0.0;
+            size_t whole_q4 = 0, whole_q5 = 0, whole_coloc = 0;
+            if (!run_post_stage45_band(
+                    active_rgb, H1, 0, 0, H1,
+                    fisher_comp.empty() ? nullptr : fisher_comp.data(),
+                    frames_lin, flows_fy, flows_fx, mw_half,
+                    bound_only_rgb_mask.data(), photo_completion_mask,
+                    whole_m5a, whole_m5a_dt, whole_q4, whole_q5, whole_coloc, true)) {
+                return 1;
+            }
+            if (whole_m5a.samples > 0) {
+                actual_gls_iters = whole_m5a.iterations;
+                actual_jac_prox = (whole_m5a.iterations > 0 && !cfg.relay_raw &&
+                                   cfg.denoise_strength > 0.0f && cfg.chroma_denoise > 0.0f && whole_m5a.changed > 0);
+                const auto q6_dof = heraw_spec::compute_residual_dof(
+                    (double)std::max<size_t>(1, whole_m5a.samples),
+                    !q3_h_eigs.empty() ? q3_h_eigs
+                        : std::vector<double>{0.25 * (double)N / std::max(1.0, (double)N + 0.5)});
+                log_err("[M5-A] Unified GLS (%dx): chi2=%.4f -> %.4f (expected_norm=%.4f, %zu samples, %d iters, gls_open=%zu/%zu, Jacobian chg=%zu, %.3fs).\n",
+                    need_2x ? 2 : 1,
+                    whole_m5a.before / std::max<size_t>(1, whole_m5a.samples),
+                    whole_m5a.after / std::max<size_t>(1, whole_m5a.samples),
+                    q6_dof.expected_norm_rss,
+                    whole_m5a.samples, whole_m5a.iterations, whole_m5a.gls_active_tiles, whole_m5a.gls_total_tiles, whole_m5a.changed, whole_m5a_dt);
+            }
+            if (whole_coloc > 0) {
+                log_err("[1x-Coloc] Direct co-located multi-phase CFA fusion updated %zu native pixels.\n", whole_coloc);
+            }
+            if (cfg.codec_constraint != "off" || cfg.sat_model == "probit") {
+                log_err("[Q4/Q5] Refined %zu codec-interval and %zu upper-tail pixels (codec=%s, sat=%s).\n",
+                    whole_q4, whole_q5, cfg.codec_constraint.c_str(), cfg.sat_model.c_str());
+            }
+            fisher_comp.clear(); fisher_comp.shrink_to_fit();
         }
     }
 
@@ -12420,118 +14804,398 @@ static int execute_sr_group(
     release_free_heap_pages();
 
     if (!cfg.dataset_dir.empty()) {
-        const std::vector<float> empty;
-        heraw_optics::DatasetInput input{frames_lin[0],empty,empty,field_phase,field_motion,
-            &cfa6x6[0][0],H1,W1,true,N>=2,cam_make+" "+cam_model,
-            "Leave-one-out linear CFA kernel; shared exposure, sensor calibration and image registration"};
-        int cached_y=-1,cached_x=-1;
-        std::array<float,4> cached{};
-        auto gather=[&](int y,int x) {
-            if(y==cached_y && x==cached_x) return;
-            cached_y=y;cached_x=x;
-            double sum[3]={},weight[3]={},variance[3]={};
-            for(int n=1;n<N;++n) {
-                const float yh = (y + 0.5f) * 0.25f - 0.5f;
-                const float xh = (x + 0.5f) * 0.25f - 0.5f;
-                const float mw = bilerp_clamped(mw_half[n].data(), Hh, Wh, yh, xh);
-                if (mw < 0.10f) continue;
-                float sy = 0.5f * y + 2.0f * bilerp_clamped(flows_fy[n].data(), Hh, Wh, yh, xh);
-                float sx = 0.5f * x + 2.0f * bilerp_clamped(flows_fx[n].data(), Hh, Wh, yh, xh);
-                if (sy < -0.5f || sy > (float)H1 - 0.5f || sx < -0.5f || sx > (float)W1 - 0.5f) continue;
-                int iy=(int)std::floor(sy),ix=(int)std::floor(sx);
-                for(int yy=std::max(0,iy-2);yy<=std::min(H1-1,iy+3);++yy)
-                    for(int xx=std::max(0,ix-2);xx<=std::min(W1-1,ix+3);++xx) {
-                        int c=cfa6x6[yy%6][xx%6];
-                        float v=frames_lin[n][(size_t)yy*W1+xx];
-                        float dy=yy-sy,dx=xx-sx;
-                        double w = (double)mw * std::exp(-(dy*dy+dx*dx)/(2*0.6*0.6));
-                        sum[c]+=w*v;weight[c]+=w;
-                        variance[c]+=w*w*core_noise.frame_variance(n,v);
+        if (bracket_exposures && dataset_raw_pure.size() == (size_t)N && !exposure_stats.gains.empty()) {
+            for (int n = 1; n < N && n < (int)exposure_stats.gains.size(); ++n) {
+                const float g_n = std::max(1e-4f, exposure_stats.gains[(size_t)n]);
+                if (std::fabs(g_n - 1.0f) > 1e-6f) {
+                    for (float& v : dataset_raw_pure[(size_t)n]) v *= g_n;
+                }
+            }
+        }
+        const auto& ds_fy = ds_flows_fy.empty() ? flows_fy : ds_flows_fy;
+        const auto& ds_fx = ds_flows_fx.empty() ? flows_fx : ds_flows_fx;
+        const auto& ds_certs = ds_flows_fy.empty() ? burst_shift_certs : ds_shift_certs;
+        const bool use_pure_ds = (dataset_raw_pure.size() == (size_t)N && !dataset_raw_pure[0].empty());
+        const auto& ds_target_frames = use_pure_ds ? dataset_raw_pure : frames_lin;
+        const std::vector<float>& anc_c13_ref = !dataset_anchor_c13_cln.empty() ? dataset_anchor_c13_cln : frames_lin[0];
+        std::vector<float> dataset_censor_limits((size_t)N, 1.0f);
+        std::vector<float> ds_exposure_ratios((size_t)N, 1.0f);
+        for (int n = 0; n < N; ++n) {
+            const float g_ds_n = (bracket_exposures && n < (int)exposure_stats.gains.size())
+                ? std::max(1e-4f, exposure_stats.gains[(size_t)n]) : 1.0f;
+            dataset_censor_limits[(size_t)n] = frame_is_ext_float[(size_t)n]
+                ? (float_norm_ceiling(n) * g_ds_n)
+                : (bracket_exposures ? std::min(64.0f, 0.98f * g_ds_n) : 1.0f);
+            ds_exposure_ratios[(size_t)n] = bracket_exposures ? (1.0f / g_ds_n) : 1.0f;
+        }
+        const int ds_anc_input_idx = (anc_orig_input_order >= 0) ? anc_orig_input_order : light_indices[0];
+        const int ds_sample_fmt = anc_is_float_raw ? 3 : 1;
+        const std::string ds_sat_status = anc_is_ext_float
+            ? "extended_linear_unclipped"
+            : (anc_is_float_raw ? "bounded_sensor_float" : "bounded_sensor_integer");
+        const double eff_ds_s0 = separate_dataset_alignment ? ds_pg_sig0_sq : pg_sig0_sq;
+        const double eff_ds_gn = separate_dataset_alignment ? ds_pg_gain : pg_gain;
+        const auto roster = nj_1x::analyze_exposures(
+            ds_target_frames, anc_c13_ref, dataset_anchor_raw_orig, H1, W1, cfa6x6, eff_ds_s0, eff_ds_gn,
+            dataset_pre_despike_digests.size() == (size_t)N ? &dataset_pre_despike_digests : nullptr,
+            dataset_censor_limits[0],
+            /*g2_only_anchor_geom=*/!is_xtrans);
+        const auto& eff_comp_mw = !ds_mw_motion.empty() ? ds_mw_motion : mw_half;
+        if (use_pure_ds) {
+            nj_1x::despike_companion_frames_temporally(
+                dataset_raw_pure, ds_fy, ds_fx, eff_comp_mw, roster.comp_indices, roster.is_static_zero,
+                cfa6x6, H1, W1, 0, cam_wb, roster.comp_sig0_sq, roster.comp_gain, dataset_censor_limits.data(), n_threads);
+        }
+        const std::vector<float>& anc_raw = !dataset_anchor_raw_orig.empty() ? dataset_anchor_raw_orig : frames_lin[0];
+        auto gather_tile_donor_obs = [&](int ty0, int tx0, int th, int tw,
+                                         const std::vector<int>& comp_list,
+                                         std::vector<heraw_motion_surface::ObsGroup>& glob_obs,
+                                         std::vector<heraw_motion_surface::ObsGroup>& lay_obs) {
+            glob_obs.clear();
+            lay_obs.clear();
+            glob_obs.reserve(comp_list.size() * 4u);
+            if (ds_any_rescued) lay_obs.reserve(comp_list.size() * 4u);
+            uint8_t tile_cfa[6][6]{};
+            for (int r6 = 0; r6 < 6; ++r6)
+                for (int c6 = 0; c6 < 6; ++c6) tile_cfa[r6][c6] = cfa6x6[(ty0 + r6) % 6][(tx0 + c6) % 6];
+            (void)tile_cfa;
+            for (size_t ord = 0; ord < comp_list.size(); ++ord) {
+                const int n = comp_list[ord];
+                const int fold = static_cast<int>(ord & 1u);
+                const float sat_n = 0.995f * dataset_censor_limits[(size_t)n];
+                if (!is_xtrans && n > 0 && n < (int)ds_companion_rescued.size() && ds_companion_rescued[(size_t)n]) {
+                    heraw_motion_surface::append_surface_observations(
+                        ds_target_frames[(size_t)n].data(), H1, W1, cfa6x6,
+                        ds_surface_maps[(size_t)n].glob, ty0, tx0, th, tw, fold, n, sat_n, glob_obs);
+                    heraw_motion_surface::append_surface_observations(
+                        ds_target_frames[(size_t)n].data(), H1, W1, cfa6x6,
+                        ds_surface_maps[(size_t)n].layered, ty0, tx0, th, tw, fold, n, sat_n, lay_obs);
+                } else {
+                    const bool st_z = (n == 0) || (n < (int)roster.is_static_zero.size() && roster.is_static_zero[(size_t)n] != 0u);
+                    const size_t prev_sz = glob_obs.size();
+                    heraw_motion_surface::append_flow_observations(
+                        ds_target_frames[(size_t)n].data(), H1, W1, cfa6x6,
+                        (n > 0 && !ds_fy[(size_t)n].empty()) ? ds_fy[(size_t)n].data() : nullptr,
+                        (n > 0 && !ds_fx[(size_t)n].empty()) ? ds_fx[(size_t)n].data() : nullptr,
+                        (n > 0 && !eff_comp_mw[(size_t)n].empty()) ? eff_comp_mw[(size_t)n].data() : nullptr,
+                        st_z, ty0, tx0, th, tw, fold, n, sat_n, glob_obs);
+                    if (ds_any_rescued) {
+                        for (size_t gi = prev_sz; gi < glob_obs.size(); ++gi) lay_obs.push_back(glob_obs[gi]);
                     }
+                }
             }
-            double sigma_sq=0;
-            for(int c=0;c<3;++c) {
-                cached[c]=weight[c]>1e-12 ? (float)(sum[c]/weight[c]) : std::numeric_limits<float>::quiet_NaN();
-                sigma_sq+=variance[c]/std::max(1e-24,weight[c]*weight[c]);
-            }
-            cached[3]=(float)std::sqrt(sigma_sq/3.0);
         };
-        input.target_sample=[&](int y,int x,int c) {gather(y,x);return cached[c];};
-        input.sigma_sample=[&](int y,int x) {gather(y,x);return cached[3];};
-        heraw_optics::DatasetOptions options;
-        options.tile_size=cfg.tile_size/2;options.min_conf=cfg.tile_min_conf;
-        const auto report=heraw_optics::export_dataset(cfg.dataset_dir,input,options);
-        log_err("[W12] Paired dataset: %zu tiles, %zu rejected -> %s\n",
-            report.accepted,report.rejected,report.manifest_path.c_str());
+
+        if (cfg.is_1x_dataset()) {
+            nj_1x::DatasetMode dmode = nj_1x::DatasetMode::RGB_1X;
+            (void)nj_1x::parse_dataset_mode(cfg.dataset_mode, dmode);
+            if (dmode == nj_1x::DatasetMode::AUTO) dmode = nj_1x::DatasetMode::RGB_1X;
+            nj_1x::FormatFlags fmts;
+            (void)nj_1x::parse_dataset_formats(cfg.dataset_formats, fmts, true);
+            nj_1x::Dataset1xConfig dcfg;
+            dcfg.mode = dmode;
+            dcfg.formats = fmts;
+            dcfg.tile_raw_size = cfg.effective_tile_raw_size();
+            dcfg.min_conf = cfg.tile_min_conf;
+            if (cfg.has_crop_box && crop_req_h_1x > 0 && crop_req_w_1x > 0) {
+                dcfg.roi_y0 = crop_req_core_y0_1x;
+                dcfg.roi_x0 = crop_req_core_x0_1x;
+                dcfg.roi_h = crop_req_h_1x;
+                dcfg.roi_w = crop_req_w_1x;
+            }
+            dcfg.crop_origin_y = cfg.crop_origin_y_1x + dcfg.roi_y0;
+            dcfg.crop_origin_x = cfg.crop_origin_x_1x + dcfg.roi_x0;
+            dcfg.sensor_origin_y = anc_sensor_crop_top + dcfg.roi_y0;
+            dcfg.sensor_origin_x = anc_sensor_crop_left + dcfg.roi_x0;
+            dcfg.active_area_top = anc_active_top;
+            dcfg.active_area_left = anc_active_left;
+            dcfg.cfa_shift_y = anc_cfa_dy;
+            dcfg.cfa_shift_x = anc_cfa_dx;
+            dcfg.anchor_input_index = ds_anc_input_idx;
+            dcfg.anchor_source_file = frame_paths[0];
+            dcfg.exposure_ratios = ds_exposure_ratios;
+            dcfg.sample_format = ds_sample_fmt;
+            dcfg.nominal_white_level = anchor_white_level;
+            dcfg.saturation_status = ds_sat_status;
+            dcfg.camera = cam_make + " " + cam_model;
+            dcfg.frame_paths = frame_paths;
+            dcfg.shift_certs = ds_certs;
+            dcfg.is_bayer_g2_sealed = !is_xtrans;
+            dcfg.periodic_ambiguous = ds_periodic_ambiguous;
+            dcfg.motion_rescued = ds_any_rescued;
+
+            std::vector<int> use_idx = roster.comp_indices;
+            if (use_idx.empty() && cfg.tile_min_conf == 0.0f) use_idx.push_back((N >= 2) ? 1 : 0);
+
+            nj_phase::Plan ds_phase_plan;
+            if (is_xtrans && dmode == nj_1x::DatasetMode::RGB_1X && roster.comp_indices.size() >= 3 && !is_astro && !bracket_exposures) {
+                nj_phase::Burst ds_burst, ds_dummy(roster.comp_indices.size() + 1);
+                ds_burst.push_back(ds_target_frames[0]);
+                for (int idx : roster.comp_indices) ds_burst.push_back(ds_target_frames[static_cast<size_t>(idx)]);
+                ds_phase_plan = nj_phase::prepare(H1, W1, cfa6x6, ds_burst, ds_dummy, ds_dummy, /*exclude_anchor_target=*/true);
+            }
+
+            const float sat0_ds = dataset_censor_limits[0];
+            const auto& eff_ds_mw = !ds_mw_motion.empty() ? ds_mw_motion : mw_half;
+            const auto& eff_ds_fmot = !ds_field_motion.empty() ? ds_field_motion : field_motion;
+            const auto& eff_ds_fphs = !ds_field_phase.empty() ? ds_field_phase : field_phase;
+            nj_1x::ReconstructedBand1x rec_band;
+            if (!use_idx.empty()) {
+                rec_band = nj_1x::reconstruct_band_1x(
+                    ds_target_frames, ds_fy, ds_fx, eff_ds_mw, use_idx, roster.is_static_zero,
+                    cfa6x6, H1, W1, 0, 0, H1, roster.comp_sig0_sq, roster.comp_gain, sat0_ds, dcfg.motion_threshold,
+                    eff_ds_fmot.data(),
+                    roster.anchor_c13_defect_mask.empty() ? nullptr : roster.anchor_c13_defect_mask.data(),
+                    anc_raw.data(), dmode, is_xtrans ? &ds_phase_plan : nullptr, n_threads,
+                    dataset_censor_limits.data(),
+                    dataset_raw_censored.size() == (size_t)N ? &dataset_raw_censored : nullptr,
+                    ds_certs.empty() ? nullptr : &ds_certs,
+                    eff_ds_s0, eff_ds_gn);
+                if (dmode == nj_1x::DatasetMode::RGB_1X && !is_xtrans) {
+                    const size_t full_3 = (size_t)H1 * (size_t)W1 * 3u;
+                    rec_band.n_eff_min_fold_rgb.assign(full_3, 0.0f);
+                    rec_band.double_fold_support.assign(full_3, ds_periodic_ambiguous ? 0u : 1u);
+                    rec_band.fold_diff_rgb.assign(full_3, 0.0f);
+                    rec_band.local_motion_weight_rgb.assign(full_3, 0.0f);
+                    const int tr = dcfg.tile_raw_size;
+                    const int ry_b = std::max(0, dcfg.roi_y0);
+                    const int ry_e = (dcfg.roi_h > 0) ? std::min(H1, ry_b + dcfg.roi_h) : H1;
+                    const int rx_b = std::max(0, dcfg.roi_x0);
+                    const int rx_e = (dcfg.roi_w > 0) ? std::min(W1, rx_b + dcfg.roi_w) : W1;
+                    std::vector<heraw_motion_surface::ObsGroup> glob_obs, lay_obs;
+                    std::vector<float> hq_tile((size_t)tr * (size_t)tr * 3u);
+                    for (int gy = ry_b; gy + tr <= ry_e; gy += tr) {
+                        for (int tx = rx_b; tx + tr <= rx_e; tx += tr) {
+                            gather_tile_donor_obs(gy, tx, tr, tr, use_idx, glob_obs, lay_obs);
+                            if (!ds_any_rescued) {
+                                for (int r = 0; r < tr; ++r) {
+                                    std::copy_n(rec_band.target_rgb.data() + ((size_t)(gy + r) * (size_t)W1 + (size_t)tx) * 3u,
+                                                (size_t)tr * 3u, hq_tile.data() + (size_t)r * (size_t)tr * 3u);
+                                }
+                            }
+                            const auto ev = heraw_motion_surface::reconstruct_tile_v3(
+                                glob_obs, lay_obs, 0, tr, roster.comp_indices.size(),
+                                ds_periodic_ambiguous, ds_any_rescued,
+                                ds_any_rescued ? nullptr : hq_tile.data(), nullptr, false,
+                                roster.comp_sig0_sq, roster.comp_gain);
+                            for (int r = 0; r < tr; ++r) {
+                                const size_t d_off = ((size_t)(gy + r) * (size_t)W1 + (size_t)tx) * 3u;
+                                const size_t s_off = (size_t)r * (size_t)tr * 3u;
+                                std::copy_n(ev.n_eff_min_fold_rgb.data() + s_off, (size_t)tr * 3u, rec_band.n_eff_min_fold_rgb.data() + d_off);
+                                std::copy_n(ev.double_fold_support.data() + s_off, (size_t)tr * 3u, rec_band.double_fold_support.data() + d_off);
+                                std::copy_n(ev.fold_diff_rgb.data() + s_off, (size_t)tr * 3u, rec_band.fold_diff_rgb.data() + d_off);
+                                std::copy_n(ev.local_motion_weight_rgb.data() + s_off, (size_t)tr * 3u, rec_band.local_motion_weight_rgb.data() + d_off);
+                                if (ds_any_rescued) {
+                                    std::copy_n(ev.target_1x_rgb.data() + s_off, (size_t)tr * 3u, rec_band.target_rgb.data() + d_off);
+                                    std::copy_n(ev.n_eff_rgb.data() + s_off, (size_t)tr * 3u, rec_band.neff_rgb.data() + d_off);
+                                    for (int c = 0; c < tr; ++c) {
+                                        const size_t px_i = (size_t)(gy + r) * (size_t)W1 + (size_t)(tx + c);
+                                        const uint8_t a_ok = rec_band.anchor_uncens_1x.empty() ? 1u : rec_band.anchor_uncens_1x[px_i];
+                                        float min_neff = 1e9f;
+                                        for (int k = 0; k < 3; ++k) {
+                                            const size_t o = d_off + (size_t)c * 3u + (size_t)k;
+                                            const float ne = std::max(0.5f, rec_band.neff_rgb[o]);
+                                            const float tv = std::max(0.0f, rec_band.target_rgb[o]);
+                                            const double vb = (roster.comp_sig0_sq + roster.comp_gain * tv) / (double)ne;
+                                            const double vf = (double)rec_band.fold_diff_rgb[o] * (double)rec_band.fold_diff_rgb[o];
+                                            rec_band.sigma_rgb[o] = (float)std::sqrt(std::max(vb, 0.25 * vf));
+                                            const uint8_t df_ok = ev.double_fold_support[s_off + (size_t)c * 3u + (size_t)k];
+                                            rec_band.valid_rgb[o] = (a_ok != 0u && (dcfg.min_conf == 0.0f || df_ok != 0u)) ? 1u : 0u;
+                                            rec_band.source_rgb[o] = rec_band.valid_rgb[o] ? 2u : 0u;
+                                            min_neff = std::min(min_neff, rec_band.neff_rgb[o]);
+                                        }
+                                        rec_band.cfa_cov_1x[px_i] = std::max(rec_band.cfa_cov_1x[px_i], clamp_f(min_neff / 2.0f, 0.0f, 1.0f));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            nj_1x::Dataset1xSession sess;
+            sess.init(dcfg, roster, cfa6x6, H1, W1);
+            if (!use_idx.empty()) {
+                sess.ingest_band(0, H1, anc_raw.data(), eff_ds_fphs.data(), eff_ds_fmot.data(), Wh, rec_band);
+            } else {
+                const int tr = dcfg.tile_raw_size;
+                const int eff_h = (dcfg.roi_h > 0) ? dcfg.roi_h : H1;
+                const int eff_w = (dcfg.roi_w > 0) ? dcfg.roi_w : W1;
+                for (int ty = 0; ty + tr <= eff_h; ty += tr)
+                    for (int tx = 0; tx + tr <= eff_w; tx += tr) ++sess.rej_duplicates;
+            }
+            try {
+                const auto report = sess.finalize(cfg.dataset_dir);
+                log_err("[W12] Paired 1x dataset (%s): %zu tiles, %zu rejected (indep_comp=%zu, dup_dropped=%zu) -> %s\n",
+                    (dmode == nj_1x::DatasetMode::RGB_1X) ? "1x-rgb" : "1x-cfa",
+                    report.accepted, report.rejected, roster.comp_indices.size(),
+                    roster.dropped_anchor_duplicates.size() + roster.dropped_companion_duplicates.size(),
+                    report.manifest_path.c_str());
+            } catch (const std::exception& ex) {
+                log_err("Error exporting dataset tiles to '%s': %s\n", cfg.dataset_dir.c_str(), ex.what());
+                return 1;
+            }
+        } else {
+            const std::vector<float> empty;
+            std::vector<int> use_idx = roster.comp_indices;
+            bool eff_ref_excl = roster.reference_excluded;
+            bool diag_dup_fallback = false;
+            if (use_idx.empty() && cfg.tile_min_conf == 0.0f && N >= 2) {
+                // Diagnostic-only fallback (e.g. CLI smoke test passing identical copies with --tile-min-conf 0):
+                // deduplicate to a single frame so sigma2x never falsely shrinks with copy count.
+                use_idx.push_back(1);
+                eff_ref_excl = true;
+                diag_dup_fallback = true;
+            }
+            const auto& eff_ds_fmot2 = !ds_field_motion.empty() ? ds_field_motion : field_motion;
+            const auto& eff_ds_fphs2 = !ds_field_phase.empty() ? ds_field_phase : field_phase;
+            const auto& eff_ds_mw2 = !ds_mw_motion.empty() ? ds_mw_motion : mw_half;
+            const float sat0_ds2 = dataset_censor_limits[0];
+
+            nj_1x::ReconstructedBand1x rec_band_2xbase;
+            if (!use_idx.empty() && !ds_any_rescued) {
+                rec_band_2xbase = nj_1x::reconstruct_band_1x(
+                    ds_target_frames, ds_fy, ds_fx, eff_ds_mw2, use_idx, roster.is_static_zero,
+                    cfa6x6, H1, W1, 0, 0, H1, roster.comp_sig0_sq, roster.comp_gain, sat0_ds2, 0.04f,
+                    eff_ds_fmot2.data(),
+                    roster.anchor_c13_defect_mask.empty() ? nullptr : roster.anchor_c13_defect_mask.data(),
+                    anc_raw.data(), nj_1x::DatasetMode::RGB_1X, nullptr, n_threads,
+                    dataset_censor_limits.data(),
+                    dataset_raw_censored.size() == (size_t)N ? &dataset_raw_censored : nullptr,
+                    ds_certs.empty() ? nullptr : &ds_certs,
+                    eff_ds_s0, eff_ds_gn);
+            }
+
+            heraw_optics::DatasetInput input{anc_raw, empty, empty, eff_ds_fphs2, eff_ds_fmot2,
+                &cfa6x6[0][0], H1, W1, true, eff_ref_excl, cam_make + " " + cam_model,
+                "Passband-locked 2x companion target U(X_1) + P_H[up(g_2)*P_H(Y_2)] on native point grid (0.5*r2, 0.5*c2)"};
+            input.v3_tile_provider = [&](int y, int x, int t_sz, heraw_optics::DatasetTileV3Data& out_v3) -> bool {
+                if (use_idx.empty()) return false;
+                const size_t t_pix = (size_t)t_sz * (size_t)t_sz;
+                const size_t t2_pix = (size_t)(2 * t_sz) * (size_t)(2 * t_sz);
+                std::vector<heraw_motion_surface::ObsGroup> glob_obs, lay_obs;
+                gather_tile_donor_obs(y, x, t_sz, t_sz, use_idx, glob_obs, lay_obs);
+
+                std::vector<float> hq_tile_1x;
+                std::vector<uint8_t> valid_1x_tile(t_pix * 3u, 1u);
+                out_v3.anchor_uncensored_1x.assign(t_pix, 1u);
+                if (!rec_band_2xbase.target_rgb.empty()) {
+                    hq_tile_1x.resize(t_pix * 3u);
+                    for (int r = 0; r < t_sz; ++r) {
+                        const size_t s_px = (size_t)(y + r) * (size_t)W1 + (size_t)x;
+                        const size_t d_px = (size_t)r * (size_t)t_sz;
+                        std::copy_n(rec_band_2xbase.target_rgb.data() + s_px * 3u, (size_t)t_sz * 3u, hq_tile_1x.data() + d_px * 3u);
+                        std::copy_n(rec_band_2xbase.valid_rgb.data() + s_px * 3u, (size_t)t_sz * 3u, valid_1x_tile.data() + d_px * 3u);
+                        if (!rec_band_2xbase.anchor_uncens_1x.empty()) {
+                            std::copy_n(rec_band_2xbase.anchor_uncens_1x.data() + s_px, (size_t)t_sz, out_v3.anchor_uncensored_1x.data() + d_px);
+                        }
+                    }
+                } else {
+                    for (int r = 0; r < t_sz; ++r) {
+                        for (int c = 0; c < t_sz; ++c) {
+                            const size_t px_i = (size_t)(y + r) * (size_t)W1 + (size_t)(x + c);
+                            const bool def = (!roster.anchor_c13_defect_mask.empty() && roster.anchor_c13_defect_mask[px_i] != 0u);
+                            const bool cen = (dataset_raw_censored.size() == (size_t)N && !dataset_raw_censored[0].empty() && dataset_raw_censored[0][px_i] != 0u) ||
+                                             !(anc_raw[px_i] < sat0_ds2);
+                            const uint8_t ok = (!def && !cen) ? 1u : 0u;
+                            out_v3.anchor_uncensored_1x[(size_t)r * (size_t)t_sz + (size_t)c] = ok;
+                            for (int k = 0; k < 3; ++k) valid_1x_tile[((size_t)r * (size_t)t_sz + (size_t)c) * 3u + (size_t)k] = ok;
+                        }
+                    }
+                }
+
+                const bool use_ms_1x = ds_any_rescued || hq_tile_1x.empty() || diag_dup_fallback;
+                auto ev = heraw_motion_surface::reconstruct_tile_v3(
+                    glob_obs, lay_obs, 0, t_sz, roster.comp_indices.size(),
+                    ds_periodic_ambiguous, use_ms_1x,
+                    use_ms_1x ? nullptr : hq_tile_1x.data(), valid_1x_tile.data(), true,
+                    roster.comp_sig0_sq, roster.comp_gain);
+
+                out_v3.clean_raw1x.resize(t_pix);
+                for (int r = 0; r < t_sz; ++r) {
+                    for (int c = 0; c < t_sz; ++c) {
+                        const int ch_s = cfa6x6[(y + r) % 6][(x + c) % 6];
+                        out_v3.clean_raw1x[(size_t)r * (size_t)t_sz + (size_t)c] =
+                            ev.target_1x_rgb[((size_t)r * (size_t)t_sz + (size_t)c) * 3u + (size_t)ch_s];
+                    }
+                }
+                out_v3.valid_rgb.resize(t2_pix * 3u);
+                for (int y2 = 0; y2 < 2 * t_sz; ++y2) {
+                    const int r1 = y2 / 2;
+                    for (int x2 = 0; x2 < 2 * t_sz; ++x2) {
+                        const int c1 = x2 / 2;
+                        const size_t i1 = ((size_t)r1 * (size_t)t_sz + (size_t)c1) * 3u;
+                        const size_t i2 = ((size_t)y2 * (size_t)(2 * t_sz) + (size_t)x2) * 3u;
+                        const uint8_t a_ok = out_v3.anchor_uncensored_1x[(size_t)r1 * (size_t)t_sz + (size_t)c1];
+                        for (int k = 0; k < 3; ++k) {
+                            const uint8_t v1 = ds_any_rescued ? a_ok : valid_1x_tile[i1 + (size_t)k];
+                            const uint8_t df = (cfg.tile_min_conf > 0.0f && roster.comp_indices.size() >= 4u)
+                                ? ev.double_fold_support[i1 + (size_t)k]
+                                : (ds_periodic_ambiguous && cfg.tile_min_conf > 0.0f ? 0u : 1u);
+                            out_v3.valid_rgb[i2 + (size_t)k] = (v1 != 0u && df != 0u) ? 1u : 0u;
+                        }
+                    }
+                }
+                out_v3.target_2x = std::move(ev.gt2x_rgb);
+                out_v3.sigma_2x = std::move(ev.sigma2x);
+                out_v3.target_baseband = std::move(ev.target_baseband_2x);
+                out_v3.n_eff_rgb = std::move(ev.n_eff_rgb);
+                out_v3.n_eff_min_fold_rgb = std::move(ev.n_eff_min_fold_rgb);
+                out_v3.double_fold_support = std::move(ev.double_fold_support);
+                out_v3.fold_diff_rgb = std::move(ev.fold_diff_rgb);
+                out_v3.local_motion_weight_rgb = std::move(ev.local_motion_weight_rgb);
+                out_v3.superband_obs_weight_rgb = std::move(ev.superband_obs_weight_rgb);
+                out_v3.fold_diff_outer_rgb = std::move(ev.fold_diff_outer_rgb);
+                out_v3.fold_alias_diff_rgb = std::move(ev.fold_alias_diff_rgb);
+                out_v3.superband_loss_mask = std::move(ev.superband_loss_mask);
+                out_v3.lowband_leak_rms = ev.lowband_leak_rms;
+                return true;
+            };
+            heraw_optics::DatasetOptions options;
+            options.tile_size = cfg.effective_tile_raw_size();
+            options.min_conf = cfg.tile_min_conf;
+            if (cfg.has_crop_box && crop_req_h_1x > 0 && crop_req_w_1x > 0) {
+                options.roi_y0 = crop_req_core_y0_1x;
+                options.roi_x0 = crop_req_core_x0_1x;
+                options.roi_h = crop_req_h_1x;
+                options.roi_w = crop_req_w_1x;
+            }
+            options.active_crop_origin_y_1x = cfg.crop_origin_y_1x + options.roi_y0;
+            options.active_crop_origin_x_1x = cfg.crop_origin_x_1x + options.roi_x0;
+            options.sensor_origin_y_1x = anc_sensor_crop_top + options.roi_y0;
+            options.sensor_origin_x_1x = anc_sensor_crop_left + options.roi_x0;
+            options.active_area_top = anc_active_top;
+            options.active_area_left = anc_active_left;
+            options.cfa_shift_y = anc_cfa_dy;
+            options.cfa_shift_x = anc_cfa_dx;
+            options.anchor_input_index = ds_anc_input_idx;
+            options.anchor_source_file = frame_paths[0];
+            options.exposure_ratios = ds_exposure_ratios;
+            options.sample_format = ds_sample_fmt;
+            options.nominal_white_level = anchor_white_level;
+            options.saturation_status = ds_sat_status;
+            options.bayer_g2_sealed = !is_xtrans;
+            options.passband_locked_2x = true;
+            options.periodic_ambiguous = ds_periodic_ambiguous;
+            options.motion_rescued = ds_any_rescued;
+            options.unique_companion_count = roster.comp_indices.size();
+            nj_1x::FormatFlags fmts;
+            if (nj_1x::parse_dataset_formats(cfg.dataset_formats, fmts, false)) {
+                options.npz = fmts.npz; options.npy = fmts.npy; options.tiff = fmts.tiff; options.png = fmts.png;
+            }
+            try {
+                const auto report = heraw_optics::export_dataset(cfg.dataset_dir, input, options);
+                log_err("[W12] Paired dataset: %zu tiles, %zu rejected -> %s\n",
+                    report.accepted, report.rejected, report.manifest_path.c_str());
+            } catch (const std::exception& ex) {
+                log_err("Error exporting dataset tiles to '%s': %s\n", cfg.dataset_dir.c_str(), ex.what());
+                return 1;
+            }
+        }
+        dataset_anchor_raw_orig.clear(); dataset_anchor_raw_orig.shrink_to_fit();
+        dataset_anchor_c13_cln.clear(); dataset_anchor_c13_cln.shrink_to_fit();
     }
 
     cost_mark("release-guides-dataset");
-    // Track 4 (A12): Two-scale wide spherical aberration skirt pre-subtraction when .nlens declares skirt.weight > 0.005
-    auto apply_nlens_wide_skirt_presub = [&](float* rgb_io, int H_s, int W_s, int out_sc) {
-        if (!nlens_prof.loaded || is_astro || !rgb_io || H_s < 32 || W_s < 32) return;
-        const double pitch_um = (cam_pixel_pitch_um > 0.2f) ? (double)cam_pixel_pitch_um : 4.35;
-        const auto fp_c = heraw_nlens::evaluate_field_point(
-            nlens_prof, focal_mm > 0.5f ? focal_mm : 50.0,
-            focus_distance_m > 0.05f ? focus_distance_m : 10.0,
-            lens_aperture > 0.5f ? lens_aperture : 2.8,
-            0.0, 0.0, pitch_um, out_sc, 0.0);
-        const float w_sk = (float)std::clamp(fp_c.skirt.weight, 0.0, 0.28);
-        const float sig_out_px = (float)((fp_c.skirt.sigma_um / std::max(0.5, pitch_um)) * (double)out_sc);
-        if (w_sk <= 0.005f || sig_out_px < 2.2f) return;
-        const float eff_sig = clamp_f(sig_out_px, 2.2f, 28.0f);
-        const float sat0_s = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
-        const float wr = std::max(0.25f, cam_wb[0]), wb_c = std::max(0.25f, cam_wb[2]);
-        const float inv_wsum = 1.0f / (wr + 2.0f + wb_c);
-        std::vector<float> y_lum((size_t)H_s * (size_t)W_s), y_blur((size_t)H_s * (size_t)W_s);
-        parallel_for_rows(H_s, n_threads, [&](int r0, int r1, int) {
-            for (int r = r0; r < r1; ++r) {
-                const float* sp = rgb_io + (size_t)r * W_s * 3;
-                float* dp = y_lum.data() + (size_t)r * W_s;
-                for (int c = 0; c < W_s; ++c) {
-                    dp[c] = std::min(0.95f * sat0_s, (wr * sp[c * 3 + 0] + 2.0f * sp[c * 3 + 1] + wb_c * sp[c * 3 + 2]) * inv_wsum);
-                }
-            }
-        });
-        sep_gaussian_2d(y_lum.data(), y_blur.data(), H_s, W_s, eff_sig, n_threads);
-        const float gain_sk = w_sk / std::max(0.65f, 1.0f - w_sk);
-        const float n_knee = 3.0f * std::max(1e-5f, resid_noise_2x);
-        const int orig_W1_s = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
-        const int orig_H1_s = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
-        const double win_x0_mm_s = ((double)cfg.crop_origin_x_1x - 0.5 * (double)orig_W1_s) * pitch_um * 1e-3;
-        const double win_x1_mm_s = ((double)(cfg.crop_origin_x_1x + W1) - 0.5 * (double)orig_W1_s) * pitch_um * 1e-3;
-        const double win_y0_mm_s = ((double)cfg.crop_origin_y_1x - 0.5 * (double)orig_H1_s) * pitch_um * 1e-3;
-        const double win_y1_mm_s = ((double)(cfg.crop_origin_y_1x + H1) - 0.5 * (double)orig_H1_s) * pitch_um * 1e-3;
-        const double eff_foc_s = focal_mm > 0.5f ? focal_mm : 50.0;
-        const double eff_dist_s = focus_distance_m > 0.05f ? focus_distance_m : 10.0;
-        const double eff_fnum_s = lens_aperture > 0.5f ? lens_aperture : 2.8;
-        parallel_for_rows(H_s, n_threads, [&](int r0, int r1, int) {
-            for (int r = r0; r < r1; ++r) {
-                float* dp = rgb_io + (size_t)r * W_s * 3;
-                const float* yl = y_lum.data() + (size_t)r * W_s;
-                const float* yb = y_blur.data() + (size_t)r * W_s;
-                const double y_mm = win_y0_mm_s + (((double)r + 0.5) / (double)H_s) * (win_y1_mm_s - win_y0_mm_s);
-                for (int c = 0; c < W_s; ++c) {
-                    if (nlens_partial_field) {
-                        const double x_mm = win_x0_mm_s + (((double)c + 0.5) / (double)W_s) * (win_x1_mm_s - win_x0_mm_s);
-                        if (!heraw_nlens::does_box_intersect_profile_field_hull(
-                                nlens_prof, eff_foc_s, eff_dist_s, eff_fnum_s,
-                                x_mm, x_mm, y_mm, y_mm)) {
-                            continue;
-                        }
-                    }
-                    const float peak = std::max({dp[c * 3 + 0], dp[c * 3 + 1], dp[c * 3 + 2]});
-                    if (peak >= 0.88f * sat0_s) continue;
-                    const float y0 = std::max(0.0f, yl[c]);
-                    const float snr_g = y0 / (y0 + n_knee);
-                    const float dy = gain_sk * snr_g * (yl[c] - yb[c]);
-                    dp[c * 3 + 0] += dy / wr;
-                    dp[c * 3 + 1] += dy;
-                    dp[c * 3 + 2] += dy / wb_c;
-                }
-            }
-        });
-        log_err("[NLens-A12] Wide spherical skirt pre-subtraction: w=%.3f, sigma=%.2f px (%dx).\n", w_sk, eff_sig, out_sc);
-    };
 
     auto build_nlens_tile_mask = [&](int H_s, int W_s) -> std::vector<uint8_t> {
         std::vector<uint8_t> mask;
@@ -12596,7 +15260,8 @@ static int execute_sr_group(
         to.phi_half = (m5b_phi_half.size() == (size_t)Hh * Wh) ? m5b_phi_half.data() : nullptr;
     };
 
-    bool m5a_did_run = ran_stripe_m5a_q45 && (cfg.ibp_iters > 0 || (!cfg.relay_raw && cfg.denoise_strength > 0));
+    const bool m5a_did_run = want_m5a_pass && actual_gls_iters > 0;
+    const float m5a_open_frac = m5a_did_run ? 0.50f : 0.0f;
     auto run_m5b_stage_raw = [&](float* target_rgb,
                                  const std::vector<heraw_core::OpticalZone3Ch>& zones3,
                                  const heraw_core::Noise& m5b_noise,
@@ -12622,6 +15287,7 @@ static int execute_sr_group(
             m5b_job.is_astro = to.is_astro;
             m5b_job.includes_pix_ap = to.includes_pix_ap;
             m5b_job.m5a_gamma = to.m5a_gamma;
+            m5b_job.m5a_alpha = to.m5a_alpha;
             m5b_job.photo_shelf_k = to.photo_shelf_k;
             m5b_job.n_eff_burst = to.n_eff_burst;
             m5b_job.n_eff_half = to.n_eff_half;
@@ -12739,91 +15405,27 @@ static int execute_sr_group(
         return true;
     };
     if (ran_unified_v3) {
-        if (!ran_stripe_m5a_q45) {
-            if (need_stage4c && !frames_lin.empty()) {
-                heraw_s4c::Stage4cOpticsShift s4c_opt;
-                s4c_opt.full_H1 = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
-                s4c_opt.full_W1 = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
-                s4c_opt.origin_y_1x = cfg.crop_origin_y_1x;
-                s4c_opt.origin_x_1x = cfg.crop_origin_x_1x;
-                s4c_opt.lca_r_k1 = lca_coeffs[0]; s4c_opt.lca_r_k2 = lca_coeffs[1];
-                s4c_opt.lca_b_k1 = lca_coeffs[2]; s4c_opt.lca_b_k2 = lca_coeffs[3];
-                s4c_opt.frame_ois_shifts = &frame_ois_shifts;
-                if (need_2x && !is_xtrans && N >= 4) {
-                    heraw_s4c::reconstruct_sublattice_and_nyquist_subspace(
-                        active_rgb, H1, W1, 0, H1,
-                        cfa6x6, {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
-                        frames_lin, flows_fy, flows_fx, mw_half, censor_specs, s4c_opt,
-                        core_execution.parallel);
-                }
-                if (any_clipped_in_burst) {
-                    photo_hl_prior_px += heraw_s4c::enforce_censored_site_projections(
-                        active_rgb, H1, W1, need_2x ? 2 : 1, 0, H1,
-                        cfa6x6, frames_lin, flows_fy, flows_fx, mw_half, censor_specs, s4c_opt,
-                        {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
-                        allow_photo_hl_prior, bound_only_rgb_mask.data());
-                }
-            }
-            if (reconstruct_any && (cfg.ibp_iters > 0 || (!cfg.relay_raw && cfg.denoise_strength > 0))) {
-                heraw_core::StageStats stats;
-                double m5a_dt = 0.0;
-                if (!run_m5a_slice(active_rgb, H1, 0, fisher_comp.empty() ? nullptr : fisher_comp.data(),
-                                   frames_lin, flows_fy, flows_fx, mw_half, stats, m5a_dt, true)) {
-                    return 1;
-                }
-                m5a_did_run = (stats.iterations > 0);
-                const auto q6_dof = heraw_spec::compute_residual_dof(
-                    (double)std::max<size_t>(1, stats.samples),
-                    !q3_h_eigs.empty() ? q3_h_eigs
-                        : std::vector<double>{0.25 * (double)N / std::max(1.0, (double)N + 0.5)});
-                log_err("[M5-A] Unified GLS (%dx): chi2=%.4f -> %.4f (expected_norm=%.4f, %zu samples, %d iters, Jacobian chg=%zu, %.3fs).\n",
-                    need_2x ? 2 : 1,
-                    stats.before / std::max<size_t>(1, stats.samples),
-                    stats.after / std::max<size_t>(1, stats.samples),
-                    q6_dof.expected_norm_rss,
-                    stats.samples, stats.iterations, stats.changed, m5a_dt);
-                if (any_clipped_in_burst && !frames_lin.empty()) {
-                    heraw_s4c::Stage4cOpticsShift s4c_opt;
-                    s4c_opt.full_H1 = cfg.crop_orig_full_H1 > 0 ? cfg.crop_orig_full_H1 : H1;
-                    s4c_opt.full_W1 = cfg.crop_orig_full_W1 > 0 ? cfg.crop_orig_full_W1 : W1;
-                    s4c_opt.origin_y_1x = cfg.crop_origin_y_1x;
-                    s4c_opt.origin_x_1x = cfg.crop_origin_x_1x;
-                    s4c_opt.lca_r_k1 = lca_coeffs[0]; s4c_opt.lca_r_k2 = lca_coeffs[1];
-                    s4c_opt.lca_b_k1 = lca_coeffs[2]; s4c_opt.lca_b_k2 = lca_coeffs[3];
-                    s4c_opt.frame_ois_shifts = &frame_ois_shifts;
-                    photo_hl_prior_px += heraw_s4c::enforce_censored_site_projections(
-                        active_rgb, H1, W1, need_2x ? 2 : 1, 0, H1,
-                        cfa6x6, frames_lin, flows_fy, flows_fx, mw_half, censor_specs, s4c_opt,
-                        {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
-                        allow_photo_hl_prior, bound_only_rgb_mask.data());
-                }
-            }
-            if (allow_photo_hl_prior && photo_hl_prior_px > 0u) {
-                log_err("[CensoredHighlight] Photo appearance color-ratio prior active (refined=%zu updates).\n", photo_hl_prior_px);
-            }
-            fisher_comp.clear(); fisher_comp.shrink_to_fit();
-            cost_mark("ibp");
-            if (reconstruct_any && !frames_lin.empty() && flows_fy.size() == (size_t)N &&
-                (cfg.codec_constraint != "off" || cfg.sat_model == "probit")) {
-                size_t q4_px = 0, q5_px = 0;
-                run_q4_q5_slice(active_rgb, active_H, 0, 0, active_H,
-                    frames_lin, H1, flows_fy, flows_fx, mw_half, q4_px, q5_px);
-                log_err("[Q4/Q5] Refined %zu codec-interval and %zu upper-tail pixels (codec=%s, sat=%s).\n",
-                    q4_px, q5_px, cfg.codec_constraint.c_str(), cfg.sat_model.c_str());
-            }
-            if (want_1x_joint && !frames_lin.empty()) {
-                compute_joint_1x_slice(active_rgb, active_H, 0, 0, H1,
-                    frames_lin, H1, flows_fy, flows_fx, mw_half);
-            }
-        } else {
-            fisher_comp.clear(); fisher_comp.shrink_to_fit();
-            cost_mark("ibp");
+        if (need_post_rigid_censored && !frames_lin.empty()) {
+            nj_rigid::censored_points(active_rgb, H1, W1, cfa6x6, frames_lin, flows_fy, flows_fx);
         }
-        if (!cfg.eval_self) release_burst_sources();
+        if (allow_photo_hl_prior && photo_hl_prior_px > 0u) {
+            log_err("[CensoredHighlight] Photo affine spectral completion (refined=%zu updates).\n", photo_hl_prior_px);
+        }
+        cost_mark("ibp");
+        if (reconstruct_any && cfg.m5a_mode == "off" && !cfg.metrics_json_path.empty() && active_rgb != nullptr) {
+            const size_t sl = cfg.metrics_json_path.find_last_of("/\\");
+            const std::string dir_u8 = (sl == std::string::npos || sl == 0u) ? std::string(".") : cfg.metrics_json_path.substr(0, sl);
+            const std::string p_in = dir_u8 + "/m5a_input.npy";
+            const std::string p_out = dir_u8 + "/m5a_output.npy";
+            ensure_parent_dir_utf8(p_in);
+            (void)heraw_eval::write_f32_hwc3_npy(p_in, active_rgb, active_H, active_W);
+            (void)heraw_eval::write_f32_hwc3_npy(p_out, active_rgb, active_H, active_W);
+        }
+        if (!cfg.eval_self && !want_flux_m5b && !want_flux_m5b_6b) release_burst_sources();
         fusion_eta.clear(); fusion_eta.shrink_to_fit();
-        cost_mark("half-stack-color-line");
+        cost_mark("v3-post-s45-cleanup");
     } else {
-        if (reconstruct_any && cfg.ibp_iters > 0) {
+        if (reconstruct_any && m5a_enabled && cfg.ibp_iters > 0) {
             const auto start=std::chrono::steady_clock::now();
             if (need_2x) {
                 const auto stats = heraw_core::compact_ibp(frames_lin, H1, W1, &cfa6x6[0][0],
@@ -12843,7 +15445,7 @@ static int execute_sr_group(
             }
         }
         cost_mark("ibp");
-        if (!is_phase_balanced && !cfg.eval_self) {
+        if (!is_phase_balanced && !cfg.eval_self && !want_flux_m5b && !want_flux_m5b_6b) {
             release_burst_sources();
         }
         if (reconstruct_any && !cfg.relay_raw && cfg.denoise_strength > 0) {
@@ -12866,81 +15468,146 @@ static int execute_sr_group(
                     stats.worker_seconds[0],stats.worker_seconds[1],stats.worker_seconds[2],
                     stats.peak_scratch_bytes,int(opts.phase_balanced));
             }
-            if (!cfg.eval_self) release_burst_sources();
+            if (reconstruct_any && cfg.m5a_mode == "off" && !cfg.metrics_json_path.empty() && active_rgb != nullptr) {
+            const size_t sl = cfg.metrics_json_path.find_last_of("/\\");
+            const std::string dir_u8 = (sl == std::string::npos || sl == 0u) ? std::string(".") : cfg.metrics_json_path.substr(0, sl);
+            const std::string p_in = dir_u8 + "/m5a_input.npy";
+            const std::string p_out = dir_u8 + "/m5a_output.npy";
+            ensure_parent_dir_utf8(p_in);
+            (void)heraw_eval::write_f32_hwc3_npy(p_in, active_rgb, active_H, active_W);
+            (void)heraw_eval::write_f32_hwc3_npy(p_out, active_rgb, active_H, active_W);
+        }
+        if (!cfg.eval_self && !want_flux_m5b && !want_flux_m5b_6b) release_burst_sources();
             fusion_eta.clear(); fusion_eta.shrink_to_fit();
             const auto color_start=std::chrono::steady_clock::now();
             heraw_core::color_line_refine(active_rgb, active_H, active_W,
                 {(float)sig_eff_sq,(float)g_eff}, 0.25f, core_execution);
             log_err("[C2] Color-line refinement: %.3fs.\n",elapsed_s(color_start));
         }
-        if (!cfg.eval_self) release_burst_sources();
+        if (reconstruct_any && cfg.m5a_mode == "off" && !cfg.metrics_json_path.empty() && active_rgb != nullptr) {
+            const size_t sl = cfg.metrics_json_path.find_last_of("/\\");
+            const std::string dir_u8 = (sl == std::string::npos || sl == 0u) ? std::string(".") : cfg.metrics_json_path.substr(0, sl);
+            const std::string p_in = dir_u8 + "/m5a_input.npy";
+            const std::string p_out = dir_u8 + "/m5a_output.npy";
+            ensure_parent_dir_utf8(p_in);
+            (void)heraw_eval::write_f32_hwc3_npy(p_in, active_rgb, active_H, active_W);
+            (void)heraw_eval::write_f32_hwc3_npy(p_out, active_rgb, active_H, active_W);
+        }
+        if (!cfg.eval_self && !want_flux_m5b && !want_flux_m5b_6b) release_burst_sources();
         fusion_eta.clear(); fusion_eta.shrink_to_fit();
         cost_mark("half-stack-color-line");
     }
-    if (reconstruct_any && !cfg.relay_raw && (cfg.psf_iters > 0 || (ran_unified_v3 && cfg.rgb_psf_iters > 0))) {
-        const auto nlens_tmask = build_nlens_tile_mask(active_H, active_W);
-        if (ran_unified_v3) {
-            const auto t_opt = std::chrono::steady_clock::now();
-            heraw_core::TerminalDeconvOptions to;
-            to.olpf_mode = olpf_mode;
-            to.out_scale = need_2x ? 2 : 1;
-            to.psf_sigma_2x = cfg.psf_sigma;
-            to.psf_iters = cfg.psf_iters + cfg.rgb_psf_iters;
-            to.strength = clamp_f((0.45f + 0.15f * float(to.psf_iters)) * c3_mean_boost, 0.3f, 1.35f);
-            to.is_astro = is_astro;
-            to.includes_pix_ap = nlens_zones_active && nlens_prof.includes.pixel_aperture;
-            to.m5a_gamma = m5a_did_run ? 1.35f : 0.85f;
-            to.photo_shelf_k = (cfg.preset == PipelinePreset::PHOTO && !is_astro) ? 0.14f : 0.0f;
-            populate_m5b_shelf_gates(to);
-            to.nlens_tile_mask = nlens_tmask.empty() ? nullptr : nlens_tmask.data();
-            to.fallback_zones = nlens_tmask.empty() ? nullptr : &emp_fallback_zones3;
-            to.wb_r = cam_wb[0];
-            to.wb_b = cam_wb[2];
-            to.sat0 = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
-            to.focus_half = m5b_focus_half.empty()
-                ? (field_focus.empty() ? nullptr : field_focus.data())
-                : m5b_focus_half.data();
-            to.focus_h = Hh;
-            to.focus_w = Wh;
-            const heraw_core::Noise m5b_noise = (cfg.denoise_strength > 1e-4f)
-                ? heraw_core::Noise{(float)std::max(1e-12, (double)resid_noise_2x * (double)resid_noise_2x), (float)(0.12 * g_eff)}
-                : heraw_core::Noise{(float)sig_eff_sq, (float)g_eff};
-            heraw_core::StageStats stats;
-            bool m5b_ok = true;
-            run_m5b_stage(opt_zones3, m5b_noise, to, stats, m5b_ok);
-            if (!m5b_ok) return 1;
-            log_err("[M5-B] Terminal 3ch+OLPF FFT (%dx): %zu zones, changed=%zu, rms=%.6g (%.3fs).\n",
-                to.out_scale, opt_zones3.size(), stats.changed, stats.rms_update, elapsed_s(t_opt));
-        } else if (optics.frames > 0 || nlens_zones_active) {
-            if (!opt_zones3.empty()) {
+    if (flux_done_in_stripes) {
+        const double rms_s = std::sqrt(stripe_flux_stats.rms_update / double(std::max<size_t>(1u, stripe_flux_stats.total_samples)));
+        log_err("[M5-B] Photo flux-conserving restore (%dx, striped): tiles=%zu, proposals=%zu, step1=%zu (ridges=%zu), colour=%zu, changed=%zu, rms=%.6g (%.3fs).\n",
+            need_2x ? 2 : 1, stripe_flux_stats.tiles, stripe_flux_stats.proposals,
+            stripe_flux_stats.step1_fits, stripe_flux_stats.ridge_fits, stripe_flux_stats.colour_fits,
+            stripe_flux_stats.changed_over_1dn, rms_s, stripe_flux_stats.elapsed_s);
+    } else if (has_main_m5b_budget && cfg.m5b_mode != "off" && (cfg.psf_iters > 0 || (ran_unified_v3 && cfg.rgb_psf_iters > 0))) {
+        if (want_flux_m5b && !frames_lin.empty()) {
+            apply_nlens_wide_skirt_presub(active_rgb, active_H, active_W, need_2x ? 2 : 1, 0);
+            const auto fst = heraw_photo_flux::restore_band(
+                active_rgb, H1, W1, need_2x ? 2 : 1,
+                0, H1, W1, 0, H1, 0, W1,
+                cfa6x6, frames_lin, flows_fy, flows_fx, mw_half,
+                &resident_is_dup_exposure, core_noise.frame_saturation_levels,
+                flux_rel_weights.empty() ? nullptr : &flux_rel_weights,
+                flux_noise2, lca_coeffs, frame_ois_shifts,
+                geom_contract.local_opt_cy_1x(H1, 0),
+                geom_contract.local_opt_cx_1x(W1),
+                geom_contract.inv_opt_radius_1x(H1, W1),
+                n_threads, cfg.mem_budget_gb, 0.0f,
+                (!need_2x && !photo_completion_mask.empty()) ? photo_completion_mask.data() : nullptr,
+                (double)c_noise_wv.read_variance, (double)c_noise_wv.shot);
+            log_err("[M5-B] Photo flux-conserving restore (%dx): tiles=%zu, proposals=%zu, step1=%zu (ridges=%zu), colour=%zu, changed=%zu, rms=%.6g (%.3fs).\n",
+                need_2x ? 2 : 1, fst.tiles, fst.proposals,
+                fst.step1_fits, fst.ridge_fits, fst.colour_fits,
+                fst.changed_over_1dn, fst.rms_update, fst.elapsed_s);
+            if (!cfg.eval_self && !want_flux_m5b_6b) release_burst_sources();
+        } else {
+            if (!cfg.eval_self && !want_flux_m5b_6b && !frames_lin.empty()) release_burst_sources();
+            const auto nlens_tmask = build_nlens_tile_mask(active_H, active_W);
+            if (ran_unified_v3) {
                 const auto t_opt = std::chrono::steady_clock::now();
                 heraw_core::TerminalDeconvOptions to;
-                to.olpf_mode = 0;
+                to.olpf_mode = olpf_mode;
                 to.out_scale = need_2x ? 2 : 1;
                 to.psf_sigma_2x = cfg.psf_sigma;
-                to.psf_iters = 2;
-                to.strength = 0.25f;
+                to.psf_iters = cfg.psf_iters + cfg.rgb_psf_iters;
+                to.strength = clamp_f((0.45f + 0.15f * float(to.psf_iters)) * c3_mean_boost, 0.3f, 1.35f);
                 to.is_astro = is_astro;
                 to.includes_pix_ap = nlens_zones_active && nlens_prof.includes.pixel_aperture;
+                to.m5a_gamma = m5a_did_run ? 1.35f : 0.85f;
+                to.m5a_alpha = m5a_did_run ? m5a_open_frac : 0.0f;
+                to.photo_shelf_k = (cfg.preset == PipelinePreset::PHOTO && !is_astro && (nlens_zones_active || max_emp_lept > 0.15f)) ? 0.10f : 0.0f;
                 populate_m5b_shelf_gates(to);
                 to.nlens_tile_mask = nlens_tmask.empty() ? nullptr : nlens_tmask.data();
                 to.fallback_zones = nlens_tmask.empty() ? nullptr : &emp_fallback_zones3;
                 to.wb_r = cam_wb[0];
                 to.wb_b = cam_wb[2];
                 to.sat0 = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
-                to.focus_half = field_focus.empty() ? nullptr : field_focus.data();
+                to.focus_half = m5b_focus_half.empty()
+                    ? (field_focus.empty() ? nullptr : field_focus.data())
+                    : m5b_focus_half.data();
                 to.focus_h = Hh;
                 to.focus_w = Wh;
+                const heraw_core::Noise m5b_noise = (cfg.denoise_strength > 1e-4f)
+                    ? heraw_core::Noise{(float)std::max(1e-12, (double)resid_noise_2x * (double)resid_noise_2x), (float)(0.12 * g_eff)}
+                    : heraw_core::Noise{(float)sig_eff_sq, (float)g_eff};
                 heraw_core::StageStats stats;
                 bool m5b_ok = true;
-                run_m5b_stage(opt_zones3, {(float)sig_eff_sq, (float)g_eff}, to, stats, m5b_ok);
+                run_m5b_stage(opt_zones3, m5b_noise, to, stats, m5b_ok);
                 if (!m5b_ok) return 1;
-                log_err("[M5-B GPU-Stage6] Terminal 3ch FFT (%dx): %zu zones, changed=%zu, rms=%.6g (%.3fs).\n",
+                log_err("[M5-B] Terminal 3ch+OLPF FFT (%dx): %zu zones, changed=%zu, rms=%.6g (%.3fs).\n",
                     to.out_scale, opt_zones3.size(), stats.changed, stats.rms_update, elapsed_s(t_opt));
+            } else if (optics.frames > 0 || nlens_zones_active) {
+                if (!opt_zones3.empty()) {
+                    const auto t_opt = std::chrono::steady_clock::now();
+                    heraw_core::TerminalDeconvOptions to;
+                    to.olpf_mode = 0;
+                    to.out_scale = need_2x ? 2 : 1;
+                    to.psf_sigma_2x = cfg.psf_sigma;
+                    to.psf_iters = 2;
+                    to.strength = 0.25f;
+                    to.is_astro = is_astro;
+                    to.includes_pix_ap = nlens_zones_active && nlens_prof.includes.pixel_aperture;
+                    populate_m5b_shelf_gates(to);
+                    to.nlens_tile_mask = nlens_tmask.empty() ? nullptr : nlens_tmask.data();
+                    to.fallback_zones = nlens_tmask.empty() ? nullptr : &emp_fallback_zones3;
+                    to.wb_r = cam_wb[0];
+                    to.wb_b = cam_wb[2];
+                    to.sat0 = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
+                    to.focus_half = field_focus.empty() ? nullptr : field_focus.data();
+                    to.focus_h = Hh;
+                    to.focus_w = Wh;
+                    heraw_core::StageStats stats;
+                    bool m5b_ok = true;
+                    run_m5b_stage(opt_zones3, {(float)sig_eff_sq, (float)g_eff}, to, stats, m5b_ok);
+                    if (!m5b_ok) return 1;
+                    log_err("[M5-B GPU-Stage6] Terminal 3ch FFT (%dx): %zu zones, changed=%zu, rms=%.6g (%.3fs).\n",
+                        to.out_scale, opt_zones3.size(), stats.changed, stats.rms_update, elapsed_s(t_opt));
+                }
             }
         }
     }
     cost_mark("spatial-psf");
+    bool did_2x_recenter = false;
+    if (!cfg.relay_raw && need_2x && cfg.child_area_centers() && reconstruct_any && active_rgb) {
+        did_2x_recenter = true;
+        const size_t centered=nj_phase::recenter(active_rgb,H1,W1);
+        const size_t band=nj_phase::apply(active_rgb,observed_phase);
+        const auto &pp=observed_phase;
+        const auto freq=pp.selected>=0?pp.aliases[size_t(pp.selected)]:nj_phase::XY{0,0};
+        log_err("[NJ-Phase] status=%d center=%zu band=%zu f=(%.9f,%.9f) score=%.7f runner=%.7f cv=%.7f residual=%.8f votes=%d,%d,%d,%d\n",
+                int(pp.status),centered,band,freq[0],freq[1],pp.best,pp.runner,pp.evidence_ratio,pp.raw_error,pp.votes[0],pp.votes[1],pp.votes[2],pp.votes[3]);
+        for(size_t k=0;k<pp.shifts.size();++k)log_err("[NJ-Photo-Shift] %zu %.9f %.9f\n",k,pp.shifts[k][0],pp.shifts[k][1]);
+    } else if (!cfg.relay_raw && !need_2x && reconstruct_any && active_rgb && (observed_phase.certified() || observed_phase.directional())) {
+        const size_t band = nj_phase::apply_1x(active_rgb, observed_phase);
+        const auto &pp = observed_phase;
+        const auto freq = pp.selected >= 0 ? pp.aliases[size_t(pp.selected)] : nj_phase::XY{0, 0};
+        log_err("[NJ-Phase-1x] status=%d band=%zu f=(%.9f,%.9f) score=%.7f cv=%.7f residual=%.8f\n",
+                int(pp.status), band, freq[0], freq[1], pp.best, pp.evidence_ratio, pp.raw_error);
+    }
     if (reconstruct_any && !temporal_composite.rgb.empty()) {
         const float scale_h = (float)Hh / (float)active_H;
         const float scale_1 = (float)H1 / (float)active_H;
@@ -13030,19 +15697,8 @@ static int execute_sr_group(
             const int N_loo = N - 1;
             auto make_ghalf = [&](const std::vector<float>& raw_f) {
                 std::vector<float> gh((size_t)Hh * Wh, 0.0f);
-                parallel_for_rows(Hh, n_threads, [&](int r0, int r1, int) {
-                    for (int r = r0; r < r1; ++r) {
-                        for (int c = 0; c < Wh; ++c) {
-                            float sum = 0.0f; int cnt = 0;
-                            for (int dy = 0; dy < 2; ++dy)
-                                for (int dx = 0; dx < 2; ++dx) {
-                                    int y = 2 * r + dy, x = 2 * c + dx;
-                                    if (cfa6x6[y % 6][x % 6] == 1) { sum += raw_f[(size_t)y * W1 + x]; ++cnt; }
-                                }
-                            gh[(size_t)r * Wh + c] = cnt ? (sum / cnt) : sample_cfa_channel(raw_f.data(), H1, W1, 2 * r, 2 * c, 1, cfa6x6);
-                        }
-                    }
-                });
+                std::vector<float> gh_raw((size_t)Hh * Wh);
+                fill_half_green_plane(raw_f.data(), gh.data(), gh_raw.data());
                 return gh;
             };
             std::vector<std::vector<float>> loo_ghalfs((size_t)N_loo);
@@ -13060,6 +15716,7 @@ static int execute_sr_group(
                     }
                 }
                 if (!loo_bracket_exposures) {
+                    std::vector<float> loo_meds((size_t)N_loo, 0.0f);
                     float lm_lo = 1e9f, lm_hi = 0.0f;
                     for (int n = 0; n < N_loo; ++n) {
                         std::vector<float> us;
@@ -13072,11 +15729,22 @@ static int execute_sr_group(
                         }
                         if (us.size() >= 16) {
                             const float mv = quick_percentile(us, 0.50f);
+                            loo_meds[(size_t)n] = mv;
                             lm_lo = std::min(lm_lo, mv);
                             lm_hi = std::max(lm_hi, mv);
                         }
                     }
-                    if (lm_hi > 1.85f * lm_lo && lm_lo > 0.005f) loo_bracket_exposures = true;
+                    if (lm_hi > 1.85f * lm_lo && lm_lo > 0.005f) {
+                        std::vector<std::vector<float>> loo_ov((size_t)N_loo);
+                        int lov_h = 0, lov_w = 0;
+                        for (int n = 0; n < N_loo; ++n) {
+                            heraw_c7::box_downsample_overview(loo_ghalfs[(size_t)n].data(), Hh, Wh, loo_ov[(size_t)n], lov_h, lov_w);
+                        }
+                        const auto loo_c7 = heraw_c7::evaluate_c7_on_overviews(loo_ov, lov_h, lov_w, loo_meds);
+                        loo_bracket_exposures =
+                            (loo_c7.provenance == heraw_c7::C7Provenance::COHERENT_GLOBAL_DOSE ||
+                             loo_c7.provenance == heraw_c7::C7Provenance::PIXEL_UNCERTAIN);
+                    }
                 }
             }
 
@@ -13088,7 +15756,9 @@ static int execute_sr_group(
             std::vector<float> loo_bins(13);
             for (int b = 0; b <= 12; ++b) loo_bins[b] = quick_percentile(loo_gsamp, (float)b / 12.0f);
 
-            loo_wctx.maybe_activate_blind_dng(anchor_raw_path, loo_ghalfs[0].data(), loo_g0_smooth.data(), loo_bins, Hh, Wh, anchor_white_level);
+            if (!anchor_is_float) {
+                loo_wctx.maybe_activate_blind_dng(anchor_raw_path, loo_ghalfs[0].data(), loo_g0_smooth.data(), loo_bins, Hh, Wh, anchor_white_level);
+            }
             double loo_pg_sig0_sq = 1e-6, loo_pg_gain = 1e-4;
             if (loo_wctx.active) {
                 auto par_wvn = [](int tot, int nt, auto&& fn, int chk) {
@@ -13205,8 +15875,10 @@ static int execute_sr_group(
                         const float gx = 0.5f * (loo_g0_smooth[i + 1] - loo_g0_smooth[i - 1]);
                         const float gy = 0.5f * (loo_g0_smooth[i + (size_t)Wh] - loo_g0_smooth[i - (size_t)Wh]);
                         if (std::hypot(gx, gy) >= td_grad_lim_l) continue;
-                        const float w1 = bilerp_clamped(loo_ghalfs[1].data(), Hh, Wh, (float)r + loo_fy[1][i], (float)c + loo_fx[1][i]);
-                        const float td_val = std::fabs(w1 - loo_ghalfs[0][i]);
+                        const float dy_hl = loo_fy[1][i], dx_hl = loo_fx[1][i];
+                        const float w1 = bilerp_clamped(loo_ghalfs[1].data(), Hh, Wh, (float)r + dy_hl, (float)c + dx_hl);
+                        const float inv_kl = 1.0f / std::sqrt(g_cell_kappa.diff_var_factor(Hh, Wh, r, c, dy_hl, dx_hl, cfg.noise_row_rho));
+                        const float td_val = std::fabs(w1 - loo_ghalfs[0][i]) * inv_kl;
                         const float iv = loo_g0_smooth[i];
                         const float sig_g = std::sqrt((float)loo_pg_sig0_sq + (float)loo_pg_gain * std::max(0.0f, iv));
                         if (td_val > 4.5f * sig_g + 0.02f) continue;
@@ -13224,7 +15896,7 @@ static int execute_sr_group(
                     if (l_td_bins[b].size() >= td_min_bin_l) {
                         const float s_td = quick_percentile(l_td_bins[b], 0.50f) / 0.67448975f;
                         const double mean_i = l_td_isums[b] / (double)l_td_bins[b].size();
-                        double v_1px = 1.25 * (double)s_td * (double)s_td;
+                        double v_1px = (double)s_td * (double)s_td;
                         if (loo_wctx.active) {
                             v_1px = std::max(1e-8, v_1px - loo_wctx.eval_td_equiv_1px_qvar((float)mean_i));
                         }
@@ -13268,7 +15940,7 @@ static int execute_sr_group(
                     }
                     if (all_td.size() >= 32) {
                         const float s_td = quick_percentile(all_td, 0.50f) / 0.67448975f;
-                        const double v_1px = std::max(1e-8, 1.25 * (double)s_td * (double)s_td - loo_pg_gain * (all_isum / (double)all_td.size()));
+                        const double v_1px = std::max(1e-8, (double)s_td * (double)s_td - loo_pg_gain * (all_isum / (double)all_td.size()));
                         loo_pg_sig0_sq = std::clamp(v_1px, 1e-8, loo_pg_sig0_sq);
                     }
                 }
@@ -13347,11 +16019,16 @@ static int execute_sr_group(
                 for (int n = 0; n < N_loo && n < (int)frame_times.size(); ++n) loo_times.push_back(frame_times[(size_t)n]);
                 heraw_optics::Input l_in{loo_frames_lin, loo_ghalfs, loo_fx, loo_fy, loo_mw, &cfa6x6[0][0], H1, W1, loo_times};
                 heraw_optics::Options l_op;
+                const int full_opt_l_H1 = geom_contract.effective_full_H1(H1);
+                const int full_opt_l_W1 = geom_contract.effective_full_W1(W1);
                 l_op.focal_mm = focal_mm; l_op.aperture = lens_aperture; l_op.focus_m = focus_distance_m;
                 l_op.noise_sigma = std::sqrt(pg_sig0_sq); l_op.ois = ois_active;
                 l_op.stars = is_astro; l_op.far_field = !is_astro && !clearly_near_macro;
+                l_op.opt_cy_1x = (double)geom_contract.local_opt_cy_1x(H1, 0);
+                l_op.opt_cx_1x = (double)geom_contract.local_opt_cx_1x(W1, 0);
+                l_op.opt_r_max_1x = 0.5 * (double)std::max(1, std::max(full_opt_l_H1, full_opt_l_W1));
                 const auto l_rep = heraw_optics::analyze(l_in, l_op);
-                const float norm_l = (float)std::max(H1, W1);
+                const float norm_l = (float)std::max(1, std::max(full_opt_l_H1, full_opt_l_W1));
                 for (int c = 0; c < 2; ++c) {
                     const auto& fit = l_rep.lca.channels[c];
                     if (!fit.valid) continue;
@@ -13375,6 +16052,11 @@ static int execute_sr_group(
             std::vector<float> loo_snr((size_t)Hh * Wh, 1.0f);
             std::vector<uint32_t> loo_rl((size_t)Hh * Wh, heraw_gpu::pack_half2_u32(1.0f, 1.0f));
             std::vector<float> loo_sat((size_t)N_loo, 0.985f);
+            for (int n = 0; n < N_loo; ++n) {
+                if ((size_t)n < frame_is_ext_float.size() && frame_is_ext_float[(size_t)n]) {
+                    loo_sat[(size_t)n] = float_norm_ceiling(n);
+                }
+            }
             loo_pred_rgb.assign((size_t)active_H * (size_t)active_W * 3u, 0.0f);
 
             heraw_gpu::Stage45GpuJob ljob;
@@ -13412,14 +16094,15 @@ static int execute_sr_group(
             }
             ljob.denoise_strength = cfg.denoise_strength;
             ljob.chroma_denoise = cfg.chroma_denoise;
+            ljob.chroma_pyr_levels = cfg.chroma_pyr_levels;
             ljob.psf_iters = 0;
             ljob.psf_sigma = cfg.psf_sigma;
             ljob.edge_polish = cfg.edge_polish;
-            ljob.glint_desat = cfg.glint_desat;
+            ljob.glint_desat = cfg.glint_desat && !any_ext_float_burst;
             ljob.rgb_2x_out = loo_pred_rgb.data();
 
             if (heraw_cpu::run_stage45_unified_v3(ljob, need_2x ? 2 : 1)) {
-                if (N_loo >= 2 && cfg.ibp_iters > 0) {
+                if (N_loo >= 2 && m5a_enabled && cfg.ibp_iters > 0) {
                     if (need_2x) {
                         heraw_core::compact_ibp(loo_frames_lin, H1, W1, &cfa6x6[0][0],
                             loo_fy, loo_fx, loo_mw, loo_noise, loo_pred_rgb.data(), cfg.ibp_iters, core_execution);
@@ -13516,16 +16199,39 @@ static int execute_sr_group(
     cost_mark("compositing-source-release");
     t0 = std::chrono::steady_clock::now();
     float hdr_white=1.0f;
-    if(bracket_exposures && !exposure_stats.gains.empty())
+    const bool allow_hdr_headroom = bracket_exposures &&
+        (c7_evidence.provenance == heraw_c7::C7Provenance::EXIF_BRACKET ||
+         c7_evidence.provenance == heraw_c7::C7Provenance::COHERENT_GLOBAL_DOSE ||
+         post_align_confirmed_hdr);
+    if(allow_hdr_headroom && !exposure_stats.gains.empty())
         hdr_white=std::max(1.0f,*std::max_element(exposure_stats.gains.begin(),exposure_stats.gains.end()));
     if(hdr_white>1.0f) {
         const float inv=1.0f/hdr_white;
         if(reconstruct_any) parallel_for_rows(active_H,n_threads,[&](int begin,int end,int) {
             for(size_t i=(size_t)begin*active_W*3;i<(size_t)end*active_W*3;++i) active_rgb[i]*=inv;
         });
+        for(float& v:joint_1x_delta) v*=inv;
+        for(float& v:revealed_bg_half.rgb) v*=inv;
         for(auto& image:extra_images) for(float& v:image.second.rgb) v*=inv;
+        if (want_flux_m5b_6b || use_synthetic_aperture) {
+            for (auto& fr : frames_lin) {
+                for (float& v : fr) v *= inv;
+            }
+        }
         g_eff*=inv;sig_eff_sq*=inv*inv;resid_noise_2x*=inv;
         pg_gain*=inv;pg_sig0_sq*=inv*inv;
+        core_noise.read_variance *= inv * inv;
+        core_noise.shot *= inv;
+        c_noise_wv.read_variance *= inv * inv;
+        c_noise_wv.shot *= inv;
+        for (float& rv : exposure_stats.read_variances) rv *= inv * inv;
+        for (float& sh : exposure_stats.shot_coefficients) sh *= inv;
+        for (float& sl : exposure_stats.saturation_levels) sl *= inv;
+        for (float& sl : non_aeb_sat_levels) sl *= inv;
+        for (float& rv : gs_flicker_read_vars) rv *= inv * inv;
+        for (float& sh : gs_flicker_shot_coefs) sh *= inv;
+        for (float& sl : gs_flicker_sat_levels) sl *= inv;
+        for (double& fn2 : flux_noise2) fn2 *= (double)inv * (double)inv;
         auto sigma=suite_fields.maps.find("sigma");
         if(sigma!=suite_fields.maps.end()) for(float& v:sigma->second) v*=inv;
     }
@@ -13590,20 +16296,36 @@ static int execute_sr_group(
     float astro_sky_sub = 0.0f;
     float astro_sky_iqr_sig = 0.0f;
     float astro_asinh_k = 3.2f;
+    const std::string photometry_domain_used =
+        (cfg.has_crop_box && !cfg.crop_photometry_full) ? "local" : "full";
     if (cfg.auto_exposure && reconstruct_any) {
-        const int stride = need_2x ? 16 : 8;
         std::vector<float> lum_samples;
-        lum_samples.reserve((size_t)(active_H / stride + 1) * (size_t)(active_W / stride + 1));
-        for (int r = active_H / 12; r < 11 * active_H / 12; r += stride) {
-            for (int c = active_W / 12; c < 11 * active_W / 12; c += stride) {
-                size_t i = (size_t)r * active_W + c;
-                float wr = active_rgb[i*3 + 0] * cam_wb[0];
-                float wg = active_rgb[i*3 + 1] * cam_wb[1];
-                float wb = active_rgb[i*3 + 2] * cam_wb[2];
-                float lr = (float)(cam2out_d[0][0]*wr + cam2out_d[0][1]*wg + cam2out_d[0][2]*wb);
-                float lg = (float)(cam2out_d[1][0]*wr + cam2out_d[1][1]*wg + cam2out_d[1][2]*wb);
-                float lb = (float)(cam2out_d[2][0]*wr + cam2out_d[2][1]*wg + cam2out_d[2][2]*wb);
+        if (cfg.has_crop_box && cfg.crop_photometry_full && !full_anchor_rgb_samples.empty()) {
+            const float inv_hw = 1.0f / std::max(1.0f, hdr_white);
+            lum_samples.reserve(full_anchor_rgb_samples.size());
+            for (const auto& s : full_anchor_rgb_samples) {
+                const float wr = s[0] * inv_hw * cam_wb[0];
+                const float wg = s[1] * inv_hw * cam_wb[1];
+                const float wb = s[2] * inv_hw * cam_wb[2];
+                const float lr = (float)(cam2out_d[0][0] * wr + cam2out_d[0][1] * wg + cam2out_d[0][2] * wb);
+                const float lg = (float)(cam2out_d[1][0] * wr + cam2out_d[1][1] * wg + cam2out_d[1][2] * wb);
+                const float lb = (float)(cam2out_d[2][0] * wr + cam2out_d[2][1] * wg + cam2out_d[2][2] * wb);
                 lum_samples.push_back(std::max(0.0f, 0.2126f * lr + 0.7152f * lg + 0.0722f * lb));
+            }
+        } else {
+            const int stride = need_2x ? 16 : 8;
+            lum_samples.reserve((size_t)(active_H / stride + 1) * (size_t)(active_W / stride + 1));
+            for (int r = active_H / 12; r < 11 * active_H / 12; r += stride) {
+                for (int c = active_W / 12; c < 11 * active_W / 12; c += stride) {
+                    size_t i = (size_t)r * active_W + c;
+                    float wr = active_rgb[i*3 + 0] * cam_wb[0];
+                    float wg = active_rgb[i*3 + 1] * cam_wb[1];
+                    float wb = active_rgb[i*3 + 2] * cam_wb[2];
+                    float lr = (float)(cam2out_d[0][0]*wr + cam2out_d[0][1]*wg + cam2out_d[0][2]*wb);
+                    float lg = (float)(cam2out_d[1][0]*wr + cam2out_d[1][1]*wg + cam2out_d[1][2]*wb);
+                    float lb = (float)(cam2out_d[2][0]*wr + cam2out_d[2][1]*wg + cam2out_d[2][2]*wb);
+                    lum_samples.push_back(std::max(0.0f, 0.2126f * lr + 0.7152f * lg + 0.0722f * lb));
+                }
             }
         }
         if (is_astro) {
@@ -13625,6 +16347,7 @@ static int execute_sr_group(
             exp_gain = clamp_f(std::min(0.18f / p50_l, 0.92f / p995_l), 1.0f, 4.5f*hdr_white);
         }
     }
+    std::vector<std::array<float, 3>>().swap(full_anchor_rgb_samples);
     if (std::fabs(cfg.ev_offset) > 1e-4f) {
         exp_gain = clamp_f(exp_gain * std::pow(2.0f, cfg.ev_offset), 0.125f, 16.0f*hdr_white);
     }
@@ -14083,11 +16806,9 @@ static int execute_sr_group(
             if (!write_fields_json_for_grid(suite_prefix + "_fields.json", fld_cH, fld_cW, fld_scale_tag, false)) return 1;
         }
     }
-    const int extra_cH = (pure_1x_pref && !need_2x) ? H1 : H2;
-    const int extra_cW = (pure_1x_pref && !need_2x) ? W1 : W2;
-    auto write_extra_image = [&](const heraw_suite::Image& image, const std::string& name) -> bool {
-        const int cH = (name == "refocus") ? image.H : extra_cH;
-        const int cW = (name == "refocus") ? image.W : extra_cW;
+    auto write_extra_image = [&](const heraw_suite::Image& image, const std::string& name, int output_scale) -> bool {
+        const int cH = H1 * output_scale;
+        const int cW = W1 * output_scale;
         const int out_H = flip_swaps_axes(cam_flip) ? cW : cH;
         const int out_W = flip_swaps_axes(cam_flip) ? cH : cW;
         const bool gray = name == "transient" && cfg.transient_color == "gray";
@@ -14152,10 +16873,11 @@ static int execute_sr_group(
                 else for(int c=0;c<3;++c) pixels[p*3+c]=(uint16_t)std::lround(clamp_f(rgb[c],0,1)*65535);
             }
         });
+        const heraw_io::ExifBundle ext_exif = heraw_io::scaled_exif_for_pitch(rot_exif, output_scale);
         const std::string path=suite_prefix+"_"+name+".png";
-        if(gray) return heraw_io::write_png16_gray(path,pixels.data(),out_H,out_W,rot_exif,sw_stamp,
+        if(gray) return heraw_io::write_png16_gray(path,pixels.data(),out_H,out_W,ext_exif,sw_stamp,
             n_threads,par_wrap,fopen_utf8_wb,remove_utf8,atomic_replace_utf8,false,cfg.color_space);
-        return heraw_io::write_png16_rgb(path,pixels.data(),out_H,out_W,cfg.color_space,rot_exif,sw_stamp,
+        return heraw_io::write_png16_rgb(path,pixels.data(),out_H,out_W,cfg.color_space,ext_exif,sw_stamp,
             n_threads,par_wrap,fopen_utf8_wb,remove_utf8,atomic_replace_utf8);
     };
 
@@ -14165,7 +16887,126 @@ static int execute_sr_group(
         return (uint16_t)(v + 0.5f);
     };
 
-    // 6a) On-demand Export: 2x RGGB Linear RAW DNG 1.4 (Lossless SOF3 / Visually-Lossless HQ / FP16 / Uncompressed)
+    auto populate_rgb_1x_from_2x = [&](bool consume_joint_delta) {
+        rgb_1x.resize((size_t)H1 * (size_t)W1 * 3);
+        if (cfg.rgb_1x_tier == "fast") {
+            parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
+                for (int r = r0; r < r1; ++r) {
+                    float* __restrict dst = rgb_1x.data() + (size_t)r * W1 * 3;
+                    if (did_2x_recenter) {
+                        const int ry0 = 2 * r;
+                        const int ry1 = std::min(H2 - 1, ry0 + 1);
+                        const float* __restrict s0 = rgb_2x.data() + (size_t)ry0 * W2 * 3;
+                        const float* __restrict s1 = rgb_2x.data() + (size_t)ry1 * W2 * 3;
+                        for (int c = 0; c < W1; ++c) {
+                            const int cx0 = (2 * c) * 3;
+                            const int cx1 = std::min(W2 - 1, 2 * c + 1) * 3;
+                            for (int ch = 0; ch < 3; ++ch) {
+                                dst[c * 3 + ch] = 0.25f * (s0[cx0 + ch] + s0[cx1 + ch] + s1[cx0 + ch] + s1[cx1 + ch]);
+                            }
+                        }
+                    } else {
+                        const int rym = std::max(0, 2 * r - 1);
+                        const int ry0 = 2 * r;
+                        const int ryp = std::min(H2 - 1, 2 * r + 1);
+                        const float* __restrict sm = rgb_2x.data() + (size_t)rym * W2 * 3;
+                        const float* __restrict s0 = rgb_2x.data() + (size_t)ry0 * W2 * 3;
+                        const float* __restrict sp = rgb_2x.data() + (size_t)ryp * W2 * 3;
+                        for (int c = 0; c < W1; ++c) {
+                            const int cxm = std::max(0, 2 * c - 1) * 3;
+                            const int cx0 = (2 * c) * 3;
+                            const int cxp = std::min(W2 - 1, 2 * c + 1) * 3;
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const float vm = 0.25f * (sm[cxm + ch] + 2.0f * sm[cx0 + ch] + sm[cxp + ch]);
+                                const float v0 = 0.25f * (s0[cxm + ch] + 2.0f * s0[cx0 + ch] + s0[cxp + ch]);
+                                const float vp = 0.25f * (sp[cxm + ch] + 2.0f * sp[cx0 + ch] + sp[cxp + ch]);
+                                dst[c * 3 + ch] = 0.25f * (vm + 2.0f * v0 + vp);
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            struct TapRow8 { int m = 0; int idx[8]{}; float w[8]{}; };
+            std::vector<TapRow8> xtaps((size_t)W1), ytaps((size_t)H1);
+            for (int c = 0; c < W1; ++c) {
+                double wd[8]{};
+                xtaps[(size_t)c].m = heraw_geom::lanczos8_1d_weights(c, W1, xtaps[(size_t)c].idx, wd, did_2x_recenter);
+                for (int k = 0; k < xtaps[(size_t)c].m; ++k) xtaps[(size_t)c].w[k] = (float)wd[k];
+            }
+            for (int r = 0; r < H1; ++r) {
+                double wd[8]{};
+                ytaps[(size_t)r].m = heraw_geom::lanczos8_1d_weights(r, H1, ytaps[(size_t)r].idx, wd, did_2x_recenter);
+                for (int k = 0; k < ytaps[(size_t)r].m; ++k) ytaps[(size_t)r].w[k] = (float)wd[k];
+            }
+            parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
+                std::vector<float> tmp_h;
+                for (int rb = r0; rb < r1; rb += 64) {
+                    const int re = std::min(r1, rb + 64);
+                    int y2_lo = H2 - 1, y2_hi = 0;
+                    for (int r = rb; r < re; ++r) {
+                        const auto& ty = ytaps[(size_t)r];
+                        for (int k = 0; k < ty.m; ++k) {
+                            y2_lo = std::min(y2_lo, ty.idx[k]);
+                            y2_hi = std::max(y2_hi, ty.idx[k]);
+                        }
+                    }
+                    if (y2_lo > y2_hi) continue;
+                    const int bh2 = y2_hi - y2_lo + 1;
+                    tmp_h.resize((size_t)bh2 * (size_t)W1 * 3u);
+                    for (int y = y2_lo; y <= y2_hi; ++y) {
+                        const float* __restrict srow = rgb_2x.data() + (size_t)y * W2 * 3;
+                        float* __restrict drow = tmp_h.data() + (size_t)(y - y2_lo) * W1 * 3;
+                        for (int c = 0; c < W1; ++c) {
+                            const auto& tx = xtaps[(size_t)c];
+                            double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+                            for (int k = 0; k < tx.m; ++k) {
+                                const float* __restrict p = srow + (size_t)tx.idx[k] * 3;
+                                const double wk = (double)tx.w[k];
+                                a0 += wk * (double)p[0];
+                                a1 += wk * (double)p[1];
+                                a2 += wk * (double)p[2];
+                            }
+                            drow[c * 3 + 0] = (float)a0; drow[c * 3 + 1] = (float)a1; drow[c * 3 + 2] = (float)a2;
+                        }
+                    }
+                    for (int r = rb; r < re; ++r) {
+                        const auto& ty = ytaps[(size_t)r];
+                        float* __restrict dst = rgb_1x.data() + (size_t)r * W1 * 3;
+                        for (int c = 0; c < W1; ++c) {
+                            double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+                            for (int k = 0; k < ty.m; ++k) {
+                                const float* __restrict p = tmp_h.data() + ((size_t)(ty.idx[k] - y2_lo) * W1 + c) * 3;
+                                const double wk = (double)ty.w[k];
+                                a0 += wk * (double)p[0]; a1 += wk * (double)p[1]; a2 += wk * (double)p[2];
+                            }
+                            dst[c * 3 + 0] = (float)a0; dst[c * 3 + 1] = (float)a1; dst[c * 3 + 2] = (float)a2;
+                        }
+                    }
+                }
+            }, 64);
+            if (want_1x_joint && joint_1x_delta.size() == (size_t)H1 * (size_t)W1 * 3) {
+                parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
+                    for (int r = r0; r < r1; ++r) {
+                        float* __restrict dst = rgb_1x.data() + (size_t)r * W1 * 3;
+                        const float* __restrict src = joint_1x_delta.data() + (size_t)r * W1 * 3;
+                        for (int c = 0; c < W1; ++c) {
+                            dst[c * 3 + 0] += src[c * 3 + 0];
+                            dst[c * 3 + 1] += src[c * 3 + 1];
+                            dst[c * 3 + 2] += src[c * 3 + 2];
+                        }
+                    }
+                });
+                if (consume_joint_delta) {
+                    joint_1x_delta.clear();
+                    joint_1x_delta.shrink_to_fit();
+                }
+                log_err("[Joint-1x] Applied Schur-profiled native-CFA 1x joint residual on %dx%d.\n", W1, H1);
+            }
+        }
+    };
+
+    // 6a) On-demand Export: 2x & 1x RGGB Linear RAW DNG 1.4 (BEFORE Section 6b Post-RAW Display RGB Finishing)
     cost_mark("export-preparation");
     if (!out_raw_path.empty()) {
         // E12: Only FP16 encodes signed float around 0 pedestal; DNG_HQ integer retains 2048 pedestal for negative noise floor.
@@ -14215,18 +17056,75 @@ static int execute_sr_group(
             dng_rgb_ptr = dng_rgb_crop.data();
         }
         cost_mark("raw-quantize");
+        const heraw_io::ExifBundle dng_exif = heraw_io::scaled_exif_for_pitch(src_exif, 2u);
         if (!heraw_io::write_dng14_rggb_ex(
                 out_raw_path, rggb_u16.data(), dng_rgb_ptr, dng_H2, dng_W2, cfg.raw_mode, sig_eff_sq, g_eff,
                 cam_make, cam_model, cam_wb, cam_xyz, cam_flip, baseline_ev,
-                src_exif, sw_stamp, n_threads, flip_to_exif_orientation, par_wrap,
+                dng_exif, sw_stamp, n_threads, flip_to_exif_orientation, par_wrap,
                 fopen_utf8_wb, remove_utf8, atomic_replace_utf8, dng_ped)) {
             log_err("Error writing DNG to %s\n", out_raw_path.c_str());
             return 1;
         }
     }
 
+    if (!out_raw_1x_path.empty()) {
+        if (need_2x && rgb_2x.data()) {
+            populate_rgb_1x_from_2x(out_rgb_1x_path.empty());
+        }
+        if (rgb_1x.data()) {
+            const uint16_t dng_ped = (cfg.raw_mode == heraw_io::RawDngMode::DNG_FP16) ? 0u : 2048u;
+            const float dng_ped_f = (float)dng_ped;
+            const float dng_span_f = 65535.0f - dng_ped_f;
+            const int dng_y0 = (cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_core_y0_1x : 0;
+            const int dng_x0 = (cfg.has_crop_box && crop_req_w_1x > 0) ? crop_req_core_x0_1x : 0;
+            const int dng_H1 = (cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_h_1x : H1;
+            const int dng_W1 = (cfg.has_crop_box && crop_req_w_1x > 0) ? crop_req_w_1x : W1;
+            UninitBuf<uint16_t> rggb_u16;
+            UninitBuf<float> dng_rgb_crop;
+            const float* dng_rgb_ptr = rgb_1x.data();
+            if (cfg.raw_mode != heraw_io::RawDngMode::DNG_FP16 && cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR) {
+                const float raw_dith = (cfg.raw_mode == heraw_io::RawDngMode::DNG_HQ) ? 0.0f : dither_amp;
+                rggb_u16.resize((size_t)dng_H1 * (size_t)dng_W1);
+                parallel_for_rows(dng_H1, n_threads, [&](int r0, int r1, int) {
+                    for (int r = r0; r < r1; ++r) {
+                        const int ch_even = (r & 1) ? 1 : 0;
+                        const int ch_odd  = (r & 1) ? 2 : 1;
+                        uint16_t* __restrict drow = rggb_u16.data() + (size_t)r * dng_W1;
+                        const float* __restrict srow = rgb_1x.data() + ((size_t)(dng_y0 + r) * (size_t)W1 + (size_t)dng_x0) * 3u;
+                        for (int c = 0; c < dng_W1; ++c) {
+                            const int ch = (c & 1) ? ch_odd : ch_even;
+                            const float dv = (raw_dith == 0.0f) ? 0.0f
+                                : (raw_dith * tpdf_dither(((size_t)(dng_y0 + r) * (size_t)W1 + (size_t)(dng_x0 + c)) * 4ULL + 1ULL));
+                            drow[c] = quant_u16(dng_ped_f + srow[c * 3 + ch] * dng_span_f + dv);
+                        }
+                    }
+                });
+            } else if (dng_y0 != 0 || dng_x0 != 0 || dng_H1 != H1 || dng_W1 != W1) {
+                dng_rgb_crop.resize((size_t)dng_H1 * (size_t)dng_W1 * 3u);
+                for (int r = 0; r < dng_H1; ++r) {
+                    std::memcpy(
+                        dng_rgb_crop.data() + (size_t)r * (size_t)dng_W1 * 3u,
+                        rgb_1x.data() + ((size_t)(dng_y0 + r) * (size_t)W1 + (size_t)dng_x0) * 3u,
+                        (size_t)dng_W1 * 3u * sizeof(float));
+                }
+                dng_rgb_ptr = dng_rgb_crop.data();
+            }
+            const heraw_io::ExifBundle dng_exif_1x = heraw_io::scaled_exif_for_pitch(src_exif, 1u, 1u);
+            const double sig_1x_dng = need_2x ? (0.45 * sig_eff_sq) : sig_eff_sq;
+            const double g_1x_dng = need_2x ? (0.45 * g_eff) : g_eff;
+            if (!heraw_io::write_dng14_rggb_ex(
+                    out_raw_1x_path, rggb_u16.data(), dng_rgb_ptr, dng_H1, dng_W1, cfg.raw_mode, sig_1x_dng, g_1x_dng,
+                    cam_make, cam_model, cam_wb, cam_xyz, cam_flip, baseline_ev,
+                    dng_exif_1x, sw_stamp, n_threads, flip_to_exif_orientation, par_wrap,
+                    fopen_utf8_wb, remove_utf8, atomic_replace_utf8, dng_ped)) {
+                log_err("Error writing 1x DNG to %s\n", out_raw_1x_path.c_str());
+                return 1;
+            }
+        }
+    }
+
     for (auto& image : extra_images) {
-        if (!write_extra_image(image.second,image.first)) {
+        if (!write_extra_image(image.second, image.first, (pure_1x_pref && !need_2x) ? 1 : 2)) {
             log_err("Error writing %s layer.\n",image.first.c_str()); return 1;
         }
         image.second.rgb.clear(); image.second.rgb.shrink_to_fit();
@@ -14244,10 +17142,34 @@ static int execute_sr_group(
             opts.kernel_power = kernel_power.data();
             heraw_core::half_stack_denoise(active_rgb, nullptr, nullptr, active_H, active_W,
                 {(float)sig_eff_sq, (float)g_eff}, opts, core_execution);
+        }
+        if (cfg.relay_raw && requested_cfg.chroma_denoise > 0.0f) {
             heraw_core::color_line_refine(active_rgb, active_H, active_W,
                 {(float)sig_eff_sq, (float)g_eff}, 0.25f * requested_cfg.chroma_denoise, core_execution);
         }
-        if (ran_unified_v3 && cfg.relay_raw && (requested_cfg.psf_iters > 0 || cfg.rgb_psf_iters > 0)) {
+        if (has_6b_m5b_budget && want_flux_m5b_6b && !frames_lin.empty()) {
+            apply_nlens_wide_skirt_presub(active_rgb, active_H, active_W, need_2x ? 2 : 1, 0);
+            const auto fst = heraw_photo_flux::restore_band(
+                active_rgb, H1, W1, need_2x ? 2 : 1,
+                0, H1, W1, 0, H1, 0, W1,
+                cfa6x6, frames_lin, flows_fy, flows_fx, mw_half,
+                &resident_is_dup_exposure, core_noise.frame_saturation_levels,
+                flux_rel_weights.empty() ? nullptr : &flux_rel_weights,
+                flux_noise2, lca_coeffs, frame_ois_shifts,
+                geom_contract.local_opt_cy_1x(H1, 0),
+                geom_contract.local_opt_cx_1x(W1),
+                geom_contract.inv_opt_radius_1x(H1, W1),
+                n_threads, cfg.mem_budget_gb,
+                did_2x_recenter ? -0.25f : 0.0f,
+                (!need_2x && !photo_completion_mask.empty()) ? photo_completion_mask.data() : nullptr,
+                (double)c_noise_wv.read_variance, (double)c_noise_wv.shot);
+            log_err("[M5-B Relay] Photo flux-conserving restore (%dx): tiles=%zu, proposals=%zu, step1=%zu (ridges=%zu), colour=%zu, changed=%zu, rms=%.6g (%.3fs).\n",
+                need_2x ? 2 : 1, fst.tiles, fst.proposals,
+                fst.step1_fits, fst.ridge_fits, fst.colour_fits,
+                fst.changed_over_1dn, fst.rms_update, fst.elapsed_s);
+            if (!cfg.eval_self) release_burst_sources();
+        } else if (ran_unified_v3 && has_6b_m5b_budget) {
+            if (!cfg.eval_self && !frames_lin.empty()) release_burst_sources();
             const auto zones3 = build_optical_zones_3ch();
             const auto relay_emp_zones3 = nlens_partial_field
                 ? build_empirical_zones_3ch()
@@ -14257,11 +17179,12 @@ static int execute_sr_group(
             to.olpf_mode = olpf_mode;
             to.out_scale = need_2x ? 2 : 1;
             to.psf_sigma_2x = requested_cfg.psf_sigma;
-            to.psf_iters = requested_cfg.psf_iters + cfg.rgb_psf_iters;
+            to.psf_iters = (cfg.relay_raw ? requested_cfg.psf_iters : 0) + cfg.rgb_psf_iters;
             to.strength = clamp_f((0.45f + 0.15f * float(to.psf_iters)) * c3_mean_boost, 0.3f, 1.35f);
             to.is_astro = is_astro;
             to.includes_pix_ap = nlens_zones_active && nlens_prof.includes.pixel_aperture;
             to.m5a_gamma = m5a_did_run ? 1.35f : 0.85f;
+            to.m5a_alpha = m5a_did_run ? m5a_open_frac : 0.0f;
             to.photo_shelf_k = (requested_cfg.preset == PipelinePreset::PHOTO && !is_astro) ? 0.14f : 0.0f;
             populate_m5b_shelf_gates(to);
             to.nlens_tile_mask = relay_tmask.empty() ? nullptr : relay_tmask.data();
@@ -14281,7 +17204,7 @@ static int execute_sr_group(
             bool m5b_ok = true;
             run_m5b_stage(zones3, m5b_noise, to, stats, m5b_ok);
             if (!m5b_ok) return 1;
-        } else if (!ran_unified_v3 && ((cfg.relay_raw && requested_cfg.psf_iters > 0) || cfg.rgb_psf_iters > 0)) {
+        } else if (!ran_unified_v3 && cfg.m5b_mode != "off" && ((cfg.relay_raw && requested_cfg.psf_iters > 0) || cfg.rgb_psf_iters > 0)) {
             std::vector<float> rlg_q, rlt_q;
             const float* rlg_ptr = rl_gain_half.data();
             const float* rlt_ptr = rl_thrmul_half.data();
@@ -14324,6 +17247,89 @@ static int execute_sr_group(
         }
         rl_ws.release();
         cost_mark("rgb-rl");
+
+        if (cfg.relay_raw && !did_2x_recenter && need_2x && cfg.child_area_centers() && reconstruct_any && active_rgb) {
+            did_2x_recenter = true;
+            const size_t centered = nj_phase::recenter(active_rgb, H1, W1);
+            const size_t band = nj_phase::apply(active_rgb, observed_phase);
+            const auto& pp = observed_phase;
+            const auto freq = pp.selected >= 0 ? pp.aliases[size_t(pp.selected)] : nj_phase::XY{0, 0};
+            log_err("[NJ-Phase] status=%d center=%zu band=%zu f=(%.9f,%.9f) score=%.7f runner=%.7f cv=%.7f residual=%.8f votes=%d,%d,%d,%d\n",
+                    int(pp.status), centered, band, freq[0], freq[1], pp.best, pp.runner, pp.evidence_ratio, pp.raw_error, pp.votes[0], pp.votes[1], pp.votes[2], pp.votes[3]);
+            for (size_t k = 0; k < pp.shifts.size(); ++k) log_err("[NJ-Photo-Shift] %zu %.9f %.9f\n", k, pp.shifts[k][0], pp.shifts[k][1]);
+        } else if (cfg.relay_raw && !need_2x && reconstruct_any && active_rgb && (observed_phase.certified() || observed_phase.directional())) {
+            const size_t band = nj_phase::apply_1x(active_rgb, observed_phase);
+            const auto& pp = observed_phase;
+            const auto freq = pp.selected >= 0 ? pp.aliases[size_t(pp.selected)] : nj_phase::XY{0, 0};
+            log_err("[NJ-Phase-1x] status=%d band=%zu f=(%.9f,%.9f) score=%.7f cv=%.7f residual=%.8f\n",
+                    int(pp.status), band, freq[0], freq[1], pp.best, pp.evidence_ratio, pp.raw_error);
+        }
+
+        // Track 5 (A14): Evaluate Burst Suitability & Split-Half FRC Scorecard BEFORE creative Section 6b mutators
+        if (reconstruct_any && active_rgb) {
+            const int sc_out_s = need_2x ? 2 : 1;
+            const bool sc_slice_crop = (cfg.has_crop_box && crop_req_h_1x > 0 && crop_req_w_1x > 0);
+            const int sc_H = sc_slice_crop ? (crop_req_h_1x * sc_out_s) : active_H;
+            const int sc_W = sc_slice_crop ? (crop_req_w_1x * sc_out_s) : active_W;
+            std::vector<float> sc_crop_buf;
+            const float* sc_rgb = active_rgb;
+            if (sc_slice_crop && (sc_H != active_H || sc_W != active_W || crop_req_core_y0_1x != 0 || crop_req_core_x0_1x != 0)) {
+                sc_crop_buf.resize((size_t)sc_H * (size_t)sc_W * 3u);
+                const int sy_c = crop_req_core_y0_1x * sc_out_s;
+                const int sx_c = crop_req_core_x0_1x * sc_out_s;
+                for (int r = 0; r < sc_H; ++r) {
+                    std::memcpy(
+                        sc_crop_buf.data() + (size_t)r * (size_t)sc_W * 3u,
+                        active_rgb + ((size_t)(sy_c + r) * (size_t)active_W + (size_t)sx_c) * 3u,
+                        (size_t)sc_W * 3u * sizeof(float));
+                }
+                sc_rgb = sc_crop_buf.data();
+            }
+            auto scorecard = heraw_eval::evaluate_streaming_suitability_scorecard(
+                split_frc,
+                nullptr, nullptr,
+                Hh, Wh,
+                patch_phi_2d, patch_phi_x, patch_phi_y, patch_n_eff,
+                sc_rgb, sc_H, sc_W,
+                cam_pixel_pitch_um > 0.2f ? (double)cam_pixel_pitch_um : 0.0,
+                lens_aperture > 0.5f ? (double)lens_aperture : 0.0,
+                tracked_loo_chi2,
+                N);
+            scorecard.child_area_samples = cfg.child_area_centers();
+            scorecard.noise_row_rho = cfg.noise_row_rho;
+            scorecard.raw_carrier_geometry = int(observed_phase.status);
+            scorecard.gls_iters_actual = actual_gls_iters;
+            scorecard.chroma_pyramid_levels = cfg.chroma_pyr_levels;
+            scorecard.jac_prox_applied = actual_jac_prox;
+            scorecard.has_peak_device_alloc = (cfg.backend != heraw_gpu::BackendPref::CPU && !gpu_auto_disabled);
+            scorecard.peak_device_alloc_bytes = scorecard.has_peak_device_alloc ? heraw_gpu::query_gpu_peak_alloc_bytes() : 0ULL;
+            scorecard.roi_reads = tracked_roi_reads;
+            scorecard.full_decode_calls = tracked_full_decode_calls;
+            scorecard.c7_provenance = heraw_c7::c7_provenance_name(c7_evidence.provenance);
+            scorecard.c7_tiles_matched = c7_evidence.tiles_matched;
+            scorecard.c7_tiles_agree = c7_evidence.tiles_agree;
+            scorecard.c7_quadrants = c7_evidence.quadrants;
+            scorecard.c7_landmark_ev = (double)c7_evidence.landmark_ev;
+            scorecard.hdr_white = (double)hdr_white;
+            scorecard.photometry_domain = photometry_domain_used;
+            const int min_req_sc = (scorecard.out_scale == 2) ? ((cfg.motion_profile == "dxo-superraw") ? 4 : 5) : 3;
+            heraw_eval::finalize_scorecard_verdict_and_gates(
+                scorecard, reconstruct_any, resident_unique_exposures, min_req_sc);
+            scorecard.stripe_boundaries_output_y = stripe_boundaries_out_y;
+            log_err("%s", heraw_eval::format_suitability_cli_banner(scorecard).c_str());
+            const std::string mjson_p = !cfg.metrics_json_path.empty() ? cfg.metrics_json_path :
+                ((!out_rgb_path.empty() || !out_rgb_1x_path.empty() || !out_raw_path.empty() || !out_raw_1x_path.empty() || !out_field_path.empty())
+                    ? (suite_prefix + "_metrics.json") : std::string());
+            if (!mjson_p.empty()) {
+                ensure_parent_dir_utf8(mjson_p);
+                if (!heraw_eval::write_suitability_metrics_json(mjson_p, scorecard)) {
+                    log_err("Error: failed writing suitability metrics JSON to '%s'\n", mjson_p.c_str());
+                    if (!cfg.metrics_json_path.empty()) return 1;
+                }
+            }
+            split_frc.planes.clear(); split_frc.planes.shrink_to_fit();
+            split_frc.odd_ref_flows.clear(); split_frc.odd_ref_flows.shrink_to_fit();
+        }
 
         // Sec.3b NOPB/1 S4_OPTICS Policy, Handheld Bokeh Shaping (OP-O3) & Spectral CA (OP-O1)
         const double out_scale_to_act1x = need_2x ? 0.5 : 1.0;
@@ -14563,6 +17569,7 @@ static int execute_sr_group(
                         "fused.bound_only", bo_rgb3.data(), static_cast<uint32_t>(active_H), static_cast<uint32_t>(active_W), 3u,
                         NIB1_ORIG_NIJIN_MEASURED, "output_rgb", out_bus_chart, "sensor.bound_only_rgb@1", "bool"), true);
                 }
+                ensure_parent_dir_utf8(cfg.bus_export_path);
                 heraw_bus::write_nib_file(cfg.bus_export_path, exp_b);
                 log_err("[NOPB] Exported S4_OPTICS bundle -> %s\n", cfg.bus_export_path.c_str());
             } catch (const std::exception& e) {
@@ -14691,100 +17698,13 @@ static int execute_sr_group(
                 frames_lin.clear(); frames_lin.shrink_to_fit();
                 release_free_heap_pages();
             }
-            if (!write_extra_image(refocused, "refocus")) return 1;
+            if (!write_extra_image(refocused, "refocus", need_2x ? 2 : 1)) return 1;
         } else if (use_synthetic_aperture && !cfg.eval_self) {
             frames_lin.clear(); frames_lin.shrink_to_fit();
         }
 
-        if (need_2x && need_1x) {
-            rgb_1x.resize((size_t)H1 * (size_t)W1 * 3);
-            if (cfg.rgb_1x_tier == "fast") {
-                parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
-                    for (int r = r0; r < r1; ++r) {
-                        const int ry = 2 * r;
-                        const int rym = std::max(0, ry - 1);
-                        const int ryp = std::min(H2 - 1, ry + 1);
-                        const float* __restrict sm = rgb_2x.data() + (size_t)rym * W2 * 3;
-                        const float* __restrict sc = rgb_2x.data() + (size_t)ry * W2 * 3;
-                        const float* __restrict sp = rgb_2x.data() + (size_t)ryp * W2 * 3;
-                        float* __restrict dst = rgb_1x.data() + (size_t)r * W1 * 3;
-                        for (int c = 0; c < W1; ++c) {
-                            const int cx = 2 * c;
-                            const int cxm = std::max(0, cx - 1) * 3;
-                            const int cxc = cx * 3;
-                            const int cxp = std::min(W2 - 1, cx + 1) * 3;
-                            for (int ch = 0; ch < 3; ++ch) {
-                                const float rm_v = 0.25f * sm[cxm + ch] + 0.50f * sm[cxc + ch] + 0.25f * sm[cxp + ch];
-                                const float rc_v = 0.25f * sc[cxm + ch] + 0.50f * sc[cxc + ch] + 0.25f * sc[cxp + ch];
-                                const float rp_v = 0.25f * sp[cxm + ch] + 0.50f * sp[cxc + ch] + 0.25f * sp[cxp + ch];
-                                dst[c * 3 + ch] = 0.25f * rm_v + 0.50f * rc_v + 0.25f * rp_v;
-                            }
-                        }
-                    }
-                });
-            } else {
-                // Q6 windowed-sinc continuous basis projection (sinc / joint 1x tiers)
-                float wt[9];
-                float wsum = 0.0f;
-                for (int k = -4; k <= 4; ++k) {
-                    const float w = (float)heraw_spec::windowed_sinc_luma_1x(0.5 * (double)k, 2.5, 0.92);
-                    wt[k + 4] = w;
-                    wsum += w;
-                }
-                const float inv_w = (wsum > 1e-8f) ? (1.0f / wsum) : 1.0f;
-                for (float& w : wt) w *= inv_w;
-                std::vector<float> tmp_h((size_t)H2 * (size_t)W1 * 3);
-                parallel_for_rows(H2, n_threads, [&](int r0, int r1, int) {
-                    for (int y = r0; y < r1; ++y) {
-                        const float* __restrict srow = rgb_2x.data() + (size_t)y * W2 * 3;
-                        float* __restrict drow = tmp_h.data() + (size_t)y * W1 * 3;
-                        for (int c = 0; c < W1; ++c) {
-                            const int cx = 2 * c;
-                            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-                            for (int k = -4; k <= 4; ++k) {
-                                const int xx = clamp_i(cx + k, 0, W2 - 1);
-                                const float wk = wt[k + 4];
-                                a0 += wk * srow[xx * 3 + 0];
-                                a1 += wk * srow[xx * 3 + 1];
-                                a2 += wk * srow[xx * 3 + 2];
-                            }
-                            drow[c * 3 + 0] = a0; drow[c * 3 + 1] = a1; drow[c * 3 + 2] = a2;
-                        }
-                    }
-                });
-                parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
-                    for (int r = r0; r < r1; ++r) {
-                        const int ry = 2 * r;
-                        float* __restrict dst = rgb_1x.data() + (size_t)r * W1 * 3;
-                        for (int c = 0; c < W1; ++c) {
-                            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-                            for (int k = -4; k <= 4; ++k) {
-                                const int yy = clamp_i(ry + k, 0, H2 - 1);
-                                const float wk = wt[k + 4];
-                                const float* __restrict p = tmp_h.data() + ((size_t)yy * W1 + c) * 3;
-                                a0 += wk * p[0]; a1 += wk * p[1]; a2 += wk * p[2];
-                            }
-                            dst[c * 3 + 0] = a0; dst[c * 3 + 1] = a1; dst[c * 3 + 2] = a2;
-                        }
-                    }
-                });
-                if (want_1x_joint && joint_1x_delta.size() == (size_t)H1 * (size_t)W1 * 3) {
-                    parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
-                        for (int r = r0; r < r1; ++r) {
-                            float* __restrict dst = rgb_1x.data() + (size_t)r * W1 * 3;
-                            const float* __restrict src = joint_1x_delta.data() + (size_t)r * W1 * 3;
-                            for (int c = 0; c < W1; ++c) {
-                                dst[c * 3 + 0] += src[c * 3 + 0];
-                                dst[c * 3 + 1] += src[c * 3 + 1];
-                                dst[c * 3 + 2] += src[c * 3 + 2];
-                            }
-                        }
-                    });
-                    joint_1x_delta.clear();
-                    joint_1x_delta.shrink_to_fit();
-                    log_err("[Joint-1x] Applied Schur-profiled native-CFA 1x joint residual on %dx%d.\n", W1, H1);
-                }
-            }
+        if (need_2x && !out_rgb_1x_path.empty()) {
+            populate_rgb_1x_from_2x(true);
         }
 
         static constexpr int OETF_LUT_N = 65536;
@@ -14812,7 +17732,7 @@ static int execute_sr_group(
             return lut_p[idx] + frac * (lut_p[idx + 1] - lut_p[idx]);
         };
 
-        auto render_and_write_rgb = [&](const float* src_buf, int cH, int cW, const std::string& dst_path,
+        auto render_and_write_rgb = [&](const float* src_buf, int cH, int cW, uint32_t output_scale, const std::string& dst_path,
                                         double c_sig_sq, double c_g_eff, float c_resid_noise,
                                         bool emit_parallax_here, const std::string& stamp_sfx) -> bool {
             const float m00 = (float)cam2out_d[0][0], m01 = (float)cam2out_d[0][1], m02 = (float)cam2out_d[0][2];
@@ -15001,73 +17921,74 @@ static int execute_sr_group(
                     render_rows_u16(rb0, rb1, dst, rb0);
                   })
                 : std::function<void(int, int, uint16_t*)>();
+            const heraw_io::ExifBundle rgb_exif = heraw_io::scaled_exif_for_pitch(rot_exif, output_scale);
             ensure_parent_dir_utf8(dst_path);
             if (!dst_path.empty()) switch (eff_fmt) {
                 case heraw_io::RgbFormat::PNG16:
                     rgb_ok = heraw_io::write_png16_rgb(dst_path, out_rgb_u16.data(), out_H, out_W,
-                        cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::PNG8:
                     rgb_ok = heraw_io::write_png8_rgb(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        cfg.dither, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        cfg.dither, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::JPG_444:
                     rgb_ok = heraw_io::write_jpeg_444_rgb(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        cfg.jpg_quality, cfg.dither, cfg.color_space, rot_exif, eff_stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        cfg.jpg_quality, cfg.dither, cfg.color_space, rgb_exif, eff_stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::JXL_VIS:
                     rgb_ok = heraw_io::write_jxl_rgb_stream(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        false, cfg.jxl_distance, cfg.color_space, rot_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        false, cfg.jxl_distance, cfg.color_space, rgb_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::JXL_LOSSLESS:
                     rgb_ok = heraw_io::write_jxl_rgb_stream(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        true, 0.0f, cfg.color_space, rot_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        true, 0.0f, cfg.color_space, rgb_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::JP2_VIS:
                     rgb_ok = heraw_io::write_jp2_rgb_tiled(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        false, cfg.jp2_rate, cfg.color_space, rot_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        false, cfg.jp2_rate, cfg.color_space, rgb_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::JP2_LOSSLESS:
                     rgb_ok = heraw_io::write_jp2_rgb_tiled(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        true, 0.0f, cfg.color_space, rot_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        true, 0.0f, cfg.color_space, rgb_exif, eff_stamp, n_threads, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::PSD:
                     rgb_ok = heraw_io::write_psd_rgb_stream(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        cfg.color_space, rot_exif, eff_stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        cfg.color_space, rgb_exif, eff_stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::WEBP:
                     rgb_ok = heraw_io::write_webp_rgb(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        cfg.dither, cfg.color_space, rot_exif, eff_stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        cfg.dither, cfg.color_space, rgb_exif, eff_stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::TIFF_LZW:
                     rgb_ok = heraw_io::write_tiff_lzw_or_8_rgb(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        true, false, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        true, false, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::TIFF_8:
                     rgb_ok = heraw_io::write_tiff_lzw_or_8_rgb(dst_path, raw_u16_ptr, row_gen_fn, out_H, out_W,
-                        false, cfg.dither, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        false, cfg.dither, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::JXS_VIS:
                     rgb_ok = heraw_io::write_jxs_rgb(dst_path, out_rgb_u16.data(), out_H, out_W,
-                        false, cfg.jxs_bpp, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        false, cfg.jxs_bpp, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::JXS_LOSSLESS:
                     rgb_ok = heraw_io::write_jxs_rgb(dst_path, out_rgb_u16.data(), out_H, out_W,
-                        true, cfg.jxs_bpp, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        true, cfg.jxs_bpp, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::TIFF_DEFLATE:
                     rgb_ok = heraw_io::write_tiff16_rgb_with_alphas(dst_path, raw_u16_ptr,
-                        extra_planes, out_H, out_W, true, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap,
+                        extra_planes, out_H, out_W, true, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap,
                         fopen_utf8_wb, remove_utf8, atomic_replace_utf8, false, 0.0, 0.0, row_gen_fn);
                     break;
                 case heraw_io::RgbFormat::TIFF_HQ:
                     rgb_ok = heraw_io::write_tiff16_rgb_with_alphas(dst_path, raw_u16_ptr,
-                        extra_planes, out_H, out_W, true, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap,
+                        extra_planes, out_H, out_W, true, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap,
                         fopen_utf8_wb, remove_utf8, atomic_replace_utf8, true, out_sig_sq, out_g_eff, row_gen_fn);
                     break;
                 case heraw_io::RgbFormat::TIFF_RAW:
                     rgb_ok = heraw_io::write_tiff16_rgb_with_alphas(dst_path, out_rgb_u16.data(), extra_planes, out_H, out_W,
-                        false, cfg.color_space, rot_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        false, cfg.color_space, rgb_exif, eff_stamp, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     break;
                 case heraw_io::RgbFormat::EXR: {
                     const heraw_exr::PixelType ptype = (cfg.exr_precision == "float")
@@ -15275,6 +18196,26 @@ static int execute_sr_group(
                                     }
                                 }
                             });
+                        } else if (bound_only_rgb_mask.size() == (size_t)(2 * cH) * (size_t)(2 * cW)) {
+                            const size_t w2_bm = (size_t)(2 * cW);
+                            parallel_for_rows(out_H, n_threads, [&](int y0, int y1, int) {
+                                for (int oy = y0; oy < y1; ++oy) {
+                                    for (int ox = 0; ox < out_W; ++ox) {
+                                        int ry = oy, rx = ox;
+                                        inv_flip(oy, ox, ry, rx);
+                                        const size_t r2 = (size_t)(2 * ry), c2 = (size_t)(2 * rx);
+                                        const uint8_t bm = static_cast<uint8_t>(
+                                            bound_only_rgb_mask[r2 * w2_bm + c2] |
+                                            bound_only_rgb_mask[r2 * w2_bm + c2 + 1u] |
+                                            bound_only_rgb_mask[(r2 + 1u) * w2_bm + c2] |
+                                            bound_only_rgb_mask[(r2 + 1u) * w2_bm + c2 + 1u]);
+                                        float* dp = exr_bound_only.data() + ((size_t)oy * (size_t)out_W + (size_t)ox) * 3u;
+                                        dp[0] = (bm & 0x01u) ? 1.0f : 0.0f;
+                                        dp[1] = (bm & 0x02u) ? 1.0f : 0.0f;
+                                        dp[2] = (bm & 0x04u) ? 1.0f : 0.0f;
+                                    }
+                                }
+                            });
                         }
                         heraw_exr::ExrPart pt;
                         pt.name = "bound_only"; pt.width = out_W; pt.height = out_H;
@@ -15434,42 +18375,9 @@ static int execute_sr_group(
         const int out_cH1 = (cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_h_1x : H1;
         const int out_cW1 = (cfg.has_crop_box && crop_req_w_1x > 0) ? crop_req_w_1x : W1;
 
-        // Track 5 (A14): Finalize post-render Burst Suitability & Split-Half FRC Scorecard before releasing RGB canvas
-        bool metrics_emitted_in_6b = false;
-        if (reconstruct_any) {
-            const float* sc_rgb = need_2x ? rgb_2x.data() : rgb_1x.data();
-            const int sc_H = need_2x ? out_cH2 : out_cH1;
-            const int sc_W = need_2x ? out_cW2 : out_cW1;
-            const auto scorecard = heraw_eval::evaluate_streaming_suitability_scorecard(
-                split_frc,
-                nullptr, nullptr,
-                Hh, Wh,
-                patch_phi_2d, patch_phi_x, patch_phi_y, patch_n_eff,
-                sc_rgb, sc_H, sc_W,
-                cam_pixel_pitch_um > 0.2f ? (double)cam_pixel_pitch_um : 0.0,
-                lens_aperture > 0.5f ? (double)lens_aperture : 0.0,
-                tracked_loo_chi2,
-                N);
-            log_err("%s", heraw_eval::format_suitability_cli_banner(scorecard).c_str());
-            const std::string mjson_p = !cfg.metrics_json_path.empty() ? cfg.metrics_json_path :
-                ((!out_rgb_path.empty() || !out_rgb_1x_path.empty() || !out_raw_path.empty() || !out_field_path.empty())
-                    ? (suite_prefix + "_metrics.json") : std::string());
-            if (!mjson_p.empty()) {
-                ensure_parent_dir_utf8(mjson_p);
-                if (!heraw_eval::write_suitability_metrics_json(mjson_p, scorecard)) {
-                    log_err("Error: failed writing suitability metrics JSON to '%s'\n", mjson_p.c_str());
-                    if (!cfg.metrics_json_path.empty()) return 1;
-                }
-            }
-            split_frc.planes.clear(); split_frc.planes.shrink_to_fit();
-            split_frc.odd_ref_flows.clear(); split_frc.odd_ref_flows.shrink_to_fit();
-            metrics_emitted_in_6b = true;
-            (void)metrics_emitted_in_6b;
-        }
-
         bool parallax_emitted = false;
         if (need_2x && (!out_rgb_path.empty() || (do_parallax_html && !need_1x))) {
-            if (!render_and_write_rgb(rgb_2x.data(), out_cH2, out_cW2, out_rgb_path, sig_eff_sq, g_eff, resid_noise_2x, true, "")) {
+            if (!render_and_write_rgb(rgb_2x.data(), out_cH2, out_cW2, 2u, out_rgb_path, sig_eff_sq, g_eff, resid_noise_2x, true, "")) {
                 return 1;
             }
             parallax_emitted = true;
@@ -15481,7 +18389,7 @@ static int execute_sr_group(
             const double sig_1x_sq = need_2x ? (0.45 * sig_eff_sq) : sig_eff_sq;
             const double g_1x = need_2x ? (0.45 * g_eff) : g_eff;
             const float rnoise_1x = need_2x ? (0.67f * resid_noise_2x) : resid_noise_2x;
-            if (!render_and_write_rgb(rgb_1x.data(), out_cH1, out_cW1, out_rgb_1x_path, sig_1x_sq, g_1x, rnoise_1x, !parallax_emitted, "[1x TrueRGB]")) {
+            if (!render_and_write_rgb(rgb_1x.data(), out_cH1, out_cW1, 1u, out_rgb_1x_path, sig_1x_sq, g_1x, rnoise_1x, !parallax_emitted, "[1x TrueRGB]")) {
                 return 1;
             }
         }
@@ -15491,7 +18399,7 @@ static int execute_sr_group(
         const float* sc_rgb = need_2x ? rgb_2x.data() : rgb_1x.data();
         const int sc_H = need_2x ? H2 : H1;
         const int sc_W = need_2x ? W2 : W1;
-        const auto scorecard = heraw_eval::evaluate_streaming_suitability_scorecard(
+        auto scorecard = heraw_eval::evaluate_streaming_suitability_scorecard(
             split_frc,
             nullptr, nullptr,
             Hh, Wh,
@@ -15501,9 +18409,53 @@ static int execute_sr_group(
             lens_aperture > 0.5f ? (double)lens_aperture : 0.0,
             tracked_loo_chi2,
             N);
+        scorecard.child_area_samples = cfg.child_area_centers();
+        scorecard.noise_row_rho = cfg.noise_row_rho;
+        scorecard.raw_carrier_geometry = int(observed_phase.status);
+        scorecard.gls_iters_actual = actual_gls_iters;
+        scorecard.chroma_pyramid_levels = cfg.chroma_pyr_levels;
+        scorecard.jac_prox_applied = actual_jac_prox;
+        scorecard.has_peak_device_alloc = (cfg.backend != heraw_gpu::BackendPref::CPU && !gpu_auto_disabled);
+        scorecard.peak_device_alloc_bytes = scorecard.has_peak_device_alloc ? heraw_gpu::query_gpu_peak_alloc_bytes() : 0ULL;
+        scorecard.roi_reads = tracked_roi_reads;
+        scorecard.full_decode_calls = tracked_full_decode_calls;
+        scorecard.c7_provenance = heraw_c7::c7_provenance_name(c7_evidence.provenance);
+        scorecard.c7_tiles_matched = c7_evidence.tiles_matched;
+        scorecard.c7_tiles_agree = c7_evidence.tiles_agree;
+        scorecard.c7_quadrants = c7_evidence.quadrants;
+        scorecard.c7_landmark_ev = (double)c7_evidence.landmark_ev;
+        scorecard.hdr_white = (double)hdr_white;
+        scorecard.photometry_domain = photometry_domain_used;
+        if (!reconstruct_any) {
+            scorecard.repeatability_kind = "dataset_only";
+            scorecard.n_frames = N;
+            scorecard.unpacked_frames = N;
+            scorecard.n_even = (N + 1) / 2;
+            scorecard.n_odd = N / 2;
+            scorecard.out_scale = (!cfg.dataset_dir.empty() && !cfg.is_1x_dataset()) ? 2 : 1;
+            scorecard.mp_1x = 1e-6 * (double)H1 * (double)W1;
+            if (!patch_n_eff.empty()) {
+                std::vector<double> ne = patch_n_eff;
+                std::sort(ne.begin(), ne.end());
+                scorecard.n_eff_p15 = ne[(ne.size() * 15) / 100];
+                scorecard.n_eff_median = ne[ne.size() / 2];
+            } else {
+                scorecard.n_eff_p15 = (double)resident_unique_exposures;
+                scorecard.n_eff_median = (double)resident_unique_exposures;
+            }
+            if (!patch_phi_2d.empty()) {
+                std::vector<double> ph = patch_phi_2d;
+                std::sort(ph.begin(), ph.end());
+                scorecard.phi_l = ph[ph.size() / 2];
+            }
+        }
+        const int min_req_sc = (scorecard.out_scale == 2) ? ((cfg.motion_profile == "dxo-superraw") ? 4 : 5) : 3;
+        heraw_eval::finalize_scorecard_verdict_and_gates(
+            scorecard, reconstruct_any, resident_unique_exposures, min_req_sc);
+        scorecard.stripe_boundaries_output_y = stripe_boundaries_out_y;
         log_err("%s", heraw_eval::format_suitability_cli_banner(scorecard).c_str());
         const std::string mjson_p = !cfg.metrics_json_path.empty() ? cfg.metrics_json_path :
-            ((!out_raw_path.empty() || !out_rgb_path.empty() || !out_rgb_1x_path.empty() || !out_field_path.empty()) ? (suite_prefix + "_metrics.json") : std::string());
+            ((!out_raw_path.empty() || !out_raw_1x_path.empty() || !out_rgb_path.empty() || !out_rgb_1x_path.empty() || !out_field_path.empty()) ? (suite_prefix + "_metrics.json") : std::string());
         if (!mjson_p.empty()) {
             ensure_parent_dir_utf8(mjson_p);
             if (!heraw_eval::write_suitability_metrics_json(mjson_p, scorecard)) {
@@ -15528,6 +18480,7 @@ static int execute_sr_group(
     if (!out_field_path.empty() && cfg.field_mode != heraw_io::FieldExportMode::TIFF_ALPHA) {
         const int out_H = out_fld_H;
         const int out_W = out_fld_W;
+        const auto field_exif = heraw_io::scaled_exif_for_pitch(rot_exif, fld_dim_mul, 2u);
 
         auto derive_part_path_ext = [&](const char* part_sfx, const char* ext_dot, bool single_explicit) -> std::string {
             if (single_explicit && !cfg.field_from_outdir) {
@@ -15605,7 +18558,7 @@ static int execute_sr_group(
                             (group + c < packed_names.size() ? packed_names[group + c] : "padding");
                     }
                     if (!heraw_io::write_png16_rgb(rgb_fld_path, fld_u16.data(), out_H, out_W,
-                            heraw_io::ColorSpaceMode::SRGB, rot_exif,
+                            heraw_io::ColorSpaceMode::SRGB, field_exif,
                             sw_stamp.empty() ? std::string() : (sw_stamp + " [FieldMap " + channels + "]"),
                             n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8, true)) {
                         log_err("Error writing packed RGB Field Map PNG to %s\n", rgb_fld_path.c_str());
@@ -15653,7 +18606,7 @@ static int execute_sr_group(
         } else if (cfg.field_format == heraw_io::FieldFormatChoice::NIB) {
             // Authoritative NOPB/1 binary field bundle
             heraw_bus::NibBundle fbun;
-            fbun.init_host(host_bus_id, 6u);
+            fbun.init_host(host_bus_id, 5u);
             const double sx1 = (double)W1 / (double)std::max(1, fld_cW);
             const double sy1 = (double)H1 / (double)std::max(1, fld_cH);
             heraw_bus::ChartSpec fld_chart;
@@ -15726,7 +18679,7 @@ static int execute_sr_group(
                                 d16[2 * x + 0] = oct.first;
                                 d16[2 * x + 1] = oct.second;
                             }
-                        }, rot_exif, sw_stamp.empty() ? std::string() : (sw_stamp + " [FieldMap: normal_oct32]"),
+                        }, field_exif, sw_stamp.empty() ? std::string() : (sw_stamp + " [FieldMap: normal_oct32]"),
                         fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     if (!ok) { log_err("Error writing OCT32 Normal TIFF to %s\n", dst_p.c_str()); return false; }
                     ++exported_field_count;
@@ -15754,7 +18707,7 @@ static int execute_sr_group(
                         for (int x = 0; x < out_W; ++x) {
                             row8[x] = encode_field_u8_sample(fm, sample_raw_field(rptr, y, x, fld_cH, fld_cW), comp_s);
                         }
-                    }, rot_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                    }, field_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                 } else if (fmt_s == "png") {
                     UninitBuf<uint16_t> gray_u16((size_t)out_H * (size_t)out_W);
                     parallel_for_rows(out_H, n_threads, [&](int r0, int r1, int) {
@@ -15763,29 +18716,29 @@ static int execute_sr_group(
                                 gray_u16[(size_t)y * out_W + x] = encode_field_u16_sample(fm, sample_raw_field(rptr, y, x, fld_cH, fld_cW), comp_s);
                     });
                     ok = heraw_io::write_png16_gray(dst_p, gray_u16.data(), out_H, out_W,
-                        rot_exif, tag_full, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        field_exif, tag_full, n_threads, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                 } else if (fmt_s == "tiff") {
                     if (prec_s == "f32") {
                         ok = heraw_io::write_tiff_field_stream(dst_p, out_H, out_W, 1, 32, 3u, [&](int y, uint8_t* rb) {
                             auto* df = reinterpret_cast<float*>(rb);
                             for (int x = 0; x < out_W; ++x) df[x] = sample_raw_field(rptr, y, x, fld_cH, fld_cW);
-                        }, rot_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        }, field_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     } else if (prec_s == "f16") {
                         ok = heraw_io::write_tiff_field_stream(dst_p, out_H, out_W, 1, 16, 3u, [&](int y, uint8_t* rb) {
                             auto* dh = reinterpret_cast<uint16_t*>(rb);
                             for (int x = 0; x < out_W; ++x) dh[x] = heraw_io::f32_to_f16_bits(sample_raw_field(rptr, y, x, fld_cH, fld_cW));
-                        }, rot_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        }, field_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     } else if (prec_s == "u8") {
                         ok = heraw_io::write_tiff_field_stream(dst_p, out_H, out_W, 1, 8, 1u, [&](int y, uint8_t* rb) {
                             for (int x = 0; x < out_W; ++x) {
                                 rb[x] = encode_field_u8_sample(fm, sample_raw_field(rptr, y, x, fld_cH, fld_cW), comp_s);
                             }
-                        }, rot_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        }, field_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     } else {
                         ok = heraw_io::write_tiff_field_stream(dst_p, out_H, out_W, 1, 16, 1u, [&](int y, uint8_t* rb) {
                             auto* du = reinterpret_cast<uint16_t*>(rb);
                             for (int x = 0; x < out_W; ++x) du[x] = encode_field_u16_sample(fm, sample_raw_field(rptr, y, x, fld_cH, fld_cW), comp_s);
-                        }, rot_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                        }, field_exif, tag_full, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
                     }
                 } else if (fmt_s == "jxl") {
                     if (prec_s == "u8") {
@@ -15865,9 +18818,10 @@ static int execute_sr_group(
             std::fflush(stderr);
         }
     }
-    const bool no_primary_images = out_raw_path.empty() && out_rgb_path.empty() && out_rgb_1x_path.empty() &&
+    const bool no_primary_images = out_raw_path.empty() && out_raw_1x_path.empty() && out_rgb_path.empty() && out_rgb_1x_path.empty() &&
         cfg.dataset_dir.empty() && cfg.optics_report.empty() && cfg.export_lcp.empty() &&
-        cfg.observer_report.empty() && cfg.bus_export_path.empty();
+        cfg.observer_report.empty() && (cfg.observers_csv.empty() || cfg.observers_csv == "off") &&
+        !cfg.eval_self && cfg.bus_export_path.empty();
     if (!out_field_path.empty() && exported_field_count == 0 && no_primary_images &&
         !do_refocus && !do_parallax_html && extra_images.empty()) {
         return 3;
@@ -16030,8 +18984,8 @@ static heraw_bus::NibBundle build_live_nib_session_from_raws(
                     const int xx = x0 + dx;
                     const uint8_t cc = ref.cfa6x6[yy % 6][xx % 6] % 3u;
                     const float blk = ref.black_6x6[yy % 6][xx % 6];
-                    const float v = (static_cast<float>(ref.bayer[static_cast<size_t>(yy) * W1 + xx]) - blk) /
-                                    std::max(256.0f, ref.white - blk);
+                    const float v = (ref.raw_f32(static_cast<size_t>(yy) * W1 + xx) - blk) /
+                                    std::max(ref.is_float_raw ? 1e-6f : 256.0f, ref.white - blk);
                     c_acc[cc] += v;
                     c_cnt[cc] += 1;
                 }
@@ -16196,6 +19150,15 @@ static int run_cli_impl(int argc, char** argv) {
             return false;
         };
         if (a == "--out-raw" && i + 1 < cli_args.size()) out_raw_path = next_s();
+        else if (a == "--out-raw-1x" && i + 1 < cli_args.size()) cfg.out_raw_1x_path = next_s();
+        else if (a == "--raw-scale" && i + 1 < cli_args.size()) {
+            cfg.explicit_raw_scale = true;
+            std::string v = next_s();
+            if (v == "2x" || v == "2") cfg.raw_scale_mode = 2;
+            else if (v == "1x" || v == "1") cfg.raw_scale_mode = 1;
+            else if (v == "both" || v == "1x+2x" || v == "2x+1x") cfg.raw_scale_mode = 3;
+            else { log_err("Error: unknown --raw-scale '%s' (expected: 2x | 1x | both)\n", v.c_str()); return 2; }
+        }
         else if (a == "--out-rgb" && i + 1 < cli_args.size()) out_rgb_path = next_s();
         else if (a == "--out-rgb-1x" && i + 1 < cli_args.size()) cfg.out_rgb_1x_path = next_s();
         else if (a == "--out-field" && i + 1 < cli_args.size()) out_field_path = next_s();
@@ -16205,7 +19168,14 @@ static int run_cli_impl(int argc, char** argv) {
         else if (a == "--emit-rgb") emit_rgb_in_dir = true;
         else if (a == "--emit-rgb-1x") emit_rgb_1x_in_dir = true;
         else if (a == "--emit-field") emit_field_in_dir = true;
+        else if (a == "--rgb-grid" && i + 1 < cli_args.size()) cfg.rgb_grid = next_s();
+        else if (a == "--noise-row-rho" && i + 1 < cli_args.size()) {
+            const std::string v=next_s();char* end=nullptr;const float q=std::strtof(v.c_str(),&end);
+            if(end==v.c_str()||*end!='\0'||!std::isfinite(q)||q<0||q>1) { log_err("Error: --noise-row-rho needs a finite calibrated value in [0,1].\n"); return 2; }
+            cfg.noise_row_rho=q;
+        }
         else if ((a == "--rgb-scale" || a == "--scale") && i + 1 < cli_args.size()) {
+            cfg.explicit_rgb_scale = true;
             std::string v = next_s();
             if (v == "2x" || v == "2") cfg.rgb_scale_mode = 2;
             else if (v == "1x" || v == "1") cfg.rgb_scale_mode = 1;
@@ -16244,6 +19214,22 @@ static int run_cli_impl(int argc, char** argv) {
         else if (a == "--silicon-clean") { if (!parse_opt_bool(cfg.silicon_clean)) return 2; }
         else if (a == "--auto-lca") { if (!parse_opt_bool(cfg.auto_lca)) return 2; }
         else if (a == "--ibp-iters" && i + 1 < cli_args.size()) cfg.ibp_iters = clamp_i(std::atoi(next_s().c_str()), 0, 2);
+        else if (a == "--m5a-mode" && i + 1 < cli_args.size()) {
+            std::string mm_s = next_s();
+            if (mm_s != "auto" && mm_s != "sampling" && mm_s != "off") {
+                log_err("Error: --m5a-mode must be auto, sampling, or off (got '%s')\n", mm_s.c_str());
+                return 2;
+            }
+            cfg.m5a_mode = mm_s;
+        }
+        else if (a == "--m5b-mode" && i + 1 < cli_args.size()) {
+            std::string mb_s = next_s();
+            if (mb_s != "auto" && mb_s != "flux" && mb_s != "fft" && mb_s != "off") {
+                log_err("Error: --m5b-mode must be auto, flux, fft, or off (got '%s')\n", mb_s.c_str());
+                return 2;
+            }
+            cfg.m5b_mode = mb_s;
+        }
         else if (a == "--clean-sens" && i + 1 < cli_args.size()) cfg.clean_sens = clamp_f(std::atof(next_s().c_str()), 0.1f, 5.0f);
         else if (a == "--vnd-thresh" && i + 1 < cli_args.size()) cfg.vnd_thresh = clamp_f(std::atof(next_s().c_str()), 0.0f, 1.0f);
         else if (a == "--strobe-step" && i + 1 < cli_args.size()) cfg.strobe_step = std::max(1, std::atoi(next_s().c_str()));
@@ -16324,6 +19310,34 @@ static int run_cli_impl(int argc, char** argv) {
         else if (a == "--lcp-fields" && i + 1 < cli_args.size()) cfg.lcp_fields = next_s();
         else if (a == "--export-dataset-tiles" && i + 1 < cli_args.size()) cfg.dataset_dir = next_s();
         else if (a == "--tile-size" && i + 1 < cli_args.size()) cfg.tile_size = std::atoi(next_s().c_str());
+        else if (a == "--tile-raw-size" && i + 1 < cli_args.size()) {
+            const std::string trs = next_s();
+            char* endp = nullptr;
+            const long v = std::strtol(trs.c_str(), &endp, 10);
+            if (trs.empty() || !endp || *endp != '\0' || v < 16 || v > 1024 || (v % 2) != 0) {
+                log_err("Error: --tile-raw-size expects an even integer in [16, 1024] (got '%s').\n", trs.c_str());
+                return 2;
+            }
+            cfg.tile_raw_size = static_cast<int>(v);
+        }
+        else if (a == "--dataset-mode" && i + 1 < cli_args.size()) {
+            const std::string dm = next_s();
+            nj_1x::DatasetMode parsed;
+            if (!nj_1x::parse_dataset_mode(dm, parsed)) {
+                log_err("Error: unknown --dataset-mode '%s' (expected: auto | 1x-rgb | 1x-cfa | 2x-rgb).\n", dm.c_str());
+                return 2;
+            }
+            cfg.dataset_mode = dm;
+        }
+        else if (a == "--dataset-formats" && i + 1 < cli_args.size()) {
+            const std::string df = next_s();
+            nj_1x::FormatFlags parsed;
+            if (!nj_1x::parse_dataset_formats(df, parsed, true)) {
+                log_err("Error: unknown --dataset-formats '%s' (expected: auto | npz | all | comma list of npz,npy,tiff,png).\n", df.c_str());
+                return 2;
+            }
+            cfg.dataset_formats = df;
+        }
         else if (a == "--tile-min-conf" && i + 1 < cli_args.size()) cfg.tile_min_conf = clamp_f(std::atof(next_s().c_str()), 0.0f, 1.0f);
         else if (a == "--export-topk" && i + 1 < cli_args.size()) cfg.export_topk = std::max(1, std::atoi(next_s().c_str()));
         else if (a == "--crop-box" && i + 1 < cli_args.size()) {
@@ -16352,6 +19366,15 @@ static int run_cli_impl(int argc, char** argv) {
             }
             cfg.has_crop_box = true;
             for (int k = 0; k < 4; ++k) cfg.crop_box_xywh[k] = vals[(size_t)k];
+        }
+        else if (a == "--crop-photometry" && i + 1 < cli_args.size()) {
+            const std::string v = next_s();
+            if (v == "full") cfg.crop_photometry_full = true;
+            else if (v == "local") cfg.crop_photometry_full = false;
+            else {
+                log_err("Error: unknown --crop-photometry '%s' (expected: full | local)\n", v.c_str());
+                return 2;
+            }
         }
         else if (a == "--from-picks") {
             cfg.from_picks_mode = "auto";
@@ -16468,10 +19491,15 @@ static int run_cli_impl(int argc, char** argv) {
             cfg.explicit_exr_parts = true;
         } else if (a == "--rgb-1x-tier" && i + 1 < cli_args.size()) {
             cfg.rgb_1x_tier = next_s();
+        } else if (a == "--direct1x-mode" && i + 1 < cli_args.size()) {
+            cfg.direct1x_mode = next_s();
+        } else if ((a == "--chroma-pyr-levels" || a == "--chroma-pyramid-levels") && i + 1 < cli_args.size()) {
+            cfg.chroma_pyr_levels = std::atoi(next_s().c_str());
         } else if (a == "--streaming" && i + 1 < cli_args.size()) {
             cfg.streaming_mode = next_s();
         } else if (a == "--mem-budget-gb" && i + 1 < cli_args.size()) {
-            cfg.mem_budget_gb = clamp_i(std::atoi(next_s().c_str()), 1, 256);
+            const double mb_gb = std::atof(next_s().c_str());
+            cfg.mem_budget_gb = std::clamp(std::isfinite(mb_gb) ? mb_gb : 4.0, 0.0625, 256.0);
         } else if (a == "--codec-constraint" && i + 1 < cli_args.size()) {
             cfg.codec_constraint = next_s();
         } else if (a == "--sat-model" && i + 1 < cli_args.size()) {
@@ -16568,9 +19596,23 @@ static int run_cli_impl(int argc, char** argv) {
         } else if (a == "--backend" && i + 1 < cli_args.size()) {
             std::string v = next_s();
             if (v == "auto") cfg.backend = heraw_gpu::BackendPref::AUTO;
-            else if (v == "gpu" || v == "metal" || v == "vulkan") cfg.backend = heraw_gpu::BackendPref::GPU;
-            else if (v == "cpu") cfg.backend = heraw_gpu::BackendPref::CPU;
-            else { log_err("Error: unknown --backend '%s' (expected: auto | gpu | cpu)\n", v.c_str()); return 2; }
+            else if (v == "gpu") cfg.backend = heraw_gpu::BackendPref::GPU;
+            else if (v == "metal") {
+#if defined(__APPLE__)
+                cfg.backend = heraw_gpu::BackendPref::GPU;
+#else
+                log_err("Error: --backend metal is only supported on macOS (Apple Metal).\n");
+                return 2;
+#endif
+            } else if (v == "vulkan") {
+#if defined(__APPLE__)
+                log_err("Error: --backend vulkan is not supported on macOS (use --backend metal | gpu | auto | cpu).\n");
+                return 2;
+#else
+                cfg.backend = heraw_gpu::BackendPref::GPU;
+#endif
+            } else if (v == "cpu") cfg.backend = heraw_gpu::BackendPref::CPU;
+            else { log_err("Error: unknown --backend '%s' (expected: auto | gpu | metal | vulkan | cpu)\n", v.c_str()); return 2; }
         } else if (a == "--denoise-strength" && i + 1 < cli_args.size()) { ov_den = true; v_den = clamp_f((float)std::atof(next_s().c_str()), 0.0f, 2.5f); }
         else if (a == "--chroma-denoise" && i + 1 < cli_args.size()) { ov_chr = true; v_chr = clamp_f((float)std::atof(next_s().c_str()), 0.0f, 2.5f); }
         else if (a == "--psf-iters" && i + 1 < cli_args.size()) { ov_psfi = true; v_psfi = clamp_i(std::atoi(next_s().c_str()), 0, 12); }
@@ -16762,6 +19804,7 @@ static int run_cli_impl(int argc, char** argv) {
     };
     if (!one_of(cfg.motion_mode, {"standard", "clean-plate", "virtual-nd", "strobe", "focus-stack"}) ||
         !one_of(cfg.olpf_mode, {"auto", "none", "weak4", "gauss16"}) ||
+        !one_of(cfg.m5b_mode, {"auto", "flux", "fft", "off"}) ||
         !one_of(cfg.reflection_mode, {"off", "glint-suppress", "split-layers"}) ||
         !one_of(cfg.lucky_mode, {"auto", "on", "off"}) ||
         !one_of(cfg.refocus_mode, {"auto", "bokeh", "synthetic-aperture", "shift-deconv"}) ||
@@ -16769,6 +19812,9 @@ static int run_cli_impl(int argc, char** argv) {
         !one_of(cfg.transient_color, {"rgb", "gray"}) || (cfg.tile_size != 256 && cfg.tile_size != 512) ||
         !one_of(cfg.exr_precision, {"half", "float"}) ||
         !one_of(cfg.rgb_1x_tier, {"fast", "sinc", "joint"}) ||
+        !one_of(cfg.rgb_grid, {"preset", "area", "point"}) ||
+        !one_of(cfg.direct1x_mode, {"auto", "loo", "2fold", "off"}) ||
+        (cfg.chroma_pyr_levels != 3 && cfg.chroma_pyr_levels != 5) ||
         !one_of(cfg.streaming_mode, {"auto", "on", "off"}) ||
         !one_of(cfg.codec_constraint, {"off", "box", "probit"}) ||
         !one_of(cfg.sat_model, {"hard", "probit"}) ||
@@ -16799,7 +19845,10 @@ static int run_cli_impl(int argc, char** argv) {
         for (size_t s = 0; s < cfg.observers_csv.size();) {
             size_t e = cfg.observers_csv.find(',', s);
             if (!one_of(cfg.observers_csv.substr(s, e - s),
-                {"off", "loca_sign", "modal_wave", "seeing", "refraction", "streak_astrometry", "o6", "o7", "o8", "o9", "o10", "all"})) {
+                {"off", "all",
+                 "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10",
+                 "radiometry", "lockin", "optical_lockin", "kinematics", "schlieren", "bos",
+                 "vibrometry", "vital", "loca_sign", "modal_wave", "seeing", "refraction", "streak_astrometry"})) {
                 log_err("Error: unknown observer in --observers.\n"); return 2;
             }
             if (e == std::string::npos) break;
@@ -16862,7 +19911,7 @@ static int run_cli_impl(int argc, char** argv) {
         cfg.metrics_json_path.empty() && !cfg.eval_self && !cfg.emit_next_shot_plan) {
         emit_rgb_in_dir = true;
     }
-    const bool has_group_exec_output = !out_raw_path.empty() || !out_rgb_path.empty() || !cfg.out_rgb_1x_path.empty() ||
+    const bool has_group_exec_output = !out_raw_path.empty() || !cfg.out_raw_1x_path.empty() || !out_rgb_path.empty() || !cfg.out_rgb_1x_path.empty() ||
         !out_field_path.empty() || emit_raw_in_dir || emit_rgb_in_dir || emit_rgb_1x_in_dir || emit_field_in_dir ||
         !cfg.optics_report.empty() || !cfg.export_lcp.empty() ||
         !cfg.observer_report.empty() || (!cfg.observers_csv.empty() && cfg.observers_csv != "off") ||
@@ -16933,9 +19982,15 @@ static int run_cli_impl(int argc, char** argv) {
         parallel_for_rows(tot, nt, std::forward<decltype(fn)>(fn), chk);
     };
 
+    const bool cli_want_raw_2x = (!out_raw_path.empty() || emit_raw_in_dir) && (cfg.raw_scale_mode != 1);
+    const bool cli_want_raw_1x = !cfg.out_raw_1x_path.empty() ||
+        ((!out_raw_path.empty() || emit_raw_in_dir) && (cfg.raw_scale_mode == 1 || cfg.raw_scale_mode == 3));
+    const bool cli_want_rgb_2x = (!out_rgb_path.empty() || emit_rgb_in_dir) && (cfg.rgb_scale_mode != 1);
+    const bool cli_want_rgb_1x = !cfg.out_rgb_1x_path.empty() || emit_rgb_1x_in_dir ||
+        ((!out_rgb_path.empty() || emit_rgb_in_dir) && (cfg.rgb_scale_mode == 1 || cfg.rgb_scale_mode == 3));
+    const bool cli_want_refocus_or_parallax = cfg.export_refocus || cfg.export_parallax_html;
+
     auto cluster_min_burst_frames = [&](const std::vector<heraw_plan::RawHeaderInfo>& cl_cur) -> int {
-        if ((cfg.rgb_scale_mode == 1) && out_raw_path.empty() && !emit_raw_in_dir) return 3;
-        if (cfg.motion_profile == "dxo-superraw") return 4;
         bool cl_dxo = !cl_cur.empty();
         for (const auto& h : cl_cur) {
             std::string bp; uint32_t vf = 0u;
@@ -16943,11 +19998,13 @@ static int run_cli_impl(int argc, char** argv) {
             const std::string ext_l = heraw_wvdc::lower_ext_of(bp);
             if (ext_l != ".dxo" && ext_l != ".4rw") { cl_dxo = false; break; }
         }
-        return cl_dxo ? 4 : 5;
+        return resolve_execution_plan(
+            cfg, cli_want_raw_2x, cli_want_raw_1x, cli_want_rgb_2x, cli_want_rgb_1x,
+            cli_want_refocus_or_parallax, cl_dxo, (int)cl_cur.size(), has_group_exec_output).min_frames;
     };
-    const int min_burst_frames = ((cfg.rgb_scale_mode == 1) && out_raw_path.empty() && !emit_raw_in_dir)
-        ? 3
-        : ((cfg.motion_profile == "dxo-superraw") ? 4 : 5);
+    const int min_burst_frames = resolve_execution_plan(
+        cfg, cli_want_raw_2x, cli_want_raw_1x, cli_want_rgb_2x, cli_want_rgb_1x,
+        cli_want_refocus_or_parallax, false, 0, has_group_exec_output).min_frames;
 
     // --- Stage 0: Fast Header-Only Metadata Scan & Optional EXIF Time Sort ---
     auto t_scan0 = std::chrono::steady_clock::now();
@@ -17182,6 +20239,9 @@ static int run_cli_impl(int argc, char** argv) {
 
             std::vector<UnpackedFrame> uframes;
             unpack_frame_batch(uframes, paths, cfg.n_threads, cfg.decoder_pref);
+            for (size_t fi = 0; fi < uframes.size() && fi < cl.size(); ++fi) {
+                uframes[fi].orig_input_order = cl[fi].orig_order;
+            }
             bool bad_unpack = false;
             for (const auto& uf : uframes) if (uf.status != 0) bad_unpack = true;
             if (bad_unpack) {
@@ -17202,7 +20262,8 @@ static int run_cli_impl(int argc, char** argv) {
             auto pr = heraw_plan::analyze_and_plan_cluster(
                 uframes, cl, cfg.policy, is_batch_mode, cfg.group_size, cfg.max_frames,
                 cfg.min_rel_sharpness, cfg.max_shift_px, quick_percentile, cfg.anchor_mode,
-                cfg.preset_name, cfg.n_threads, cl_min_frames, to_plan_gate(cfg.depth_gate)
+                cfg.preset_name, cfg.n_threads, cl_min_frames, to_plan_gate(cfg.depth_gate),
+                cfg.has_crop_box || !cfg.dataset_dir.empty(), !cfg.dataset_dir.empty()
             );
             total_discovered_groups += (int)pr.selected_groups.size();
             if (cfg.emit_next_shot_plan && !emit_next_shot_plan_fn(pr, cl, ci)) {
@@ -17420,8 +20481,11 @@ static int run_cli_impl(int argc, char** argv) {
         for (const auto& h : cl) paths.push_back(h.path);
 
         std::vector<UnpackedFrame> uframes;
-        unpack_frame_batch(uframes, paths, cfg.n_threads, cfg.decoder_pref);
         bool cluster_bad = false;
+        unpack_frame_batch(uframes, paths, cfg.n_threads, cfg.decoder_pref);
+        for (size_t fi = 0; fi < uframes.size() && fi < cl.size(); ++fi) {
+            uframes[fi].orig_input_order = cl[fi].orig_order;
+        }
         for (const auto& uf : uframes) {
             if (uf.status != 0) {
                 log_err("Unpack error on %s: %s\n", uf.path.c_str(), uf.err_msg.c_str());
@@ -17457,8 +20521,8 @@ static int run_cli_impl(int argc, char** argv) {
         auto pr = heraw_plan::analyze_and_plan_cluster(
             uframes, cl, cluster_cfg.policy, is_batch_mode, cluster_cfg.group_size, cluster_cfg.max_frames,
             cluster_cfg.min_rel_sharpness, cluster_cfg.max_shift_px, quick_percentile, cluster_cfg.anchor_mode,
-            cluster_cfg.preset_name, cluster_cfg.n_threads, cl_min_frames, plan_dg
-        );
+            cluster_cfg.preset_name, cluster_cfg.n_threads, cl_min_frames, plan_dg,
+            cluster_cfg.has_crop_box || !cluster_cfg.dataset_dir.empty(), !cluster_cfg.dataset_dir.empty());
         if (cluster_cfg.emit_next_shot_plan && !emit_next_shot_plan_fn(pr, cl, ci)) {
             log_err("Error writing next-shot plan JSON to %s\n", cluster_cfg.next_shot_plan_path.c_str());
             return 1;
@@ -17526,8 +20590,8 @@ static int run_cli_impl(int argc, char** argv) {
                 pr = heraw_plan::analyze_and_plan_cluster(
                     uframes, cl, heraw_plan::ExecPolicy::AUTO_PRUNE, is_batch_mode, cluster_cfg.group_size,
                     cluster_cfg.max_frames, cluster_cfg.min_rel_sharpness, cluster_cfg.max_shift_px,
-                    quick_percentile, cluster_cfg.anchor_mode, cluster_cfg.preset_name, cluster_cfg.n_threads, cl_min_frames, plan_dg
-                );
+                    quick_percentile, cluster_cfg.anchor_mode, cluster_cfg.preset_name, cluster_cfg.n_threads, cl_min_frames, plan_dg,
+                    cluster_cfg.has_crop_box || !cluster_cfg.dataset_dir.empty(), !cluster_cfg.dataset_dir.empty());
             } else if (wpick == 1) {
                 apply_rx_to_cfg(cluster_cfg, rx);
                 if (!pr.options.empty() && !pr.options[0].aborts) pr.selected_groups = pr.options[0].groups;
@@ -17576,7 +20640,17 @@ static int run_cli_impl(int argc, char** argv) {
         for (int gi = 0; gi < n_grp; ++gi) {
             const auto& grp = pr.selected_groups[gi];
             if (grp.light_uframe_indices.empty()) continue;
-            std::string g_raw = out_raw_path;
+            std::string g_raw = (cfg.raw_scale_mode == 1) ? std::string() : out_raw_path;
+            std::string g_raw_1x = !cfg.out_raw_1x_path.empty() ? cfg.out_raw_1x_path :
+                ((cfg.raw_scale_mode == 1) ? out_raw_path : std::string());
+            if (cfg.raw_scale_mode == 3 && g_raw_1x.empty() && !out_raw_path.empty()) {
+                size_t dot = out_raw_path.find_last_of('.');
+                size_t sl = out_raw_path.find_last_of("/\\");
+                if (dot != std::string::npos && (sl == std::string::npos || dot > sl))
+                    g_raw_1x = out_raw_path.substr(0, dot) + "_1x" + out_raw_path.substr(dot);
+                else
+                    g_raw_1x = out_raw_path + "_1x.dng";
+            }
             std::string g_rgb = (cfg.rgb_scale_mode == 1) ? std::string() : out_rgb_path;
             std::string g_rgb_1x = !cfg.out_rgb_1x_path.empty() ? cfg.out_rgb_1x_path :
                 ((cfg.rgb_scale_mode == 1) ? out_rgb_path : std::string());
@@ -17608,7 +20682,11 @@ static int run_cli_impl(int argc, char** argv) {
                 if (!base.empty() && base.back() != '/' && base.back() != '\\') base.push_back(sep);
                 group_cfg.suite_prefix_override = base + stem;
                 const char* ext = rgb_format_ext(cfg.rgb_format);
-                if (emit_raw_in_dir && g_raw.empty()) g_raw = base + stem + ".dng";
+                if (emit_raw_in_dir) {
+                    if (cfg.raw_scale_mode != 1 && g_raw.empty()) g_raw = base + stem + ".dng";
+                    if ((cfg.raw_scale_mode == 1 || cfg.raw_scale_mode == 3) && g_raw_1x.empty())
+                        g_raw_1x = base + stem + "_1x.dng";
+                }
                 if (emit_rgb_in_dir) {
                     if (cfg.rgb_scale_mode != 1 && g_rgb.empty()) g_rgb = base + stem + ext;
                     if ((cfg.rgb_scale_mode == 1 || cfg.rgb_scale_mode == 3) && g_rgb_1x.empty())
@@ -17622,12 +20700,15 @@ static int run_cli_impl(int argc, char** argv) {
             }
             if (n_grp > 1 || clusters.size() > 1) {
                 int tag_id = global_groups_done + 1;
-                if (!out_raw_path.empty()) g_raw = add_group_suffix(g_raw, tag_id, std::max(2, n_grp));
+                if (!g_raw.empty() && !out_raw_path.empty()) g_raw = add_group_suffix(g_raw, tag_id, std::max(2, n_grp));
+                if (!g_raw_1x.empty() && (!cfg.out_raw_1x_path.empty() || !out_raw_path.empty()))
+                    g_raw_1x = add_group_suffix(g_raw_1x, tag_id, std::max(2, n_grp));
                 if (!g_rgb.empty() && !out_rgb_path.empty()) g_rgb = add_group_suffix(g_rgb, tag_id, std::max(2, n_grp));
                 if (!g_rgb_1x.empty() && (!cfg.out_rgb_1x_path.empty() || !out_rgb_path.empty()))
                     g_rgb_1x = add_group_suffix(g_rgb_1x, tag_id, std::max(2, n_grp));
                 if (!out_field_path.empty()) g_fld = add_group_suffix(g_fld, tag_id, std::max(2, n_grp));
             }
+            group_cfg.out_raw_1x_path = g_raw_1x;
 
             bool is_last_in_cluster = (gi == n_grp - 1);
             if (n_grp > 1 || clusters.size() > 1) {
@@ -17673,8 +20754,7 @@ static int run_cli_impl(int argc, char** argv) {
             }
             int rc = execute_sr_group(
                 uframes, selected,
-                is_last_in_cluster, g_raw, g_rgb, g_rgb_1x, g_fld, group_cfg, gi + 1, n_grp, t_wall0
-            );
+                is_last_in_cluster, g_raw, g_rgb, g_rgb_1x, g_fld, group_cfg, gi + 1, n_grp, t_wall0);
             if (rc != 0) return rc;
             ++global_groups_done;
         }

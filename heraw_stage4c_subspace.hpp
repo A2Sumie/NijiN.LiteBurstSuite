@@ -315,7 +315,8 @@ inline size_t enforce_censored_site_projections(
     const std::array<float, 3>& cam_wb = {1.0f, 1.0f, 1.0f},
     bool bracket_exposures = true,
     bool allow_wb_headroom_prior = false,
-    uint8_t* bound_only_mask_out = nullptr) {
+    uint8_t* bound_only_mask_out = nullptr,
+    uint8_t* completion_mask = nullptr) {
     const int N = static_cast<int>(frames_lin.size());
     if (!rgb || N <= 0 || H1 < 4 || W1 < 4 || (out_scale != 1 && out_scale != 2)) return 0;
     if (static_cast<int>(fspecs.size()) < N) return 0;
@@ -325,9 +326,36 @@ inline size_t enforce_censored_site_projections(
     const int y1_1x = detail::clamp_i(core_y1_1x > 0 ? core_y1_1x : H1, y0_1x, H1);
     if (y0_1x >= y1_1x) return 0;
 
-    // Fast pre-scan + bounding box of clipped rows/cols so localized highlights skip 99% of the frame!
-    const int scan_r0 = std::max(0, y0_1x - 4);
-    const int scan_r1 = std::min(H1, y1_1x + 4);
+    // Fast pre-scan near core [y0_1x, y1_1x), then expand into available halo so highlights
+    // straddling stripe or tile boundaries see identical dome & collar support across all modes.
+    const int quick_r0 = std::max(0, y0_1x - 10);
+    const int quick_r1 = std::min(H1, y1_1x + 10);
+    bool any_core_clip = false;
+    for (int n = 0; n < N && !any_core_clip; ++n) {
+        if (frames_lin[n].size() < size_t(H1) * size_t(W1)) continue;
+        const auto& sp = fspecs[n];
+        const float half_s = 0.5f * sp.adc_step;
+        const float thr_min = std::min({sp.clip_level[0], sp.clip_level[1], sp.clip_level[2], sp.clip_level[3]}) - half_s;
+        const float* fp = frames_lin[n].data();
+        const float* mwp = (n < int(mw_half.size()) && mw_half[n].size() >= size_t(Hh) * size_t(Wh)) ? mw_half[n].data() : nullptr;
+        for (int r = quick_r0; r < quick_r1 && !any_core_clip; ++r) {
+            const float* frow = fp + size_t(r) * size_t(W1);
+            const int rh = detail::clamp_i(r >> 1, 0, std::max(0, Hh - 1));
+            const int p_row = (r & 1) << 1;
+            for (int c = 0; c < W1; ++c) {
+                const float v = frow[c];
+                if (v < thr_min) continue;
+                if (v >= sp.clip_level[p_row | (c & 1)] - half_s) {
+                    const float mw = mwp ? mwp[size_t(rh) * size_t(Wh) + detail::clamp_i(c >> 1, 0, std::max(0, Wh - 1))] : 1.0f;
+                    if (mw >= 0.35f) { any_core_clip = true; break; }
+                }
+            }
+        }
+    }
+    if (!any_core_clip) return 0;
+
+    const int scan_r0 = std::max(0, y0_1x - 64);
+    const int scan_r1 = std::min(H1, y1_1x + 64);
     int clip_r_min = H1, clip_r_max = -1, clip_c_min = W1, clip_c_max = -1;
     for (int n = 0; n < N; ++n) {
         if (frames_lin[n].size() < size_t(H1) * size_t(W1)) continue;
@@ -358,11 +386,11 @@ inline size_t enforce_censored_site_projections(
     }
     if (clip_r_max < clip_r_min) return 0;
 
-    // Restrict accumulation window around clipped sites (+16 px margin for flow & kernel radius)
-    const int wr0 = std::max(scan_r0, clip_r_min - 16);
-    const int wr1 = std::min(scan_r1, clip_r_max + 17);
-    const int wc0 = std::max(0, clip_c_min - 16);
-    const int wc1 = std::min(W1, clip_c_max + 17);
+    // Restrict accumulation window around clipped sites (+24 px margin into available halo for collar moments)
+    const int wr0 = std::max(0, clip_r_min - 24);
+    const int wr1 = std::min(H1, clip_r_max + 25);
+    const int wc0 = std::max(0, clip_c_min - 24);
+    const int wc1 = std::min(W1, clip_c_max + 25);
 
     const int full_H1 = opt.full_H1 > 0 ? opt.full_H1 : H1;
     const int full_W1 = opt.full_W1 > 0 ? opt.full_W1 : W1;
@@ -421,6 +449,7 @@ inline size_t enforce_censored_site_projections(
     const size_t n_sub3 = size_t(sub_oh) * size_t(sub_ow) * 3u;
 
     std::vector<float> unsat_mass(n_sub3, 0.0f);
+    std::vector<float> unsat_core_wsum(n_sub3, 0.0f);
     std::vector<float> bound_wsum(n_sub3, 0.0f);
     std::vector<float> bound_vsum(n_sub3, 0.0f);
 
@@ -495,19 +524,28 @@ inline size_t enforce_censored_site_projections(
                     // (1.25x margin avoids bleeding >1 cell deep into clipped interiors), R/B is 2.0 native px.
                     const float rad_u = ((ch == 1) ? 1.25f : 2.05f) * float(out_scale);
                     const float inv_ru = 1.0f / rad_u;
+                    const float rad_c = ((ch == 1) ? 1.10f : 1.55f) * float(out_scale);
+                    const float inv_rc = 1.0f / rad_c;
                     const int oy0 = std::max(sub_oy0, int(std::ceil(yc_out - rad_u + 1e-4f)));
                     const int oy1 = std::min(sub_oy1 - 1, int(std::floor(yc_out + rad_u - 1e-4f)));
                     const int ox0 = std::max(sub_ox0, int(std::ceil(xc_out - rad_u + 1e-4f)));
                     const int ox1 = std::min(sub_ox1 - 1, int(std::floor(xc_out + rad_u - 1e-4f)));
                     const float w_obs = mw / std::max(1e-8f, sp.sigma_read * sp.sigma_read);
                     for (int oy = oy0; oy <= oy1; ++oy) {
-                        const float wy = std::max(0.0f, 1.0f - std::abs(float(oy) - yc_out) * inv_ru);
+                        const float dy_a = std::abs(float(oy) - yc_out);
+                        const float wy = std::max(0.0f, 1.0f - dy_a * inv_ru);
                         if (wy <= 0.0f) continue;
+                        const float wy_core = std::max(0.0f, 1.0f - dy_a * inv_rc);
                         const size_t rbase = size_t(oy - sub_oy0) * size_t(sub_ow);
                         for (int ox = ox0; ox <= ox1; ++ox) {
-                            const float wx = std::max(0.0f, 1.0f - std::abs(float(ox) - xc_out) * inv_ru);
+                            const float dx_a = std::abs(float(ox) - xc_out);
+                            const float wx = std::max(0.0f, 1.0f - dx_a * inv_ru);
+                            const size_t idx3 = (rbase + size_t(ox - sub_ox0)) * 3u + ch;
                             const float w = w_obs * wy * wx;
-                            if (w > 0.0f) unsat_mass[(rbase + size_t(ox - sub_ox0)) * 3u + ch] += w;
+                            if (w > 0.0f) unsat_mass[idx3] += w;
+                            const float wx_core = std::max(0.0f, 1.0f - dx_a * inv_rc);
+                            const float wc_geom = mw * wy_core * wx_core;
+                            if (wc_geom > 0.0f) unsat_core_wsum[idx3] += wc_geom;
                         }
                     }
                 } else {
@@ -613,10 +651,10 @@ inline size_t enforce_censored_site_projections(
             if (denom <= 1e-18f) continue;
             // If reliable neighbours supply the majority of the squared footprint, the
             // missing fraction is too weak to disambiguate a shifted clipped edge.
-            if (bracket_exposures && denom < 0.5f * full_norm) continue;
-            // With bracket support elsewhere in the footprint, project in the full
-            // footprint metric before freezing measured samples (a relaxed inequality).
-            const float step = deficit / (bracket_exposures ? full_norm : denom);
+            if (denom < 0.5f * full_norm) continue;
+            // Project in the full footprint metric before freezing measured samples so
+            // partially frozen 2x tent boundaries never suffer 1/an singular amplification.
+            const float step = deficit / full_norm;
             for (int k = 0; k < nt; ++k) {
                 if (taps[k].inv_m <= 0.0f || taps[k].oy < out_y0 || taps[k].oy >= out_y1) continue;
                 const float an = taps[k].a / a_sum;
@@ -629,60 +667,177 @@ inline size_t enforce_censored_site_projections(
         }
     }
 
-    // 3. Multi-Frame White-Balance Headroom Highlight Reconstruction (equal-exposure bursts):
-    //    When Green saturates at raw=1.0 while R (wb_r > wb_g) or B (wb_b > wb_g) retains scene-radiance
-    //    headroom up to wb_c / wb_g, Green-guided chroma fusion loses sharp R/B highlight modulation and
-    //    pins G to 1.0 (causing magenta highlight clipping and damped specular crests). Restore direct
-    //    multi-frame R/B observations inside Green-saturated highlight zones and reconstruct censored G
-    //    via local unsaturated highlight-shoulder chromaticity ratios under censored MLE.
-    const float wb_r = std::max(0.25f, cam_wb[0]);
-    const float wb_g = std::max(0.25f, cam_wb[1]);
-    const float wb_b = std::max(0.25f, cam_wb[2]);
-    if (!bracket_exposures && N >= 2 && std::max(wb_r, wb_b) > 1.05f * wb_g) {
-        const size_t n_sub1 = size_t(sub_oh) * size_t(sub_ow);
-        bool any_g_sat = false;
-        for (size_t i = 0; i < n_sub1; ++i) {
-            if (bound_wsum[i * 3u + 1u] > 0.05f) { any_g_sat = true; break; }
+    if (!bracket_exposures && allow_wb_headroom_prior) {
+        std::array<float, 3> sat_ch = {1.0f, 1.0f, 1.0f};
+        if (!fspecs.empty()) {
+            std::array<float, 3> obs_clip = {0.0f, 0.0f, 0.0f};
+            for (int r6 = 0; r6 < 6; ++r6) {
+                for (int c6 = 0; c6 < 6; ++c6) {
+                    const uint8_t ch = cfa6x6[r6][c6];
+                    if (ch < 3u) {
+                        const float cl = fspecs[0].clip_level[((r6 & 1) << 1) | (c6 & 1)];
+                        obs_clip[ch] = std::max(obs_clip[ch], cl);
+                    }
+                }
+            }
+            for (int c = 0; c < 3; ++c) {
+                if (obs_clip[c] > 0.1f && obs_clip[c] < 64.0f) sat_ch[c] = obs_clip[c];
+            }
         }
-        if (any_g_sat) {
+        const std::array<float, 3> inv_sat_ch = {
+            1.0f / std::max(1e-4f, sat_ch[0]),
+            1.0f / std::max(1e-4f, sat_ch[1]),
+            1.0f / std::max(1e-4f, sat_ch[2])
+        };
+        const float wb_g_ref = std::max(0.1f, cam_wb[1]);
+        const std::array<float, 3> wb_rel = {
+            detail::clamp_f(std::max(0.1f, cam_wb[0]) / wb_g_ref, 0.125f, 8.0f),
+            1.0f,
+            detail::clamp_f(std::max(0.1f, cam_wb[2]) / wb_g_ref, 0.125f, 8.0f)
+        };
+        const std::array<float, 3> inv_wb_rel = {
+            1.0f / wb_rel[0],
+            1.0f,
+            1.0f / wb_rel[2]
+        };
+
+        auto censor_weight = [&](size_t k) noexcept -> float {
+            const float bw = bound_wsum[k];
+            if (bw <= 1e-4f) return 0.0f;
+            if (unsat_mass[k] <= 1e-4f) return 1.0f;
+            if (bw > 0.04f && unsat_core_wsum[k] < 0.65f * bw) {
+                return detail::clamp_f(1.0f - unsat_core_wsum[k] / (0.65f * bw), 0.0f, 1.0f);
+            }
+            return 0.0f;
+        };
+        auto censored = [&](size_t k) noexcept { return censor_weight(k) > 1e-3f; };
+        auto unsaturated = [&](size_t k) noexcept { return unsat_mass[k] > 1e-4f && bound_wsum[k] <= 1e-4f; };
+        int p_sy0 = sub_oh, p_sy1 = -1, p_sx0 = sub_ow, p_sx1 = -1;
+        bool any_partial = false;
+        for (int sy = 0; sy < sub_oh; ++sy) {
+            for (int sx = 0; sx < sub_ow; ++sx) {
+                const size_t si = size_t(sy) * size_t(sub_ow) + size_t(sx);
+                const size_t k = 3u * si;
+                const int nc = int(censored(k)) + int(censored(k + 1)) + int(censored(k + 2));
+                const int nu = int(unsaturated(k)) + int(unsaturated(k + 1)) + int(unsaturated(k + 2));
+                if (nc > 0 && nu > 0) {
+                    p_sy0 = std::min(p_sy0, sy);
+                    p_sy1 = std::max(p_sy1, sy);
+                    p_sx0 = std::min(p_sx0, sx);
+                    p_sx1 = std::max(p_sx1, sx);
+                    any_partial |= (sub_oy0 + sy >= out_y0 - 4 * out_scale && sub_oy0 + sy < out_y1 + 4 * out_scale);
+                }
+            }
+        }
+        if (any_partial) {
+            const int pad_o = int(std::ceil(3.5f * float(out_scale))) + 2;
+            const int roi_sy0 = std::max(0, p_sy0 - pad_o);
+            const int roi_sy1 = std::min(sub_oh, p_sy1 + 1 + pad_o);
+            const int roi_sx0 = std::max(0, p_sx0 - pad_o);
+            const int roi_sx1 = std::min(sub_ow, p_sx1 + 1 + pad_o);
+            const int roi_h = roi_sy1 - roi_sy0;
+            const int roi_w = roi_sx1 - roi_sx0;
+            const int roi_oy0 = sub_oy0 + roi_sy0;
+            const int roi_oy1 = sub_oy0 + roi_sy1;
+            const size_t roi_n1 = size_t(roi_h) * size_t(roi_w);
+
+            std::vector<float> partial(roi_n1, 0.0f);
+            for (int r = 0; r < roi_h; ++r) {
+                const int sy = roi_sy0 + r;
+                for (int c = 0; c < roi_w; ++c) {
+                    const int sx = roi_sx0 + c;
+                    const size_t k = 3u * (size_t(sy) * size_t(sub_ow) + size_t(sx));
+                    const int nc = int(censored(k)) + int(censored(k + 1)) + int(censored(k + 2));
+                    const int nu = int(unsaturated(k)) + int(unsaturated(k + 1)) + int(unsaturated(k + 2));
+                    if (nc > 0 && nu > 0) {
+                        partial[size_t(r) * size_t(roi_w) + size_t(c)] =
+                            std::max({censor_weight(k), censor_weight(k + 1), censor_weight(k + 2)});
+                    } else if ((bound_wsum[k] > 1e-4f || bound_wsum[k + 1] > 1e-4f || bound_wsum[k + 2] > 1e-4f) && nu > 0) {
+                        partial[size_t(r) * size_t(roi_w) + size_t(c)] = 0.5f;
+                    }
+                }
+            }
+
+            // Accumulate unclipped linear RAW support over the entire highlight + collar window [sub_oy0, sub_oy1) x [sub_ox0, sub_ox1)
+            // so regression moments are strictly linear and 100% invariant to Stage-5 glint_desat chroma attenuation.
             std::vector<float> dir_vsum(n_sub3, 0.0f), dir_wsum(n_sub3, 0.0f);
             std::vector<float> crs_vsum(n_sub3, 0.0f), crs_wsum(n_sub3, 0.0f);
             const float rad_fine = 0.80f * float(out_scale);
             const float inv_rad_fine = 1.0f / rad_fine;
             const float rad_crs = 2.15f * float(out_scale);
             const float inv_rad_crs = 1.0f / rad_crs;
+            const float max_lca_k = std::max(
+                std::abs(opt.lca_r_k1) + 2.0f * std::abs(opt.lca_r_k2),
+                std::abs(opt.lca_b_k1) + 2.0f * std::abs(opt.lca_b_k2));
+            const float lca_margin = max_lca_k * float(std::max(opt.full_H1, opt.full_W1));
+
             for (int n = 0; n < N; ++n) {
                 if (frames_lin[n].size() < size_t(H1) * size_t(W1)) continue;
                 const auto& sp = fspecs[n];
                 const float half_s = 0.5f * sp.adc_step;
                 const float* fp = frames_lin[n].data();
                 const float* mwp = (n < int(mw_half.size()) && mw_half[n].size() >= size_t(Hh) * size_t(Wh)) ? mw_half[n].data() : nullptr;
-                for (int rr = wr0; rr < wr1; ++rr) {
+
+                float min_dy = 0.0f, max_dy = 0.0f, min_dx = 0.0f, max_dx = 0.0f;
+                if (n > 0) {
+                    const float tol = std::max(0.6f, std::min(1.5f, 1.5f * iqr_flow[size_t(n)]));
+                    min_dx = med_flow[size_t(n)][0] - tol;
+                    max_dx = med_flow[size_t(n)][0] + tol;
+                    min_dy = med_flow[size_t(n)][1] - tol;
+                    max_dy = med_flow[size_t(n)][1] + tol;
+                    if (n < int(flows_fy.size()) && n < int(flows_fx.size()) &&
+                        flows_fy[n].size() >= size_t(Hh) * size_t(Wh) &&
+                        flows_fx[n].size() >= size_t(Hh) * size_t(Wh)) {
+                        const float* fyp = flows_fy[n].data();
+                        const float* fxp = flows_fx[n].data();
+                        const size_t nh = size_t(Hh) * size_t(Wh);
+                        for (size_t hi = 0; hi < nh; ++hi) {
+                            const float dy1 = 2.0f * fyp[hi];
+                            const float dx1 = 2.0f * fxp[hi];
+                            min_dy = std::min(min_dy, dy1);
+                            max_dy = std::max(max_dy, dy1);
+                            min_dx = std::min(min_dx, dx1);
+                            max_dx = std::max(max_dx, dx1);
+                        }
+                    }
+                }
+                float ois_pad = 0.0f;
+                if (opt.frame_ois_shifts && opt.frame_ois_shifts->size() >= size_t(n + 1) * 4u) {
+                    for (size_t t = 0; t < 4u; ++t) {
+                        ois_pad = std::max(ois_pad, std::abs((*opt.frame_ois_shifts)[size_t(n) * 4u + t]));
+                    }
+                }
+                const float pad_1x = lca_margin + ois_pad + rad_crs / float(out_scale) + 3.0f;
+                const int rr_lo = std::max(0, int(std::floor(float(sub_oy0) / float(out_scale) + min_dy - pad_1x)));
+                const int rr_hi = std::min(H1, int(std::ceil(float(sub_oy1 - 1) / float(out_scale) + max_dy + pad_1x)) + 1);
+                const int cc_lo = std::max(0, int(std::floor(float(sub_ox0) / float(out_scale) + min_dx - pad_1x)));
+                const int cc_hi = std::min(W1, int(std::ceil(float(sub_ox1 - 1) / float(out_scale) + max_dx + pad_1x)) + 1);
+                if (rr_lo >= rr_hi || cc_lo >= cc_hi) continue;
+
+                for (int rr = rr_lo; rr < rr_hi; ++rr) {
                     const float* frow = fp + size_t(rr) * size_t(W1);
                     const uint8_t* rcfa = cfa6x6[rr % 6];
                     const int p_row = (rr & 1) << 1;
                     const float yh = 0.5f * float(rr);
-                    for (int cc = wc0; cc < wc1; ++cc) {
+                    for (int cc = cc_lo; cc < cc_hi; ++cc) {
                         const uint8_t ch = rcfa[cc % 6];
-                        if (ch == 1) continue;
                         const float mw = (n == 0) ? 1.0f : (mwp ? detail::bilerp_clamped(mwp, Hh, Wh, yh, 0.5f * float(cc)) : 1.0f);
                         if (mw < 0.35f) continue;
                         const float v = frow[cc];
                         const float clip_p = sp.clip_level[p_row | (cc & 1)];
-                        const bool is_sat = (v >= clip_p - half_s);
+                        if (v >= clip_p - half_s) continue;
                         float dy = 0.0f, dx = 0.0f;
-                        ch_shift(n, ch, rr, cc, is_sat || v >= 0.85f * clip_p, dy, dx);
+                        ch_shift(n, ch, rr, cc, v >= 0.85f * clip_p, dy, dx);
                         const float y_anc = float(rr) - dy;
                         const float x_anc = float(cc) - dx;
                         if (y_anc < -1.0f || y_anc > float(H1) || x_anc < -1.0f || x_anc > float(W1)) continue;
-                        const float v_eff = is_sat ? float(conservative_censored_lower_bound(clip_p, sp.adc_step, sp.sigma_read)) : v;
-                        if (v_eff <= 0.0f) continue;
                         const float yc_out = y_anc * float(out_scale);
                         const float xc_out = x_anc * float(out_scale);
                         const int oy0 = std::max(sub_oy0, int(std::ceil(yc_out - rad_crs + 1e-4f)));
                         const int oy1 = std::min(sub_oy1 - 1, int(std::floor(yc_out + rad_crs - 1e-4f)));
                         const int ox0 = std::max(sub_ox0, int(std::ceil(xc_out - rad_crs + 1e-4f)));
                         const int ox1 = std::min(sub_ox1 - 1, int(std::floor(xc_out + rad_crs - 1e-4f)));
+                        if (oy0 > oy1 || ox0 > ox1) continue;
                         for (int oy = oy0; oy <= oy1; ++oy) {
                             const float dy_o = std::abs(float(oy) - yc_out);
                             const float wy_c = std::max(0.0f, 1.0f - dy_o * inv_rad_crs);
@@ -695,12 +850,12 @@ inline size_t enforce_censored_site_projections(
                                 if (wx_c <= 0.0f) continue;
                                 const size_t idx3 = (rbase + size_t(ox - sub_ox0)) * 3u + ch;
                                 const float wc = mw * wy_c * wx_c;
-                                crs_vsum[idx3] += wc * v_eff;
+                                crs_vsum[idx3] += wc * v;
                                 crs_wsum[idx3] += wc;
                                 const float wx_f = std::max(0.0f, 1.0f - dx_o * inv_rad_fine);
                                 const float wf = mw * wy_f * wx_f;
                                 if (wf > 0.0f) {
-                                    dir_vsum[idx3] += wf * v_eff;
+                                    dir_vsum[idx3] += wf * v;
                                     dir_wsum[idx3] += wf;
                                 }
                             }
@@ -709,116 +864,209 @@ inline size_t enforce_censored_site_projections(
                 }
             }
 
-            std::vector<float> sm_wg, sm_wr, sm_wb, sm_w;
-            std::vector<float> g_sat_in(n_sub1, 0.0f), g_sat_sm(n_sub1, 0.0f);
-            if (allow_wb_headroom_prior) {
-                std::vector<float> sh_wg(n_sub1, 0.0f), sh_wr(n_sub1, 0.0f), sh_wb(n_sub1, 0.0f), sh_w(n_sub1, 0.0f);
-                sm_wg.resize(n_sub1); sm_wr.resize(n_sub1); sm_wb.resize(n_sub1); sm_w.resize(n_sub1);
-                for (int sy = 0; sy < sub_oh; ++sy) {
-                    const int oy = sub_oy0 + sy;
-                    for (int sx = 0; sx < sub_ow; ++sx) {
-                        const int ox = sub_ox0 + sx;
-                        const size_t si = size_t(sy) * size_t(sub_ow) + size_t(sx);
-                        const size_t s3 = si * 3u;
-                        const size_t f3 = (size_t(oy) * size_t(W_out) + size_t(ox)) * 3u;
-                        if (bound_wsum[s3 + 1u] > 0.05f) g_sat_in[si] = 1.0f;
-                        if (bound_wsum[s3 + 0u] <= 1e-4f && bound_wsum[s3 + 1u] <= 1e-4f && bound_wsum[s3 + 2u] <= 1e-4f) {
-                            const float rv = rgb[f3 + 0u], gv = rgb[f3 + 1u], bv = rgb[f3 + 2u];
-                            if (gv >= 0.05f && gv <= 0.88f && rv >= 0.03f && rv <= 0.88f && bv >= 0.03f && bv <= 0.88f) {
-                                const float ws = gv * gv;
-                                sh_wg[si] = ws * gv;
-                                sh_wr[si] = ws * rv;
-                                sh_wb[si] = ws * bv;
-                                sh_w[si] = ws;
-                            }
-                        }
+            std::vector<float> zone(roi_n1, 0.0f);
+            detail::sep_gauss_2d_clamped(partial.data(), zone.data(), roi_h, roi_w, 0.75f * float(out_scale));
+            partial.clear();
+            partial.shrink_to_fit();
+
+            const int g_step = 4 * out_scale;
+            const int gh = (sub_oh + g_step - 1) / g_step;
+            const int gw = (sub_ow + g_step - 1) / g_step;
+            const size_t n_grid = size_t(gh) * size_t(gw);
+            constexpr int cross[3][3] = {{4, 7, 8}, {7, 5, 9}, {8, 9, 6}};
+            std::array<std::vector<float>, 10> grid_raw, grid_loc, grid_reg;
+            for (int m = 0; m < 10; ++m) grid_raw[m].assign(n_grid, 0.0f);
+            std::array<double, 10> glob{};
+
+            auto est_unattenuated_ch = [&](size_t s3_base, size_t f3_base, int ch) noexcept -> float {
+                const float cur_v = rgb[f3_base + size_t(ch)];
+                const bool any_bw = (bound_wsum[s3_base] > 1e-4f ||
+                                     bound_wsum[s3_base + 1u] > 1e-4f ||
+                                     bound_wsum[s3_base + 2u] > 1e-4f);
+                float max_norm = 0.0f;
+                for (int c = 0; c < 3; ++c) {
+                    const float wc_c = crs_wsum[s3_base + size_t(c)];
+                    const float raw_c = (wc_c > 1e-4f) ? (crs_vsum[s3_base + size_t(c)] / wc_c) : rgb[f3_base + size_t(c)];
+                    max_norm = std::max(max_norm, raw_c * inv_sat_ch[c]);
+                }
+                const float t_att = any_bw ? 1.0f : detail::clamp_f((max_norm - 0.82f) * (1.0f / 0.08f), 0.0f, 1.0f);
+                if (t_att <= 1e-4f) return cur_v;
+                const size_t k = s3_base + size_t(ch);
+                const float wc = crs_wsum[k];
+                if (wc <= 1e-4f) return cur_v;
+                const float vc = crs_vsum[k] / wc;
+                const float wf = dir_wsum[k];
+                const float w_dir = std::min(1.0f, wf * (1.0f / 0.35f));
+                const float vf = (wf > 1e-4f) ? (dir_vsum[k] / wf) : vc;
+                float v_guided = vc;
+                if (unsaturated(s3_base + 1u) && crs_wsum[s3_base + 1u] > 1e-4f) {
+                    const float g_sharp = rgb[f3_base + 1u];
+                    if (ch == 1) {
+                        v_guided = g_sharp;
+                    } else {
+                        const float vc_g = crs_vsum[s3_base + 1u] / crs_wsum[s3_base + 1u];
+                        v_guided = std::max(0.0f, g_sharp + (vc - vc_g));
                     }
                 }
-                const float sig_sh = 3.0f * float(out_scale);
-                detail::sep_gauss_2d_clamped(sh_wg.data(), sm_wg.data(), sub_oh, sub_ow, sig_sh);
-                detail::sep_gauss_2d_clamped(sh_wr.data(), sm_wr.data(), sub_oh, sub_ow, sig_sh);
-                detail::sep_gauss_2d_clamped(sh_wb.data(), sm_wb.data(), sub_oh, sub_ow, sig_sh);
-                detail::sep_gauss_2d_clamped(sh_w.data(), sm_w.data(), sub_oh, sub_ow, sig_sh);
-            } else {
-                for (size_t si = 0; si < n_sub1; ++si) {
-                    if (bound_wsum[si * 3u + 1u] > 0.05f) g_sat_in[si] = 1.0f;
+                const float v_raw = std::lerp(v_guided, vf, w_dir);
+                return std::lerp(cur_v, v_raw, t_att);
+            };
+
+            for (int sy = 0; sy < sub_oh; ++sy) {
+                const size_t gr_off = size_t(sy / g_step) * size_t(gw);
+                for (int sx = 0; sx < sub_ow; ++sx) {
+                    const size_t si = size_t(sy) * size_t(sub_ow) + size_t(sx);
+                    const size_t k = 3u * si;
+                    if (!unsaturated(k) || !unsaturated(k + 1) || !unsaturated(k + 2)) continue;
+                    const size_t f3_s = (size_t(sub_oy0 + sy) * size_t(W_out) + size_t(sub_ox0 + sx)) * 3u;
+                    const float x0 = est_unattenuated_ch(k, f3_s, 0);
+                    const float x1 = est_unattenuated_ch(k, f3_s, 1);
+                    const float x2 = est_unattenuated_ch(k, f3_s, 2);
+                    const float f0 = x0 * inv_sat_ch[0];
+                    const float f1 = x1 * inv_sat_ch[1];
+                    const float f2 = x2 * inv_sat_ch[2];
+                    const float mx = std::max({f0, f1, f2});
+                    if (!(mx >= 0.06f && mx <= 0.94f && std::min({f0, f1, f2}) >= 0.008f)) continue;
+                    const float u0 = x0 * wb_rel[0];
+                    const float u1 = x1 * wb_rel[1];
+                    const float u2 = x2 * wb_rel[2];
+                    const float w = mx * mx * mx;
+                    const float wu0 = w * u0, wu1 = w * u1, wu2 = w * u2;
+                    const float vals[10] = {
+                        w, wu0, wu1, wu2,
+                        wu0 * u0, wu1 * u1, wu2 * u2,
+                        wu0 * u1, wu0 * u2, wu1 * u2
+                    };
+                    const size_t gi = gr_off + size_t(sx / g_step);
+                    for (int m = 0; m < 10; ++m) {
+                        grid_raw[m][gi] += vals[m];
+                        glob[m] += double(vals[m]);
+                    }
                 }
             }
-            detail::sep_gauss_2d_clamped(g_sat_in.data(), g_sat_sm.data(), sub_oh, sub_ow, 0.75f * float(out_scale));
+            for (int gy = 0; gy < gh; ++gy) {
+                const int cell_h = std::min(sub_oh, (gy + 1) * g_step) - gy * g_step;
+                for (int gx = 0; gx < gw; ++gx) {
+                    const int cell_w = std::min(sub_ow, (gx + 1) * g_step) - gx * g_step;
+                    const float inv_area = 1.0f / float(std::max(1, cell_h * cell_w));
+                    const size_t gi = size_t(gy) * size_t(gw) + size_t(gx);
+                    for (int m = 0; m < 10; ++m) grid_raw[m][gi] *= inv_area;
+                }
+            }
+            for (int m = 0; m < 10; ++m) {
+                grid_loc[m].resize(n_grid);
+                grid_reg[m].resize(n_grid);
+                detail::sep_gauss_2d_clamped(grid_raw[m].data(), grid_loc[m].data(), gh, gw, 1.5f);
+                detail::sep_gauss_2d_clamped(grid_raw[m].data(), grid_reg[m].data(), gh, gw, 6.5f);
+                grid_raw[m].clear();
+                grid_raw[m].shrink_to_fit();
+            }
 
-            const float neutral_gr = wb_r / wb_g;
-            const float neutral_gb = wb_b / wb_g;
-            const bool r_has_hr = (wb_r > 1.02f * wb_g);
-            const bool b_has_hr = (wb_b > 1.02f * wb_g);
-
-            for (int oy = out_y0; oy < out_y1; ++oy) {
+            const int rec_oy0 = std::max(out_y0, roi_oy0);
+            const int rec_oy1 = std::min(out_y1, roi_oy1);
+            const float inv_gstep = 1.0f / float(g_step);
+            for (int oy = rec_oy0; oy < rec_oy1; ++oy) {
                 const int sy = oy - sub_oy0;
-                for (int ox = sub_ox0; ox < sub_ox1; ++ox) {
-                    const int sx = ox - sub_ox0;
-                    const size_t si = size_t(sy) * size_t(sub_ow) + size_t(sx);
-                    const float alpha_zone = detail::clamp_f(2.5f * g_sat_sm[si], 0.0f, 1.0f);
+                const int r_roi = sy - roi_sy0;
+                const float gy_f = (float(sy) + 0.5f) * inv_gstep - 0.5f;
+                for (int sx = roi_sx0; sx < roi_sx1; ++sx) {
+                    const int c_roi = sx - roi_sx0;
+                    const size_t ri = size_t(r_roi) * size_t(roi_w) + size_t(c_roi);
+                    const float alpha_zone = detail::clamp_f(2.5f * zone[ri], 0.0f, 1.0f);
                     if (alpha_zone <= 1e-4f) continue;
+                    const int ox = sub_ox0 + sx;
+                    const size_t si = size_t(sy) * size_t(sub_ow) + size_t(sx);
                     const size_t s3 = si * 3u;
                     const size_t f3 = (size_t(oy) * size_t(W_out) + size_t(ox)) * 3u;
 
-                    const float r_cur = rgb[f3 + 0u];
-                    const float g_cur = rgb[f3 + 1u];
-                    const float b_cur = rgb[f3 + 2u];
-
-                    auto eval_ch_dir = [&](size_t ch_off, float cur_v) noexcept -> float {
-                        const float wf = dir_wsum[s3 + ch_off];
-                        const float wc = crs_wsum[s3 + ch_off];
-                        const float vf = (wf > 1e-4f) ? (dir_vsum[s3 + ch_off] / wf) : ((wc > 1e-4f) ? (crs_vsum[s3 + ch_off] / wc) : cur_v);
-                        const float vc = (wc > 1e-4f) ? (crs_vsum[s3 + ch_off] / wc) : vf;
-                        const float beta = detail::clamp_f(wf / 0.35f, 0.0f, 1.0f);
-                        return beta * vf + (1.0f - beta) * vc;
-                    };
-                    const float r_dir = eval_ch_dir(0u, r_cur);
-                    const float b_dir = eval_ch_dir(2u, b_cur);
-                    const float r_new = (1.0f - alpha_zone) * r_cur + alpha_zone * std::max(r_cur, r_dir);
-                    const float b_new = (1.0f - alpha_zone) * b_cur + alpha_zone * std::max(b_cur, b_dir);
-
-                    float g_new = g_cur;
-                    if (allow_wb_headroom_prior) {
-                        const float rho_gr = (sm_w[si] > 1e-5f)
-                            ? detail::clamp_f(sm_wg[si] / std::max(1e-6f, sm_wr[si]), 0.5f * neutral_gr, 2.0f * neutral_gr)
-                            : neutral_gr;
-                        const float rho_gb = (sm_w[si] > 1e-5f)
-                            ? detail::clamp_f(sm_wg[si] / std::max(1e-6f, sm_wb[si]), 0.5f * neutral_gb, 2.0f * neutral_gb)
-                            : neutral_gb;
-
-                        const float sat_flag_g = (bound_wsum[s3 + 1u] > 0.02f)
-                            ? 1.0f : detail::clamp_f((g_cur - 0.90f) / 0.08f, 0.0f, 1.0f);
-                        const float alpha_g = alpha_zone * sat_flag_g;
-                        if (alpha_g > 1e-4f && (r_has_hr || b_has_hr)) {
-                            const bool r_cens = (bound_wsum[s3 + 0u] > 0.05f);
-                            const bool b_cens = (bound_wsum[s3 + 2u] > 0.05f);
-                            const float gr_v = r_has_hr ? (rho_gr * r_new) : 0.0f;
-                            const float gb_v = b_has_hr ? (rho_gb * b_new) : 0.0f;
-                            float g_est = g_cur;
-                            if (r_has_hr && b_has_hr && !r_cens && !b_cens) {
-                                g_est = (wb_r * gr_v + wb_b * gb_v) / (wb_r + wb_b);
-                            } else if (r_has_hr && !r_cens) {
-                                g_est = b_has_hr ? std::max(gr_v, gb_v) : gr_v;
-                            } else if (b_has_hr && !b_cens) {
-                                g_est = r_has_hr ? std::max(gb_v, gr_v) : gb_v;
-                            } else {
-                                g_est = std::max(gr_v, gb_v);
-                            }
-                            g_new = (1.0f - alpha_g) * g_cur + alpha_g * std::max(g_cur, g_est);
-                        }
+                    for (int u = 0; u < 3; ++u) {
+                        const size_t k = s3 + u;
+                        if (unsat_mass[k] <= 1e-4f || crs_wsum[k] <= 1e-4f) continue;
+                        const float v_raw = est_unattenuated_ch(s3, f3, u);
+                        const float v_tgt = (bound_wsum[k] <= 1e-4f) ? v_raw : std::max(rgb[f3 + u], v_raw);
+                        const float v = std::lerp(rgb[f3 + u], v_tgt, alpha_zone);
+                        changed += v != rgb[f3 + u];
+                        rgb[f3 + u] = v;
+                        if (completion_mask) completion_mask[f3 / 3u] |= uint8_t(1u << u);
                     }
-                    if (std::abs(r_new - r_cur) > 1e-7f || std::abs(g_new - g_cur) > 1e-7f || std::abs(b_new - b_cur) > 1e-7f) {
-                        rgb[f3 + 0u] = r_new;
-                        rgb[f3 + 1u] = g_new;
-                        rgb[f3 + 2u] = b_new;
-                        ++changed;
+                    if (glob[0] <= 1e-5) continue;
+                    bool need_cens = false;
+                    for (int c = 0; c < 3; ++c) need_cens |= censored(s3 + c);
+                    if (!need_cens) continue;
+                    const float gx_f = (float(sx) + 0.5f) * inv_gstep - 0.5f;
+                    double loc_m[10], reg_m[10];
+                    for (int m = 0; m < 10; ++m) {
+                        loc_m[m] = double(detail::bilerp_clamped(grid_loc[m].data(), gh, gw, gy_f, gx_f));
+                        reg_m[m] = double(detail::bilerp_clamped(grid_reg[m].data(), gh, gw, gy_f, gx_f));
+                    }
+                    const double s_loc = loc_m[0], s_reg = reg_m[0];
+                    for (int c = 0; c < 3; ++c) {
+                        const float cw = censor_weight(s3 + c);
+                        if (cw <= 1e-3f) continue;
+                        double pred_sum = 0.0, weight_sum = 0.0, ratio_sum = 0.0;
+                        int ratio_count = 0;
+                        for (int u = 0; u < 3; ++u) {
+                            if (!unsaturated(s3 + u)) continue;
+                            double gamma_loc = 0.0, gamma_reg = 0.0;
+                            if (s_loc > 1e-8) {
+                                const double mu_l = loc_m[1 + u] / s_loc;
+                                const double vu_l = loc_m[4 + u] / s_loc - mu_l * mu_l;
+                                gamma_loc = std::clamp(s_loc / 0.02, 0.0, 1.0) * std::clamp(vu_l / 5e-4, 0.0, 1.0);
+                            }
+                            if (s_reg > 1e-8) {
+                                const double mu_r = reg_m[1 + u] / s_reg;
+                                const double vu_r = reg_m[4 + u] / s_reg - mu_r * mu_r;
+                                gamma_reg = std::clamp(s_reg / 0.004, 0.0, 1.0) * std::clamp(vu_r / 4e-4, 0.0, 1.0);
+                            }
+                            auto moment = [&](int m) {
+                                const double g = glob[m] / glob[0];
+                                const double r_val = (gamma_reg > 0.0 && s_reg > 1e-8) ? std::lerp(g, reg_m[m] / s_reg, gamma_reg) : g;
+                                return (gamma_loc > 0.0 && s_loc > 1e-8) ? std::lerp(r_val, loc_m[m] / s_loc, gamma_loc) : r_val;
+                            };
+                            const double mu = moment(1 + u), mc = moment(1 + c);
+                            const double vu = moment(4 + u) - mu * mu;
+                            const double xu = double(rgb[f3 + u]) * double(wb_rel[u]);
+                            if (vu <= 2e-4) {
+                                ratio_sum += std::clamp(mc / std::max(1e-4, mu), 0.25, 4.0) * xu;
+                                ++ratio_count;
+                                continue;
+                            }
+                            const double vc = moment(4 + c) - mc * mc;
+                            const double cov = std::max(0.0, moment(cross[u][c]) - mu * mc);
+                            const double slope = std::min(4.0, cov / (vu + 1e-5));
+                            const double weight = cov * cov / (vu * vc + 1e-8);
+                            pred_sum += weight * (mc + slope * (xu - mu));
+                            weight_sum += weight;
+                        }
+                        if (weight_sum > 0.0 || ratio_count > 0) {
+                            const float pred_u = float(weight_sum > 0.0 ? pred_sum / weight_sum : ratio_sum / ratio_count);
+                            const float pred = pred_u * inv_wb_rel[c];
+                            const float cur_c = rgb[f3 + c];
+                            const float target_c = std::max(bound_vsum[s3 + c], pred);
+                            const float v = std::lerp(cur_c, target_c, cw * alpha_zone);
+                            changed += v != cur_c;
+                            rgb[f3 + c] = v;
+                            if (completion_mask) completion_mask[f3 / 3u] |= uint8_t(1u << c);
+                        }
                     }
                 }
             }
         }
     }
     return changed;
+}
+
+template<class Refine>
+inline void refine_preserving_completion(float* rgb, const std::vector<uint8_t>& mask, Refine&& refine) {
+    std::vector<float> completed;
+    for (size_t i = 0; i < mask.size(); ++i)
+        for (int c = 0; c < 3; ++c)
+            if (mask[i] & (1u << c)) completed.push_back(rgb[3u * i + c]);
+    refine();
+    size_t k = 0;
+    for (size_t i = 0; i < mask.size(); ++i)
+        for (int c = 0; c < 3; ++c)
+            if (mask[i] & (1u << c)) rgb[3u * i + c] = completed[k++];
 }
 
 // Standalone M5-nyquist 1D continuous solver (reused by module verification and tile solver).
@@ -1120,7 +1368,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                             if (v >= thr_min && v >= sp.clip_level[p_row | (cc & 1)] - half_s) {
                                 tile_any_clip_px = true;
                                 ++clip_cnt;
-                                if (bracket_exposures || clip_cnt > 220) {
+                                if (bracket_exposures || clip_cnt > 16) {
                                     tile_clipped = true;
                                     break;
                                 }
@@ -1143,7 +1391,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                 shift_ch[1].push_back({mx, my});
                 shift_ch[0].push_back({mx + double(lca_r * rx_c) + ois_r_dx, my + double(lca_r * ry_c) + ois_r_dy});
                 shift_ch[2].push_back({mx + double(lca_b * rx_c) + ois_b_dx, my + double(lca_b * ry_c) + ois_b_dy});
-                sigma_vf.push_back((n < int(fspecs.size())) ? std::max(1e-5, double(fspecs[n].sigma_read)) : 1e-4);
+                sigma_vf.push_back((n < int(fspecs.size())) ? std::max(1e-8, double(fspecs[n].sigma_read)) : 1e-4);
             }
             if (tile_clipped) continue;
             const int Nv = static_cast<int>(valid_frames.size());
@@ -1259,7 +1507,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                 }
                 mean_sub_var /= double(nv_cap);
                 const double tss_per_f = tss / double(nv_cap);
-                if (tss > 1e-8 && tss_per_f > 6.0 * mean_sub_var && max_sub_var < 0.35 * tss_per_f && (max_sq / tss) <= 0.52) {
+                if (tss > 1e-16 && tss_per_f > 6.0 * mean_sub_var && max_sub_var < 0.35 * tss_per_f && (max_sq / tss) <= 0.52) {
                     double best_f = 0.0;
                     int best_axis = -1;
                     double best_coef[3]{};
@@ -1280,7 +1528,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                             }
                         }
                     }
-                    const double sig0_m51 = (!fspecs.empty()) ? std::max(1e-5, double(fspecs[0].sigma_read)) : 1e-4;
+                    const double sig0_m51 = (!fspecs.empty()) ? std::max(1e-8, double(fspecs[0].sigma_read)) : 1e-4;
                     if (best_axis >= 0 && std::abs(best_coef[1]) > 4.0 * (sig0_m51 / 16.0)) {
                         const double dc_c = use_valid_bsums ? 0.0 : best_coef[0];
                         const double amp_c = best_coef[1];
@@ -1391,9 +1639,9 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
             double blk_mean_e = 0.0, blk_max_e = 0.0;
             for (double e : blk_e16) { blk_mean_e += e; blk_max_e = std::max(blk_max_e, e); }
             blk_mean_e *= (1.0 / 16.0);
-            const double tile_conc = (blk_mean_e > 1e-14) ? (blk_max_e / blk_mean_e) : 99.0;
+            const double tile_conc = (blk_mean_e > 1e-20) ? (blk_max_e / blk_mean_e) : 99.0;
             // Reject point sources (PS01-05) and isolated stars (A10), where energy concentrates >6x in one 8x8 subblock
-            if (blk_mean_e <= 1e-14 || tile_conc > 6.2 || (!need_luma_fft && !need_r_fft && !need_b_fft)) {
+            if (blk_mean_e <= 1e-20 || tile_conc > 6.2 || (!need_luma_fft && !need_r_fft && !need_b_fft)) {
                 if (tile_modified) {
                     for (int r2 = 0; r2 < TILE_2X; ++r2) {
                         const int gy2 = ty0 * 2 + r2;
@@ -1740,7 +1988,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                         double evals[8]{}, evecs[8][8]{};
                         detail::jacobi_sym_eig<8>(D, AtA, evals, evecs);
                         const double e_floor = std::max(0.06 * evals[0], 48.0 * var_proj);
-                        if (evals[0] <= std::max(1e-6, 48.0 * var_proj) || evals[D - 1] <= e_floor) return false;
+                        if (evals[0] <= std::max(1e-14, 48.0 * var_proj) || evals[D - 1] <= e_floor) return false;
                         for (int i = 0; i < 8; ++i) out_u[i] = 0.0;
                         for (int k = 0; k < D; ++k) {
                             double proj = 0.0;
@@ -1750,7 +1998,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                         }
                         double amp_sq = 0.0;
                         for (int i = 0; i < D; ++i) amp_sq += out_u[i] * out_u[i];
-                        if (amp_sq <= 1e-10 || std::sqrt(amp_sq) > 2.4 * rms_in) return false;
+                        if (amp_sq <= 1e-18 || std::sqrt(amp_sq) > 2.4 * rms_in) return false;
                         double rss = 0.0;
                         for (int vi = 0; vi < nv_use; ++vi) {
                             double p0 = 0.0, p1 = 0.0;
@@ -2604,7 +2852,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                         detail::jacobi_sym_eig<8>(Dc, AtA_c, evals, evecs);
                         const double rel_floor = (Nv >= 32) ? (1e-5 * evals[0]) : ((max_iqr_f < 0.12) ? (2.5e-4 * evals[0]) : (0.02 * evals[0]));
                         const double e_floor = std::max(rel_floor, 80.0 * var_proj);
-                        if (evals[0] <= std::max(1e-8, 80.0 * var_proj) || evals[Dc - 1] <= e_floor) return false;
+                        if (evals[0] <= std::max(1e-14, 80.0 * var_proj) || evals[Dc - 1] <= e_floor) return false;
                         for (int i = 0; i < 8; ++i) out_u_tot[i] = 0.0;
                         for (int k = 0; k < Dc; ++k) {
                             double proj = 0.0;
@@ -2615,7 +2863,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                         double amp_sq = 0.0;
                         for (int i = 0; i < Dc; ++i) amp_sq += out_u_tot[i] * out_u_tot[i];
                         const double amp_lim = 2.6 * std::max({rms_wb, rms_hp_raw, raw_g_amp});
-                        if (amp_sq <= 1e-10 || std::sqrt(amp_sq) > amp_lim) return false;
+                        if (amp_sq <= 1e-18 || std::sqrt(amp_sq) > amp_lim) return false;
                         double rss = 0.0;
                         for (int vi = 0; vi < nv_use; ++vi) {
                             double p0 = 0.0, p1 = 0.0;
@@ -3053,10 +3301,15 @@ inline void refine_global_rigid_registration(
     // leaves non-aliased scenes (ER01..07, FI01..06, feathers, rails, etc.) 100% untouched!
     std::vector<float> g1_0, g1_b135(size_t(H1) * size_t(W1)), g1_b600(size_t(H1) * size_t(W1));
     build_quincunx_g1x(0, g1_0);
+    double g1_sq_sum = 0.0;
+    for (float v : g1_0) g1_sq_sum += double(v) * double(v);
+    const double sc_g0 = std::clamp(std::sqrt(g1_sq_sum / double(std::max<size_t>(1u, g1_0.size()))) / 0.18, 1e-6, 1e4);
+    const double sc_g0_sq = sc_g0 * sc_g0;
     detail::sep_gauss_2d_clamped(g1_0.data(), g1_b135.data(), H1, W1, 1.35f);
     detail::sep_gauss_2d_clamped(g1_0.data(), g1_b600.data(), H1, W1, 6.0f);
 
     std::vector<float> hi_sq(size_t(H1) * size_t(W1), 0.0f);
+    const double v_hi_nse = 2.20 * double(sig0_1px) * double(sig0_1px);
     double sum_ehi = 0.0, sum_elo = 0.0;
     for (int r = 0; r < H1; ++r) {
         for (int c = 0; c < W1; ++c) {
@@ -3065,7 +3318,7 @@ inline void refine_global_rigid_registration(
             const float dl = g1_b135[i] - g1_b600[i];
             hi_sq[i] = dh * dh;
             if (r >= 8 && r + 8 < H1 && c >= 8 && c + 8 < W1) {
-                sum_ehi += double(dh) * double(dh);
+                sum_ehi += std::max(0.0, double(dh) * double(dh) - v_hi_nse);
                 sum_elo += double(dl) * double(dl);
             }
         }
@@ -3084,7 +3337,8 @@ inline void refine_global_rigid_registration(
             }
             eh *= (1.0 / 1024.0);
             el *= (1.0 / 1024.0);
-            if (eh > 1e-4) max_tile_rat = std::max(max_tile_rat, eh / std::max(1e-6, el));
+            const double eh_sig = std::max(0.0, eh - v_hi_nse);
+            if (eh_sig > 1e-4 * sc_g0_sq) max_tile_rat = std::max(max_tile_rat, eh_sig / std::max(1e-6 * sc_g0_sq, el));
         }
     }
     const float wb_ch[3] = {std::max(0.25f, cam_wb[0]), 1.0f, std::max(0.25f, cam_wb[2])};
@@ -3200,7 +3454,7 @@ inline void refine_global_rigid_registration(
                 }
                 const double e_nse_rb = double(n_ens) * double(n_ac) * w2_tot * double(sig0_1px) * double(sig0_1px) *
                                         (double(wb_ch[0]) * double(wb_ch[0]) + double(wb_ch[2]) * double(wb_ch[2]));
-                return (n_ac > 0u) && (e_rb_tot > 24.0 * e_nse_rb) && (e_rb_indep > 0.28 * e_rb_tot);
+                return (n_ac > 0u) && (e_rb_tot > 48.0 * e_nse_rb) && (e_rb_indep > 0.28 * e_rb_tot);
             };
             std::array<std::vector<double>, 4> P_ens, P_min, P_max;
             for (int p = 0; p < 4; ++p) {
@@ -3236,8 +3490,10 @@ inline void refine_global_rigid_registration(
         }
     }
 
-    const double glob_rat = sum_ehi / std::max(1e-8, sum_elo);
-    if (glob_rat < 4.5 && max_tile_rat < 120.0 && !has_chroma_carrier) return;
+    const double n_in_px = double(std::max(1, (H1 - 16) * (W1 - 16)));
+    const double mean_ehi = sum_ehi / n_in_px;
+    const double glob_rat = sum_ehi / std::max(1e-6 * sc_g0_sq * n_in_px, sum_elo);
+    if ((mean_ehi <= 2.5e-4 * sc_g0_sq || glob_rat < 4.5) && max_tile_rat < 120.0 && !has_chroma_carrier) return;
 
     // Path A: Cramer-Rao-Verified Unaliased-Background 1x Gauss-Newton
     // (solves localized super-Nyquist gratings/screens with textured border/background such as A09, K03, K04, W03, W04)
@@ -3255,8 +3511,8 @@ inline void refine_global_rigid_registration(
     std::vector<std::pair<int, int>> unal_pts;
     std::vector<float> sm0_1x, gx0_1x, gy0_1x;
     bool unal_bg_ready = false;
-    if (p06_hi < 0.08f * p90_hi && p06_hi < 2.5e-4f) {
-        const float thr_hi = std::max(3.5f * p06_hi, 2.0e-5f);
+    if (p06_hi < 0.08f * p90_hi && p06_hi < float(2.5e-4 * sc_g0_sq)) {
+        const float thr_hi = std::max(3.5f * p06_hi, float(2.0e-5 * sc_g0_sq));
         for (int r = 3; r + 3 < H1; ++r) {
             for (int c = 3; c + 3 < W1; ++c) {
                 if (env_hi[size_t(r) * size_t(W1) + size_t(c)] <= thr_hi) {
@@ -3285,7 +3541,7 @@ inline void refine_global_rigid_registration(
             const double inv_n = 1.0 / double(unal_pts.size());
             jxx *= inv_n; jxy *= inv_n; jyy *= inv_n;
             const double grad_lmin = 0.5 * ((jxx + jyy) - std::hypot(jxx - jyy, 2.0 * jxy));
-            if (grad_lmin >= 1.5e-5) unal_bg_ready = true;
+            if (grad_lmin >= 1.5e-5 * sc_g0_sq) unal_bg_ready = true;
         }
     }
     int PY = 64, PX = 64;
@@ -3344,14 +3600,19 @@ inline void refine_global_rigid_registration(
     if (allow_bril) {
         wy_b.resize(size_t(sub_h));
         wx_b.resize(size_t(sub_w));
+        double wy2_b = 0.0, wx2_b = 0.0;
         for (int r = 0; r < sub_h; ++r) {
             const double s = std::sin(std::numbers::pi_v<double> * (double(r) + 0.5) / double(sub_h));
             wy_b[size_t(r)] = s * s;
+            wy2_b += wy_b[size_t(r)] * wy_b[size_t(r)];
         }
         for (int c = 0; c < sub_w; ++c) {
             const double s = std::sin(std::numbers::pi_v<double> * (double(c) + 0.5) / double(sub_w));
             wx_b[size_t(c)] = s * s;
+            wx2_b += wx_b[size_t(c)] * wx_b[size_t(c)];
         }
+        const double p_nse_bril = std::max(1e-24, wy2_b * wx2_b * double(sig0_1px) * double(sig0_1px) *
+            0.35 * (double(wb_ch[0]) * double(wb_ch[0]) + 2.0 + double(wb_ch[2]) * double(wb_ch[2])));
         build_wb_1x(0, wb0_1x);
         build_padded_fft(wb0_1x, F0_bril);
 
@@ -3400,7 +3661,9 @@ inline void refine_global_rigid_registration(
                 const double disc = std::hypot(Jxx - Jyy, 2.0 * Jxy);
                 const double lam_min = 0.5 * (tr - disc);
                 const double lam_max = 0.5 * (tr + disc);
-                if (kr_m0 >= 0.26 && lam_min >= 0.0015 * lam_max) {
+                (void)lam_min;
+                const double mean_mag0 = raw0_s * (1.0 / 96.0);
+                if (kr_m0 >= 0.26 && lam_max >= 1e-6 * sc_g0 && mean_mag0 * mean_mag0 >= 14.0 * p_nse_bril) {
                     bril_ref_active = true;
                     L10_0.resize(size_t(H1) * size_t(W1));
                     detail::sep_gauss_2d_clamped(wb0_1x.data(), L10_0.data(), H1, W1, 10.5f);
@@ -3485,7 +3748,7 @@ inline void refine_global_rigid_registration(
                 hsq_n[i] = d * d;
             }
             detail::sep_gauss_2d_clamped(hsq_n.data(), env_hi_n.data(), H1, W1, 3.5f);
-            const float thr_hi_sym = std::max(3.5f * p06_hi, 2.0e-5f);
+            const float thr_hi_sym = std::max(3.5f * p06_hi, float(2.0e-5 * sc_g0_sq));
 
             // Evaluate pyramid residual on unaliased pixels AND get median pyramid shift
             std::vector<float> fx_s, fy_s;
@@ -3552,13 +3815,13 @@ inline void refine_global_rigid_registration(
                         if (env_hi_n[size_t(std::lround(wy)) * size_t(W1) + size_t(std::lround(wx))] > thr_hi_sym) continue;
                         const size_t i = size_t(r) * size_t(W1) + size_t(c);
                         const double res = detail::bicubic_clamped(smn_1x.data(), H1, W1, wy, wx) - double(sm0_1x[i]);
-                        const double wt = 1.0 / std::max(1e-4, std::abs(res) + 0.002);
+                        const double wt = 1.0 / std::max(1e-4 * sc_g0, std::abs(res) + 0.002 * sc_g0);
                         const double gx = double(gx0_1x[i]), gy = double(gy0_1x[i]);
                         Jxx += wt * gx * gx; Jxy += wt * gx * gy; Jyy += wt * gy * gy;
                         bx -= wt * gx * res; by -= wt * gy * res;
                     }
                     const double det = Jxx * Jyy - Jxy * Jxy;
-                    if (det <= 1e-16) break;
+                    if (det <= 1e-22 * sc_g0_sq) break;
                     const double ddx = std::clamp((Jyy * bx - Jxy * by) / det, -0.5, 0.5);
                     const double ddy = std::clamp((Jxx * by - Jxy * bx) / det, -0.5, 0.5);
                     dx_f += ddx; dy_f += ddy;
@@ -3580,8 +3843,8 @@ inline void refine_global_rigid_registration(
                     const double mae_u = sum_u / double(res_u.size());
                     const float med_u = pct_vec(res_u, 0.50f);
                     const float p98_u = pct_vec(res_u, 0.98f);
-                    if (p98_u <= std::max({0.009f, 4.5f * sig0_1px, 4.2f * med_u * 1.4826f}) &&
-                        mae_u <= 1.05 * mae_u_pyr + 0.35 * double(sig0_1px) + 2e-4) {
+                    if (p98_u <= std::max({float(0.009 * sc_g0), 4.5f * sig0_1px, 4.2f * med_u * 1.4826f}) &&
+                        mae_u <= 1.05 * mae_u_pyr + 0.35 * double(sig0_1px) + 2e-4 * sc_g0) {
                         std::fill(flows_fx[size_t(n)].begin(), flows_fx[size_t(n)].end(), float(0.5 * dx_f));
                         std::fill(flows_fy[size_t(n)].begin(), flows_fy[size_t(n)].end(), float(0.5 * dy_f));
                         continue;
@@ -3647,7 +3910,13 @@ inline void refine_global_rigid_registration(
                     const double disc = std::hypot(Jxx - Jyy, 2.0 * Jxy);
                     const double lam_min = 0.5 * (tr - disc);
                     const double lam_max = 0.5 * (tr + disc);
-                    if (kr_s >= 0.27 && lam_min >= 0.0015 * lam_max) {
+                    if (kr_s >= 0.27 && lam_max >= 1e-6) {
+                        const bool is_1d_grating = (lam_min < 0.002 * lam_max);
+                        double tvx = (Jxx >= Jyy) ? (Jxx - Jyy + disc) : (2.0 * Jxy);
+                        double tvy = (Jxx >= Jyy) ? (2.0 * Jxy) : (disc - (Jxx - Jyy));
+                        const double tvn = std::max(1e-15, std::hypot(tvx, tvy));
+                        tvx /= tvn; tvy /= tvn;
+                        const double n_px = -tvy, n_py = tvx;
                         const int n_modes = (kr_s >= 0.33) ? 4 : 1;
                         std::array<std::array<double, KB>, 4> qx_m{}, qy_m{};
                         const double pens[4] = {0.0, 0.01, 0.01, 0.02};
@@ -3673,7 +3942,9 @@ inline void refine_global_rigid_registration(
                                     (dx * qx_m[size_t(mi)][size_t(i)] + dy * qy_m[size_t(mi)][size_t(i)]) - phi_a[size_t(i)];
                                 acc += wt_a[size_t(i)] * std::cos(ang);
                             }
-                            return acc - pens[mi];
+                            const double perp_pen = is_1d_grating
+                                ? (5.0e-4 * (dx * n_px + dy * n_py) * (dx * n_px + dy * n_py)) : 0.0;
+                            return acc - pens[mi] - perp_pen;
                         };
 
                         constexpr int G_SIDE = 57; // [-5.6 .. +5.6] step 0.20
@@ -3775,8 +4046,8 @@ inline void refine_global_rigid_registration(
                                     const float med_10 = pct_vec(r10_rig, 0.50f);
                                     const float p98_10 = pct_vec(r10_rig, 0.98f);
                                     const double mae10_pyr = (cnt10_p > 0) ? (sum10_pyr / double(cnt10_p)) : 1e9;
-                                    if (p98_10 <= std::max({0.012f, 1.8f * sig0_1px, 4.8f * med_10 * 1.4826f}) &&
-                                        best_p->e10 <= 1.20 * mae10_pyr + 0.30 * double(sig0_1px) + 0.0012) {
+                                    if (p98_10 <= std::max({float(0.012 * sc_g0), 1.8f * sig0_1px, 4.8f * med_10 * 1.4826f}) &&
+                                        best_p->e10 <= 1.20 * mae10_pyr + 0.30 * double(sig0_1px) + 0.0012 * sc_g0) {
                                         std::fill(flows_fx[size_t(n)].begin(), flows_fx[size_t(n)].end(), float(0.5 * best_p->dx));
                                         std::fill(flows_fy[size_t(n)].begin(), flows_fy[size_t(n)].end(), float(0.5 * best_p->dy));
                                         continue;
@@ -4060,8 +4331,8 @@ inline void refine_global_rigid_registration(
                                     const float p98_5 = pct_vec(r5_rig, 0.98f);
                                     const double mae5_rig = (cnt5_p > 0) ? (sum5_rig / double(cnt5_p)) : 1e9;
                                     const double mae5_pyr = (cnt5_p > 0) ? (sum5_pyr / double(cnt5_p)) : 1e9;
-                                    if (p98_5 <= std::max({0.016f, 2.5f * sig0_1px, 5.2f * med_5 * 1.4826f}) &&
-                                        mae5_rig <= 1.02 * mae5_pyr + 0.20 * double(sig0_1px) + 5e-5) {
+                                    if (p98_5 <= std::max({float(0.016 * sc_g0), 2.5f * sig0_1px, 5.2f * med_5 * 1.4826f}) &&
+                                        mae5_rig <= 1.02 * mae5_pyr + 0.20 * double(sig0_1px) + 5e-5 * sc_g0) {
                                         std::fill(flows_fx[size_t(n)].begin(), flows_fx[size_t(n)].end(), float(fin_dxh));
                                         std::fill(flows_fy[size_t(n)].begin(), flows_fy[size_t(n)].end(), float(fin_dyh));
                                     }

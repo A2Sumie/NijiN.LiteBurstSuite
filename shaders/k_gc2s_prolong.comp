@@ -1,0 +1,217 @@
+#version 450
+float fast_exp_neg(float x) {
+    return exp(-clamp(x, 0.0, 40.0));
+}
+
+float gc2s_psd2x2_quad_inv(float s_rr, float s_rb, float s_bb, float rank_rel,
+                           float ax, float ay, float bx, float by) {
+    float a = max(0.0, s_rr);
+    float c = max(0.0, s_bb);
+    float tr = a + c;
+    if (tr <= 1e-30) return 0.0;
+    float diff = a - c;
+    float disc = sqrt(diff * diff + 4.0 * s_rb * s_rb);
+    float lam1 = 0.5 * (tr + disc);
+    if (lam1 <= 1e-30) return 0.0;
+    float lam2 = max(0.0, 0.5 * (tr - disc));
+    float u1x = 1.0, u1y = 0.0;
+    if (abs(s_rb) > 1e-12 * lam1) {
+        float rx = (a >= c) ? (0.5 * (diff + disc)) : s_rb;
+        float ry = (a >= c) ? s_rb : (0.5 * (-diff + disc));
+        float inv_n = 1.0 / sqrt(rx * rx + ry * ry);
+        u1x = rx * inv_n; u1y = ry * inv_n;
+    } else if (c > a) {
+        u1x = 0.0; u1y = 1.0;
+    }
+    float u2x = -u1y, u2y = u1x;
+    float q = ((u1x * ax + u1y * ay) * (u1x * bx + u1y * by)) / lam1;
+    if (lam2 > rank_rel * lam1) {
+        q += ((u2x * ax + u2y * ay) * (u2x * bx + u2y * by)) / lam2;
+    }
+    return q;
+}
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer B0 { uint p_cells_u32[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { uint p_topo[]; };
+layout(set = 0, binding = 2) readonly buffer B2 { vec4 guide_half[]; };
+layout(set = 0, binding = 3) buffer B3 { uint child_u32[]; };
+layout(set = 0, binding = 4) writeonly buffer B4 { float out_dR[]; };
+layout(set = 0, binding = 5) writeonly buffer B5 { float out_dB[]; };
+
+layout(push_constant) uniform PC {
+    int lv, ch, cw, ph;
+    int pw, Hh, Wh, p_off;
+    int topo_p_off, c_off, n_1x;
+    float heal_dg;
+    float wb_r2_eta, wb_b2_eta, var_g_rel, var_gm_rel;
+    float cov_g_gm_rel, gamma_det, shrink_tau, rank_rel;
+} pc;
+
+vec3 local_c00(int y1, int x1) {
+    float br = 1.0, bb = 1.0, vloc = 0.0;
+    if (pc.Hh <= 1 && pc.Wh <= 1) {
+        vec4 g = guide_half[0];
+        br = g.y; bb = g.z; vloc = max(0.0, g.w);
+    } else {
+        float yh = clamp((float(y1) + 0.5) * 0.5 - 0.5, 0.0, float(max(0, pc.Hh - 1)));
+        float xh = clamp((float(x1) + 0.5) * 0.5 - 0.5, 0.0, float(max(0, pc.Wh - 1)));
+        int r0 = min(int(floor(yh)), max(0, pc.Hh - 2));
+        int r1 = min(r0 + 1, max(0, pc.Hh - 1));
+        int c0 = min(int(floor(xh)), max(0, pc.Wh - 2));
+        int c1 = min(c0 + 1, max(0, pc.Wh - 1));
+        float fy = yh - float(r0), fx = xh - float(c0);
+        vec4 g00 = guide_half[r0 * pc.Wh + c0], g01 = guide_half[r0 * pc.Wh + c1];
+        vec4 g10 = guide_half[r1 * pc.Wh + c0], g11 = guide_half[r1 * pc.Wh + c1];
+        vec4 gm = mix(mix(g00, g01, fx), mix(g10, g11, fx), fy);
+        br = gm.y; bb = gm.z; vloc = max(0.0, gm.w);
+    }
+    float hr0 = br, hr1 = 1.0 - br;
+    float hb0 = bb, hb1 = 1.0 - bb;
+    float c_gg   = vloc * (hr0 * hb0 * pc.var_g_rel + (hr0 * hb1 + hr1 * hb0) * pc.cov_g_gm_rel + hr1 * hb1 * pc.var_gm_rel);
+    float c_rr_g = vloc * (hr0 * hr0 * pc.var_g_rel + 2.0 * hr0 * hr1 * pc.cov_g_gm_rel + hr1 * hr1 * pc.var_gm_rel);
+    float c_bb_g = vloc * (hb0 * hb0 * pc.var_g_rel + 2.0 * hb0 * hb1 * pc.cov_g_gm_rel + hb1 * hb1 * pc.var_gm_rel);
+    return vec3(vloc * pc.wb_r2_eta + c_rr_g, c_gg, vloc * pc.wb_b2_eta + c_bb_g);
+}
+
+bool fetch_open_h(int ry, int x_from, int dir_x, int s_from, out vec2 rb_out, out int s_out) {
+    int x_to = x_from + dir_x;
+    rb_out = vec2(0.0); s_out = -1;
+    if (ry < 0 || ry >= pc.ph || x_to < 0 || x_to >= pc.pw) return false;
+    uint mask4 = (dir_x > 0) ? ((p_topo[pc.topo_p_off + ry * pc.pw + x_from] >> 16) & 0xFu)
+                             : ((p_topo[pc.topo_p_off + ry * pc.pw + x_to]   >> 16) & 0xFu);
+    int b = 4 * (pc.p_off + ry * pc.pw + x_to);
+    vec2 nrb[2] = vec2[2](unpackHalf2x16(p_cells_u32[b + 0]), unpackHalf2x16(p_cells_u32[b + 2]));
+    float nw[2] = float[2](unpackHalf2x16(p_cells_u32[b + 1]).x, unpackHalf2x16(p_cells_u32[b + 3]).x);
+    float sw = 0.0; vec2 srb = vec2(0.0);
+    int best_s = -1; float best_w = -1.0;
+    for (int ns = 0; ns < 2; ++ns) {
+        if (nw[ns] <= 0.0) continue;
+        uint bit = (dir_x > 0) ? (1u << uint(s_from * 2 + ns)) : (1u << uint(ns * 2 + s_from));
+        if ((mask4 & bit) != 0u) {
+            sw += nw[ns]; srb += nw[ns] * nrb[ns];
+            if (nw[ns] > best_w) { best_w = nw[ns]; best_s = ns; }
+        }
+    }
+    if (sw <= 0.0) return false;
+    rb_out = srb / sw; s_out = best_s;
+    return true;
+}
+
+bool fetch_open_v(int y_from, int cx_p, int dir_y, int s_from, out vec2 rb_out, out int s_out) {
+    int y_to = y_from + dir_y;
+    rb_out = vec2(0.0); s_out = -1;
+    if (cx_p < 0 || cx_p >= pc.pw || y_to < 0 || y_to >= pc.ph) return false;
+    uint mask4 = (dir_y > 0) ? ((p_topo[pc.topo_p_off + y_from * pc.pw + cx_p] >> 20) & 0xFu)
+                             : ((p_topo[pc.topo_p_off + y_to   * pc.pw + cx_p] >> 20) & 0xFu);
+    int b = 4 * (pc.p_off + y_to * pc.pw + cx_p);
+    vec2 nrb[2] = vec2[2](unpackHalf2x16(p_cells_u32[b + 0]), unpackHalf2x16(p_cells_u32[b + 2]));
+    float nw[2] = float[2](unpackHalf2x16(p_cells_u32[b + 1]).x, unpackHalf2x16(p_cells_u32[b + 3]).x);
+    float sw = 0.0; vec2 srb = vec2(0.0);
+    int best_s = -1; float best_w = -1.0;
+    for (int ns = 0; ns < 2; ++ns) {
+        if (nw[ns] <= 0.0) continue;
+        uint bit = (dir_y > 0) ? (1u << uint(s_from * 2 + ns)) : (1u << uint(ns * 2 + s_from));
+        if ((mask4 & bit) != 0u) {
+            sw += nw[ns]; srb += nw[ns] * nrb[ns];
+            if (nw[ns] > best_w) { best_w = nw[ns]; best_s = ns; }
+        }
+    }
+    if (sw <= 0.0) return false;
+    rb_out = srb / sw; s_out = best_s;
+    return true;
+}
+
+vec2 prolong_slot(int cy, int cx, int ps) {
+    int py = cy >> 1, px = cx >> 1;
+    int pb = 4 * (pc.p_off + py * pc.pw + px);
+    vec2 prb = unpackHalf2x16(p_cells_u32[pb + 2 * ps]);
+    vec2 acc = 0.5625 * prb;
+    int sx = ((cx & 1) != 0) ? 1 : -1;
+    int sy = ((cy & 1) != 0) ? 1 : -1;
+    vec2 hrb, vrb, drb;
+    int hs, vs, ds;
+    bool ok_h = fetch_open_h(py, px, sx, ps, hrb, hs);
+    bool ok_v = fetch_open_v(py, px, sy, ps, vrb, vs);
+    acc += 0.1875 * (ok_h ? hrb : prb);
+    acc += 0.1875 * (ok_v ? vrb : prb);
+    bool ok_d = false;
+    if (ok_h && hs >= 0) ok_d = fetch_open_v(py, px + sx, sy, hs, drb, ds);
+    if (!ok_d && ok_v && vs >= 0) ok_d = fetch_open_h(py + sy, px, sx, vs, drb, ds);
+    acc += 0.0625 * (ok_d ? drb : prb);
+    return acc;
+}
+
+void main() {
+    int cx = int(gl_GlobalInvocationID.x);
+    int cy = int(gl_GlobalInvocationID.y);
+    if (cx >= pc.cw || cy >= pc.ch) return;
+    int py = cy >> 1, px = cx >> 1;
+    int q = ((cy & 1) * 2) + (cx & 1);
+    uint tp = p_topo[pc.topo_p_off + py * pc.pw + px];
+    int ci = cy * pc.cw + cx;
+
+    int H1_est = max(1, pc.Hh * 2), W1_est = max(1, pc.Wh * 2);
+    int y1_rep = min(H1_est - 1, cy << (pc.lv - 1));
+    int x1_rep = min(W1_est - 1, cx << (pc.lv - 1));
+    vec3 c00 = local_c00(y1_rep, x1_rep);
+
+    if (pc.lv == 1) {
+        vec2 frb = unpackHalf2x16(child_u32[pc.n_1x + ci]);
+        uint code = (tp >> uint(4 * q)) & 3u;
+        vec2 orb = frb;
+        bool use_bg_slot0 = false;
+        if (pc.heal_dg >= 0 && code == 2u) {
+            int pb = 4 * (pc.p_off + py * pc.pw + px);
+            vec2 pwg0 = unpackHalf2x16(p_cells_u32[pb + 1]);
+            vec2 pwg1 = unpackHalf2x16(p_cells_u32[pb + 3]);
+            if (pwg1.y < 0.80 && pwg1.x <= 0.50 && abs(pwg1.y - pwg0.y) <= pc.heal_dg) {
+                    int tbase = pc.topo_p_off + py * pc.pw + px;
+                    bool open_e = (px + 1 < pc.pw) && (((tp >> 16) & 0xCu) != 0u);
+                    bool open_w = (px > 0) && (((p_topo[tbase - 1] >> 16) & 0xAu) != 0u);
+                    bool open_s = (py + 1 < pc.ph) && (((tp >> 20) & 0xCu) != 0u);
+                    bool open_n = (py > 0) && (((p_topo[tbase - pc.pw] >> 20) & 0xAu) != 0u);
+                    use_bg_slot0 = !(open_e || open_w || open_s || open_n);
+            }
+        }
+        if (code == 1u || code == 2u || use_bg_slot0) {
+            int ps = use_bg_slot0 ? 0 : int(code - 1u);
+            float tau_eff = use_bg_slot0 ? 6.0 : pc.shrink_tau;
+            vec2 prb = prolong_slot(cy, cx, ps);
+            vec2 det = frb - prb;
+            vec3 cd = pc.gamma_det * c00;
+            float q_amp = (cd.x + cd.z > 1e-30)
+                ? sqrt(max(0.0, gc2s_psd2x2_quad_inv(cd.x, cd.y, cd.z, pc.rank_rel, det.x, det.y, det.x, det.y)))
+                : 1e30;
+            float gain = (q_amp > tau_eff) ? (1.0 - tau_eff / q_amp) : 0.0;
+            orb = prb + gain * det;
+        }
+        out_dR[ci] = orb.x;
+        out_dB[ci] = orb.y;
+        return;
+    }
+
+    int cb = 4 * (pc.c_off + ci);
+    vec2 crb[2] = vec2[2](unpackHalf2x16(child_u32[cb + 0]), unpackHalf2x16(child_u32[cb + 2]));
+    vec2 cwg[2] = vec2[2](unpackHalf2x16(child_u32[cb + 1]), unpackHalf2x16(child_u32[cb + 3]));
+    for (int s = 0; s < 2; ++s) {
+        if (cwg[s].x <= 0.0) continue;
+        uint code = (tp >> uint(2 * (2 * q + s))) & 3u;
+        bool heal_c3 = pc.heal_dg >= 0 && code == 3u && cwg[s].y < 0.80;
+        if (heal_c3) heal_c3 = abs(cwg[s].y - unpackHalf2x16(p_cells_u32[4*(pc.p_off + py*pc.pw + px) + 1]).y) <= pc.heal_dg;
+        if (code == 1u || code == 2u || heal_c3) {
+            int ps = heal_c3 ? 0 : int(code - 1u);
+            float tau_eff = heal_c3 ? (1.35 * pc.shrink_tau) : pc.shrink_tau;
+            vec2 prb = prolong_slot(cy, cx, ps);
+            vec2 det = crb[s] - prb;
+            vec3 cd = (pc.gamma_det / max(0.125, cwg[s].x)) * c00;
+            float q_amp = (cd.x + cd.z > 1e-30)
+                ? sqrt(max(0.0, gc2s_psd2x2_quad_inv(cd.x, cd.y, cd.z, pc.rank_rel, det.x, det.y, det.x, det.y)))
+                : 1e30;
+            float gain = (q_amp > tau_eff) ? (1.0 - tau_eff / q_amp) : 0.0;
+            crb[s] = prb + gain * det;
+        }
+    }
+    child_u32[cb + 0] = packHalf2x16(crb[0]);
+    child_u32[cb + 2] = packHalf2x16(crb[1]);
+}

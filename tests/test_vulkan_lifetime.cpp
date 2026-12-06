@@ -662,11 +662,32 @@ static void test_other_vulkan_entry_points() {
 }
 
 static void test_oom_unwind_exhaustively() {
-    // Sweep every GpuBuf allocation point in V3 Stage 4/5 (including all 3 inner blocks)
+    // Sweep every GpuBuf allocation point in V3 Stage 4/5 (both default GC2S L=5 with arena reuse and L=3)
+    uint64_t v3_gc2s_succeeded_at = 0;
+    for (uint64_t fail_idx = 1; fail_idx <= 128; ++fail_idx) {
+        Stage45Fixture f(128, 128, 3);
+        f.j.math_v3_unified = true;
+        f.j.chroma_pyr_levels = 5;
+        f.j.is_1x_mode = false;
+        f.j.defer_optical_psf = false;
+        f.j.psf_iters = 2;
+        mock_vk::st().reset_counters(fail_idx, 0);
+        const bool ok = heraw_gpu::run_stage45_gpu(f.j);
+        require_clean("v3_gc2s_oom_unwind");
+        if (ok) {
+            v3_gc2s_succeeded_at = fail_idx;
+            break;
+        }
+    }
+    if (v3_gc2s_succeeded_at < 20) {
+        throw std::runtime_error("Expected V3 GC2S OOM sweep to exercise inner-block allocations");
+    }
+
     uint64_t v3_succeeded_at = 0;
     for (uint64_t fail_idx = 1; fail_idx <= 128; ++fail_idx) {
         Stage45Fixture f(128, 128, 3);
         f.j.math_v3_unified = true;
+        f.j.chroma_pyr_levels = 3;
         f.j.is_1x_mode = false;
         f.j.defer_optical_psf = false;
         f.j.psf_iters = 2;

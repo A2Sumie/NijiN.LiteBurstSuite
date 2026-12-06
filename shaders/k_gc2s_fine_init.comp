@@ -1,0 +1,171 @@
+#version 450
+float fast_exp_neg(float x) {
+    return exp(-clamp(x, 0.0, 40.0));
+}
+
+float gc2s_psd2x2_quad_inv(float s_rr, float s_rb, float s_bb, float rank_rel,
+                           float ax, float ay, float bx, float by) {
+    float a = max(0.0, s_rr);
+    float c = max(0.0, s_bb);
+    float tr = a + c;
+    if (tr <= 1e-30) return 0.0;
+    float diff = a - c;
+    float disc = sqrt(diff * diff + 4.0 * s_rb * s_rb);
+    float lam1 = 0.5 * (tr + disc);
+    if (lam1 <= 1e-30) return 0.0;
+    float lam2 = max(0.0, 0.5 * (tr - disc));
+    float u1x = 1.0, u1y = 0.0;
+    if (abs(s_rb) > 1e-12 * lam1) {
+        float rx = (a >= c) ? (0.5 * (diff + disc)) : s_rb;
+        float ry = (a >= c) ? s_rb : (0.5 * (-diff + disc));
+        float inv_n = 1.0 / sqrt(rx * rx + ry * ry);
+        u1x = rx * inv_n; u1y = ry * inv_n;
+    } else if (c > a) {
+        u1x = 0.0; u1y = 1.0;
+    }
+    float u2x = -u1y, u2y = u1x;
+    float q = ((u1x * ax + u1y * ay) * (u1x * bx + u1y * by)) / lam1;
+    if (lam2 > rank_rel * lam1) {
+        q += ((u2x * ax + u2y * ay) * (u2x * bx + u2y * by)) / lam2;
+    }
+    return q;
+}
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer B0 { uint dR_pilA[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { uint dB_pilB[]; };
+layout(set = 0, binding = 2) readonly buffer B2 { float g0_1x[]; };
+layout(set = 0, binding = 3) readonly buffer B3 { vec4 guide_half[]; };
+layout(set = 0, binding = 4) writeonly buffer B4 { uint gc_fine_out[]; };
+
+layout(push_constant) uniform PC {
+    int H1, W1, Hh, Wh;
+    float wb_r2_eta, wb_b2_eta, var_g_rel, var_gm_rel;
+    float cov_g_gm_rel, sqrt_fa_fb, tau_luma_hard, lum_barrier_inv2s2;
+    float sdelta_scale, hub1, hub2, rank_rel;
+} pc;
+
+vec3 local_c00(int y1, int x1) {
+    float br = 1.0, bb = 1.0, vloc = 0.0;
+    if (pc.Hh <= 1 && pc.Wh <= 1) {
+        vec4 g = guide_half[0];
+        br = g.y; bb = g.z; vloc = max(0.0, g.w);
+    } else {
+        float yh = clamp((float(y1) + 0.5) * 0.5 - 0.5, 0.0, float(max(0, pc.Hh - 1)));
+        float xh = clamp((float(x1) + 0.5) * 0.5 - 0.5, 0.0, float(max(0, pc.Wh - 1)));
+        int r0 = min(int(floor(yh)), max(0, pc.Hh - 2));
+        int r1 = min(r0 + 1, max(0, pc.Hh - 1));
+        int c0 = min(int(floor(xh)), max(0, pc.Wh - 2));
+        int c1 = min(c0 + 1, max(0, pc.Wh - 1));
+        float fy = yh - float(r0), fx = xh - float(c0);
+        vec4 g00 = guide_half[r0 * pc.Wh + c0], g01 = guide_half[r0 * pc.Wh + c1];
+        vec4 g10 = guide_half[r1 * pc.Wh + c0], g11 = guide_half[r1 * pc.Wh + c1];
+        vec4 gm = mix(mix(g00, g01, fx), mix(g10, g11, fx), fy);
+        br = gm.y; bb = gm.z; vloc = max(0.0, gm.w);
+    }
+    float hr0 = br, hr1 = 1.0 - br;
+    float hb0 = bb, hb1 = 1.0 - bb;
+    float c_gg   = vloc * (hr0 * hb0 * pc.var_g_rel + (hr0 * hb1 + hr1 * hb0) * pc.cov_g_gm_rel + hr1 * hb1 * pc.var_gm_rel);
+    float c_rr_g = vloc * (hr0 * hr0 * pc.var_g_rel + 2.0 * hr0 * hr1 * pc.cov_g_gm_rel + hr1 * hr1 * pc.var_gm_rel);
+    float c_bb_g = vloc * (hb0 * hb0 * pc.var_g_rel + 2.0 * hb0 * hb1 * pc.cov_g_gm_rel + hb1 * hb1 * pc.var_gm_rel);
+    return vec3(vloc * pc.wb_r2_eta + c_rr_g, c_gg, vloc * pc.wb_b2_eta + c_bb_g);
+}
+
+float eval_face(int y0, int x0, int y1, int x1, int n_1x) {
+    int i0 = y0 * pc.W1 + x0, i1 = y1 * pc.W1 + x1;
+    float dg = g0_1x[i0] - g0_1x[i1];
+    if (abs(dg) >= pc.tau_luma_hard) return 0.0;
+    vec2 krb = unpackHalf2x16(floatBitsToUint(pc.hub1));
+    vec3 c0 = local_c00(y0, x0);
+    vec3 c1 = local_c00(y1, x1);
+    vec3 sd = pc.sdelta_scale * 0.5 * (c0 + c1);
+    float dr0 = uintBitsToFloat(dR_pilA[i0]), dr1 = uintBitsToFloat(dR_pilA[i1]);
+    float db0 = uintBitsToFloat(dB_pilB[i0]), db1 = uintBitsToFloat(dB_pilB[i1]);
+    if (sd.x + sd.z <= 1e-30) {
+        float dr = (dr0 - dr1) - krb.x * dg, db = (db0 - db1) - krb.y * dg;
+        return (dr * dr + db * db <= 1e-24) ? 1.0 : 0.0;
+    }
+    float wg = exp(-dg * dg * pc.lum_barrier_inv2s2);
+    if (pc.sqrt_fa_fb > 0.0) {
+        uint ua0 = dR_pilA[n_1x + i0], ub0 = dB_pilB[n_1x + i0];
+        uint ua1 = dR_pilA[n_1x + i1], ub1 = dB_pilB[n_1x + i1];
+        bool ok_2f = ((ua0 & 0x7C00u) != 0x7C00u) && (((ua0 >> 16) & 0x7C00u) != 0x7C00u) &&
+                     ((ub0 & 0x7C00u) != 0x7C00u) && (((ub0 >> 16) & 0x7C00u) != 0x7C00u) &&
+                     ((ua1 & 0x7C00u) != 0x7C00u) && (((ua1 >> 16) & 0x7C00u) != 0x7C00u) &&
+                     ((ub1 & 0x7C00u) != 0x7C00u) && (((ub1 >> 16) & 0x7C00u) != 0x7C00u);
+        if (ok_2f) {
+            vec2 pa0 = unpackHalf2x16(ua0), pb0 = unpackHalf2x16(ub0);
+            vec2 pa1 = unpackHalf2x16(ua1), pb1 = unpackHalf2x16(ub1);
+            vec2 da = (pa0 - pa1) - krb * dg, dbv = (pb0 - pb1) - krb * dg;
+            float T = pc.sqrt_fa_fb * gc2s_psd2x2_quad_inv(sd.x, sd.y, sd.z, pc.rank_rel, da.x, da.y, dbv.x, dbv.y);
+            if (T >= 4.6051702) return 0.0;
+            float ts = clamp((T - 1.5) * (1.0 / (4.6051702 - 1.5)), 0.0, 1.0);
+            return (1.0 - ts * ts * (3.0 - 2.0 * ts)) * wg;
+        }
+    }
+    float dr = (dr0 - dr1) - krb.x * dg, db = (db0 - db1) - krb.y * dg;
+    float q = 0.5 * gc2s_psd2x2_quad_inv(sd.x, sd.y, sd.z, pc.rank_rel, dr, db, dr, db);
+    if (q >= 5.2983174) return 0.0;
+    float ts = clamp((q - 1.8) * (1.0 / (5.2983174 - 1.8)), 0.0, 1.0);
+    return (1.0 - ts * ts * (3.0 - 2.0 * ts)) * wg;
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.W1 || y >= pc.H1) return;
+    int n_1x = pc.H1 * pc.W1;
+    int i = y * pc.W1 + x;
+    vec2 krb = unpackHalf2x16(floatBitsToUint(pc.hub1));
+
+    float ce   = (x + 1 < pc.W1) ? eval_face(y, x, y, x + 1, n_1x) : 0.0;
+    float cs   = (y + 1 < pc.H1) ? eval_face(y, x, y + 1, x, n_1x) : 0.0;
+    float cw_f = (x - 1 >= 0)    ? eval_face(y, x - 1, y, x, n_1x) : 0.0;
+    float cn   = (y - 1 >= 0)    ? eval_face(y - 1, x, y, x, n_1x) : 0.0;
+    gc_fine_out[i] = packHalf2x16(vec2(ce, cs));
+
+    vec3 c0 = local_c00(y, x);
+    vec3 sd = pc.sdelta_scale * c0;
+    float gi = g0_1x[i];
+    float dr0 = uintBitsToFloat(dR_pilA[i]) - krb.x * gi, db0 = uintBitsToFloat(dB_pilB[i]) - krb.y * gi;
+    float acc_w = 0.20, acc_r = 0.20 * dr0, acc_b = 0.20 * db0;
+
+    if (sd.x + sd.z > 1e-30) {
+        int nys[8] = int[8](y, y, y + 1, y - 1, y - 1, y - 1, y + 1, y + 1);
+        int nxs[8] = int[8](x + 1, x - 1, x, x, x - 1, x + 1, x - 1, x + 1);
+        float kws[8] = float[8](0.125 * ce, 0.125 * cw_f, 0.125 * cs, 0.125 * cn, 0.0, 0.0, 0.0, 0.0);
+        if (y - 1 >= 0 && x - 1 >= 0) {
+            float p1 = min(cw_f, eval_face(y - 1, x - 1, y, x - 1, n_1x));
+            float p2 = min(cn,   eval_face(y - 1, x - 1, y - 1, x, n_1x));
+            kws[4] = 0.075 * max(p1, p2);
+        }
+        if (y - 1 >= 0 && x + 1 < pc.W1) {
+            float p1 = min(ce, eval_face(y - 1, x + 1, y, x + 1, n_1x));
+            float p2 = min(cn, eval_face(y - 1, x, y - 1, x + 1, n_1x));
+            kws[5] = 0.075 * max(p1, p2);
+        }
+        if (y + 1 < pc.H1 && x - 1 >= 0) {
+            float p1 = min(cw_f, eval_face(y, x - 1, y + 1, x - 1, n_1x));
+            float p2 = min(cs,   eval_face(y + 1, x - 1, y + 1, x, n_1x));
+            kws[6] = 0.075 * max(p1, p2);
+        }
+        if (y + 1 < pc.H1 && x + 1 < pc.W1) {
+            float p1 = min(ce, eval_face(y, x + 1, y + 1, x + 1, n_1x));
+            float p2 = min(cs, eval_face(y + 1, x, y + 1, x + 1, n_1x));
+            kws[7] = 0.075 * max(p1, p2);
+        }
+        for (int k = 0; k < 8; ++k) {
+            if (kws[k] <= 0.0 || nys[k] < 0 || nys[k] >= pc.H1 || nxs[k] < 0 || nxs[k] >= pc.W1) continue;
+            int ni = nys[k] * pc.W1 + nxs[k];
+            float gn = g0_1x[ni];
+            float r_n = uintBitsToFloat(dR_pilA[ni]) - krb.x * gn, b_n = uintBitsToFloat(dB_pilB[ni]) - krb.y * gn;
+            float dr = r_n - dr0, db = b_n - db0;
+            float m2 = max(0.0, gc2s_psd2x2_quad_inv(sd.x, sd.y, sd.z, pc.rank_rel, dr, db, dr, db));
+            float hub = (m2 > pc.hub2 * pc.hub2) ? (pc.hub2 / sqrt(m2)) : 1.0;
+            float wn = kws[k] * hub;
+            acc_w += wn; acc_r += wn * r_n; acc_b += wn * b_n;
+        }
+    }
+    float iw = 1.0 / max(1e-20, acc_w);
+    gc_fine_out[n_1x + i] = packHalf2x16(vec2(acc_r * iw, acc_b * iw));
+}

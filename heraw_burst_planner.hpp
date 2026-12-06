@@ -56,13 +56,14 @@ struct PlanDepthGate {
 };
 
 enum SuitFlag : uint32_t {
-    SUIT_OK               = 0,
-    SUIT_DARK             = 1u << 0,
-    SUIT_DIM_MISMATCH     = 1u << 1,
-    SUIT_EXPOSURE_OUTLIER = 1u << 2,
-    SUIT_MOTION_BLUR      = 1u << 3,
-    SUIT_MOTION_TOO_LARGE = 1u << 4,
-    SUIT_PHASE_REDUNDANT  = 1u << 5
+    SUIT_OK                 = 0,
+    SUIT_DARK               = 1u << 0,
+    SUIT_DIM_MISMATCH       = 1u << 1,
+    SUIT_EXPOSURE_OUTLIER   = 1u << 2,
+    SUIT_MOTION_BLUR        = 1u << 3,
+    SUIT_MOTION_TOO_LARGE   = 1u << 4,
+    SUIT_PHASE_REDUNDANT    = 1u << 5,
+    SUIT_DUPLICATE_EXPOSURE = 1u << 6
 };
 
 enum class MotionRegime {
@@ -114,6 +115,9 @@ struct FrameDiag {
     bool is_crown = false;
     bool shutter_shock = false;
     float clipped_fraction = 0.0f;
+    uint8_t has_dup_probe = 0;
+    uint64_t raw_fnv64 = 0;
+    std::array<float, 64> dup_cal_probe{};
 };
 
 struct ScenePrescription {
@@ -460,7 +464,17 @@ static std::vector<RawHeaderInfo> scan_raw_headers_fast(
                         hi.aperture = io->aperture;
                         hi.focal_len = io->focal_len;
                     }
-                    heraw_io::read_raw_quick_exif(hi.path, hi.subsec_ms, hi.focus_distance_m, &hi.serial);
+                    float q_iso = 0.0f;
+                    heraw_io::read_raw_quick_exif(hi.path, hi.subsec_ms, hi.focus_distance_m, &hi.serial, &q_iso);
+                    if ((hi.iso <= 0.0f || hi.iso >= 65535.0f) && q_iso > 0.0f) hi.iso = q_iso;
+                    if (hi.shutter <= 0.0f || hi.iso <= 0.0f || hi.iso >= 65535.0f) {
+                        heraw_io::TiffStripBandReader st_exp;
+                        if (st_exp.open_probe(hi.path)) {
+                            if (hi.shutter <= 0.0f && st_exp.ifd_shutter_s > 0.0f) hi.shutter = st_exp.ifd_shutter_s;
+                            if (hi.aperture <= 0.0f && st_exp.ifd_aperture > 0.0f) hi.aperture = st_exp.ifd_aperture;
+                            if ((hi.iso <= 0.0f || hi.iso >= 65535.0f) && st_exp.ifd_iso > 0.0f) hi.iso = st_exp.ifd_iso;
+                        }
+                    }
                 }
                 dyn.p_close(dlr);
                 continue;
@@ -486,7 +500,17 @@ static std::vector<RawHeaderInfo> scan_raw_headers_fast(
             hi.shutter = lr->imgdata.other.shutter;
             hi.aperture = lr->imgdata.other.aperture;
             hi.focal_len = lr->imgdata.other.focal_len;
-            heraw_io::read_raw_quick_exif(hi.path, hi.subsec_ms, hi.focus_distance_m, &hi.serial);
+            float q_iso = 0.0f;
+            heraw_io::read_raw_quick_exif(hi.path, hi.subsec_ms, hi.focus_distance_m, &hi.serial, &q_iso);
+            if ((hi.iso <= 0.0f || hi.iso >= 65535.0f) && q_iso > 0.0f) hi.iso = q_iso;
+            if (hi.shutter <= 0.0f || hi.iso <= 0.0f || hi.iso >= 65535.0f) {
+                heraw_io::TiffStripBandReader st_exp;
+                if (st_exp.open_probe(hi.path)) {
+                    if (hi.shutter <= 0.0f && st_exp.ifd_shutter_s > 0.0f) hi.shutter = st_exp.ifd_shutter_s;
+                    if (hi.aperture <= 0.0f && st_exp.ifd_aperture > 0.0f) hi.aperture = st_exp.ifd_aperture;
+                    if ((hi.iso <= 0.0f || hi.iso >= 65535.0f) && st_exp.ifd_iso > 0.0f) hi.iso = st_exp.ifd_iso;
+                }
+            }
             if (hi.serial.empty() && lr->imgdata.shootinginfo.BodySerial[0]) {
                 std::string bs = lr->imgdata.shootinginfo.BodySerial;
                 while (!bs.empty() && (bs.back() == ' ' || bs.back() == '\0')) bs.pop_back();
@@ -643,9 +667,10 @@ static inline std::string flags_to_string(uint32_t fl) {
     auto add = [&](const char* k) { if (!s.empty()) s += "|"; s += k; };
     if (fl & SUIT_DIM_MISMATCH)     add("DIM_MISMATCH");
     if (fl & SUIT_EXPOSURE_OUTLIER) add("EXPOSURE_OUTLIER");
-    if (fl & SUIT_MOTION_TOO_LARGE) add("MOTION_TOO_LARGE");
-    if (fl & SUIT_MOTION_BLUR)      add("MOTION_BLUR");
-    if (fl & SUIT_PHASE_REDUNDANT)  add("PHASE_REDUNDANT");
+    if (fl & SUIT_MOTION_TOO_LARGE)   add("MOTION_TOO_LARGE");
+    if (fl & SUIT_MOTION_BLUR)        add("MOTION_BLUR");
+    if (fl & SUIT_PHASE_REDUNDANT)    add("PHASE_REDUNDANT");
+    if (fl & SUIT_DUPLICATE_EXPOSURE) add("DUPLICATE_EXPOSURE");
     return s.empty() ? "OK" : s;
 }
 
@@ -674,94 +699,22 @@ struct FastThumb {
     int sat_count = 0;
     bool is_dark_frame = false;
     std::vector<float> img;
+    std::vector<float> grad_1x_sq;
+    std::vector<float> hh_1x_sq;
     std::vector<uint8_t> sat_mask;
+    std::vector<uint8_t> raw_sat8;
     std::vector<ThumbStar> stars_1x;
 };
 
-template <typename UFrame>
-static FastThumb build_fast_thumb(const UFrame& uf) {
-    FastThumb t;
-    t.orig_H = uf.H;
-    t.orig_W = uf.W;
-    t.H = std::max(1, uf.H / 8);
-    t.W = std::max(1, uf.W / 8);
-    t.img.resize((size_t)t.H * t.W, 0.0f);
-    float b_g = 0.0f;
-    int bg_cnt = 0;
-    for (int py = 0; py < 6; ++py) {
-        for (int px = 0; px < 6; ++px) {
-            if (uf.cfa6x6[py][px] == 1) { b_g += uf.black_6x6[py][px]; ++bg_cnt; }
-        }
-    }
-    b_g = (bg_cnt > 0) ? (b_g / (float)bg_cnt) : (0.5f * (uf.black_c[1] + uf.black_c[2]));
-    float inv_s = 1.0f / std::max(1.0f, uf.white - b_g);
-
-    // Build 1/4-scale (4x4 1x pixels = 2x2 Green sub-blocks; supports both 2x2 Bayer & 6x6 X-Trans!)
-    const int Hq = std::max(1, uf.H / 4), Wq = std::max(1, uf.W / 4);
-    std::vector<float> gq((size_t)Hq * Wq, 0.0f), gtrim((size_t)Hq * Wq, 0.0f);
-    std::vector<float> samp;
-    samp.reserve((size_t)(Hq / 4 + 1) * (Wq / 4 + 1));
-
-    if (!uf.is_xtrans &&
-        ((uf.cfa6x6[0][0] == 1) != (uf.cfa6x6[0][1] == 1)) &&
-        ((uf.cfa6x6[1][0] == 1) != (uf.cfa6x6[1][1] == 1))) {
-        const int g0_dx = (uf.cfa6x6[0][1] == 1) ? 1 : 0;
-        const int g1_dx = 1 - g0_dx;
-        const float b_sum = uf.black_6x6[0][g0_dx] + uf.black_6x6[1][g1_dx];
-        const float half_inv = 0.5f * inv_s;
-        for (int r = 0; r < Hq; ++r) {
-            const uint16_t* r0_top = uf.bayer.data() + (size_t)(4 * r) * uf.W;
-            const uint16_t* r1_top = r0_top + uf.W;
-            const uint16_t* r0_bot = r0_top + (size_t)2 * uf.W;
-            const uint16_t* r1_bot = r0_bot + uf.W;
-            for (int c = 0; c < Wq; ++c) {
-                const int cx = 4 * c;
-                const float g0 = ((float)r0_top[cx + g0_dx] + (float)r1_top[cx + g1_dx] - b_sum) * half_inv;
-                const float g1 = ((float)r0_top[cx + 2 + g0_dx] + (float)r1_top[cx + 2 + g1_dx] - b_sum) * half_inv;
-                const float g2 = ((float)r0_bot[cx + g0_dx] + (float)r1_bot[cx + g1_dx] - b_sum) * half_inv;
-                const float g3 = ((float)r0_bot[cx + 2 + g0_dx] + (float)r1_bot[cx + 2 + g1_dx] - b_sum) * half_inv;
-                const float sum4 = (g0 + g1) + (g2 + g3);
-                const float lo = std::min(std::min(g0, g1), std::min(g2, g3));
-                const float hi = std::max(std::max(g0, g1), std::max(g2, g3));
-                const float v = 0.25f * sum4;
-                gq[(size_t)r * Wq + c] = v;
-                gtrim[(size_t)r * Wq + c] = 0.5f * (sum4 - lo - hi);
-                if (((r | c) & 3) == 0) samp.push_back(v);
-            }
-        }
-    } else {
-        for (int r = 0; r < Hq; ++r) {
-            for (int c = 0; c < Wq; ++c) {
-                float gv[4];
-                int k = 0;
-                for (int dy = 0; dy < 2; ++dy) {
-                    int r_base = 4 * r + 2 * dy;
-                    const uint16_t* r0 = uf.bayer.data() + (size_t)r_base * uf.W + 4 * c;
-                    const uint16_t* r1 = r0 + uf.W;
-                    int pr0 = r_base % 6, pr1 = (r_base + 1) % 6;
-                    for (int dx = 0; dx < 2; ++dx) {
-                        int c_base = 4 * c + 2 * dx;
-                        int pc0 = c_base % 6, pc1 = (c_base + 1) % 6;
-                        float gs = 0.0f;
-                        int gc = 0;
-                        if (uf.cfa6x6[pr0][pc0] == 1) { gs += ((float)r0[2 * dx]     - uf.black_6x6[pr0][pc0]) * inv_s; ++gc; }
-                        if (uf.cfa6x6[pr0][pc1] == 1) { gs += ((float)r0[2 * dx + 1] - uf.black_6x6[pr0][pc1]) * inv_s; ++gc; }
-                        if (uf.cfa6x6[pr1][pc0] == 1) { gs += ((float)r1[2 * dx]     - uf.black_6x6[pr1][pc0]) * inv_s; ++gc; }
-                        if (uf.cfa6x6[pr1][pc1] == 1) { gs += ((float)r1[2 * dx + 1] - uf.black_6x6[pr1][pc1]) * inv_s; ++gc; }
-                        gv[k++] = (gc > 0) ? (gs / (float)gc) : 0.0f;
-                    }
-                }
-                const float sum4 = (gv[0] + gv[1]) + (gv[2] + gv[3]);
-                const float lo = std::min(std::min(gv[0], gv[1]), std::min(gv[2], gv[3]));
-                const float hi = std::max(std::max(gv[0], gv[1]), std::max(gv[2], gv[3]));
-                const float v = 0.25f * sum4;
-                gq[(size_t)r * Wq + c] = v;
-                gtrim[(size_t)r * Wq + c] = 0.5f * (sum4 - lo - hi);
-                if (((r | c) & 3) == 0) samp.push_back(v);
-            }
-        }
-    }
-
+static void finish_fast_thumb_from_quads(
+    FastThumb& t,
+    int Hq,
+    int Wq,
+    const std::vector<float>& gq,
+    const std::vector<float>& gtrim,
+    std::vector<float>& samp,
+    bool unclipped_super_white = false
+) {
     t.sat_mask.assign((size_t)t.H * t.W, 0);
     for (int r = 0; r < t.H; ++r) {
         for (int c = 0; c < t.W; ++c) {
@@ -770,9 +723,10 @@ static FastThumb build_fast_thumb(const UFrame& uf) {
             float v = 0.25f * (
                 gq[(size_t)r0 * Wq + c0] + gq[(size_t)r0 * Wq + c1] +
                 gq[(size_t)r1 * Wq + c0] + gq[(size_t)r1 * Wq + c1]);
-            t.img[(size_t)r * t.W + c] = v;
-            if (v >= 0.78f) {
-                t.sat_mask[(size_t)r * t.W + c] = 1;
+            const size_t ti = (size_t)r * (size_t)t.W + (size_t)c;
+            t.img[ti] = v;
+            if (unclipped_super_white ? !(v < 65500.0f) : !(v < 0.78f)) {
+                t.sat_mask[ti] = 1;
                 ++t.sat_count;
             }
         }
@@ -888,6 +842,221 @@ static FastThumb build_fast_thumb(const UFrame& uf) {
             }
         }
     }
+}
+
+static inline float decode_f16_bits_plan(uint16_t h) noexcept {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (e == 0u) {
+        if (m == 0u) {
+            bits = s;
+        } else {
+            e = 1u;
+            while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    return std::bit_cast<float>(bits);
+}
+
+template <typename UFrame>
+static inline float raw_sample_f32_plan(const UFrame& uf, uint16_t rv) noexcept {
+    return uf.is_float_raw ? decode_f16_bits_plan(rv) : static_cast<float>(rv);
+}
+
+template <typename UFrame>
+static inline float min_span_plan(const UFrame& uf) noexcept {
+    return uf.is_float_raw ? 1e-6f : 1.0f;
+}
+
+template <typename UFrame>
+static FastThumb build_fast_thumb(const UFrame& uf, bool g2_only_geom = false) {
+    FastThumb t;
+    t.orig_H = uf.H;
+    t.orig_W = uf.W;
+    t.H = std::max(1, uf.H / 8);
+    t.W = std::max(1, uf.W / 8);
+    t.img.resize((size_t)t.H * t.W, 0.0f);
+    t.grad_1x_sq.assign((size_t)t.H * t.W, 0.0f);
+    t.hh_1x_sq.assign((size_t)t.H * t.W, 0.0f);
+    t.raw_sat8.assign((size_t)t.H * t.W, 0u);
+    int g2_py = 1, g2_px = 0;
+    if (!uf.is_xtrans) {
+        bool found_b = false;
+        for (int py = 0; py < 2 && !found_b; ++py) {
+            for (int px = 0; px < 2 && !found_b; ++px) {
+                if (uf.cfa6x6[py][px] == 2) { g2_py = py; g2_px = 1 - px; found_b = true; }
+            }
+        }
+    }
+    const bool use_g2 = g2_only_geom && !uf.is_xtrans;
+    float b_g = 0.0f;
+    int bg_cnt = 0;
+    if (use_g2) {
+        b_g = uf.black_6x6[g2_py][g2_px];
+        bg_cnt = 1;
+    } else {
+        for (int py = 0; py < 6; ++py) {
+            for (int px = 0; px < 6; ++px) {
+                if (uf.cfa6x6[py][px] == 1) { b_g += uf.black_6x6[py][px]; ++bg_cnt; }
+            }
+        }
+    }
+    b_g = (bg_cnt > 0) ? (b_g / (float)bg_cnt) : (0.5f * (uf.black_c[1] + uf.black_c[2]));
+    const float span_g = std::max(min_span_plan(uf), uf.white - b_g);
+    float inv_s = 1.0f / span_g;
+
+    const bool ext_flt = uf.is_extended_float_carrier();
+    const float sat8_thr = ext_flt ? 65500.0f : (b_g + 0.78f * span_g);
+
+    const int Hq = std::max(1, uf.H / 4), Wq = std::max(1, uf.W / 4);
+    std::vector<float> gq((size_t)Hq * Wq, 0.0f), gtrim((size_t)Hq * Wq, 0.0f);
+    std::vector<float> samp;
+    samp.reserve((size_t)(Hq / 4 + 1) * (Wq / 4 + 1));
+
+    if (use_g2) {
+        for (int r = 0; r < Hq; ++r) {
+            const uint16_t* r_top = uf.bayer.data() + (size_t)(4 * r + g2_py) * uf.W;
+            const uint16_t* r_bot = uf.bayer.data() + (size_t)(4 * r + 2 + g2_py) * uf.W;
+            for (int c = 0; c < Wq; ++c) {
+                const int cx = 4 * c + g2_px;
+                const float g0 = (raw_sample_f32_plan(uf, r_top[cx]) - b_g) * inv_s;
+                const float g1 = (raw_sample_f32_plan(uf, r_top[cx + 2]) - b_g) * inv_s;
+                const float g2 = (raw_sample_f32_plan(uf, r_bot[cx]) - b_g) * inv_s;
+                const float g3 = (raw_sample_f32_plan(uf, r_bot[cx + 2]) - b_g) * inv_s;
+                const float sum4 = (g0 + g1) + (g2 + g3);
+                const float lo = std::min(std::min(g0, g1), std::min(g2, g3));
+                const float hi = std::max(std::max(g0, g1), std::max(g2, g3));
+                const float v = 0.25f * sum4;
+                gq[(size_t)r * Wq + c] = v;
+                gtrim[(size_t)r * Wq + c] = 0.5f * (sum4 - lo - hi);
+                if (((r | c) & 3) == 0) samp.push_back(v);
+            }
+        }
+    } else if (!uf.is_xtrans &&
+        ((uf.cfa6x6[0][0] == 1) != (uf.cfa6x6[0][1] == 1)) &&
+        ((uf.cfa6x6[1][0] == 1) != (uf.cfa6x6[1][1] == 1))) {
+        const int g0_dx = (uf.cfa6x6[0][1] == 1) ? 1 : 0;
+        const int g1_dx = 1 - g0_dx;
+        const float b_sum = uf.black_6x6[0][g0_dx] + uf.black_6x6[1][g1_dx];
+        const float half_inv = 0.5f * inv_s;
+        for (int r = 0; r < Hq; ++r) {
+            const uint16_t* r0_top = uf.bayer.data() + (size_t)(4 * r) * uf.W;
+            const uint16_t* r1_top = r0_top + uf.W;
+            const uint16_t* r0_bot = r0_top + (size_t)2 * uf.W;
+            const uint16_t* r1_bot = r0_bot + uf.W;
+            for (int c = 0; c < Wq; ++c) {
+                const int cx = 4 * c;
+                const float g0 = (raw_sample_f32_plan(uf, r0_top[cx + g0_dx]) + raw_sample_f32_plan(uf, r1_top[cx + g1_dx]) - b_sum) * half_inv;
+                const float g1 = (raw_sample_f32_plan(uf, r0_top[cx + 2 + g0_dx]) + raw_sample_f32_plan(uf, r1_top[cx + 2 + g1_dx]) - b_sum) * half_inv;
+                const float g2 = (raw_sample_f32_plan(uf, r0_bot[cx + g0_dx]) + raw_sample_f32_plan(uf, r1_bot[cx + g1_dx]) - b_sum) * half_inv;
+                const float g3 = (raw_sample_f32_plan(uf, r0_bot[cx + 2 + g0_dx]) + raw_sample_f32_plan(uf, r1_bot[cx + 2 + g1_dx]) - b_sum) * half_inv;
+                const float sum4 = (g0 + g1) + (g2 + g3);
+                const float lo = std::min(std::min(g0, g1), std::min(g2, g3));
+                const float hi = std::max(std::max(g0, g1), std::max(g2, g3));
+                const float v = 0.25f * sum4;
+                gq[(size_t)r * Wq + c] = v;
+                gtrim[(size_t)r * Wq + c] = 0.5f * (sum4 - lo - hi);
+                if (((r | c) & 3) == 0) samp.push_back(v);
+            }
+        }
+    } else {
+        for (int r = 0; r < Hq; ++r) {
+            for (int c = 0; c < Wq; ++c) {
+                float gv[4];
+                int k = 0;
+                for (int dy = 0; dy < 2; ++dy) {
+                    int r_base = 4 * r + 2 * dy;
+                    const uint16_t* r0 = uf.bayer.data() + (size_t)r_base * uf.W + 4 * c;
+                    const uint16_t* r1 = r0 + uf.W;
+                    int pr0 = r_base % 6, pr1 = (r_base + 1) % 6;
+                    for (int dx = 0; dx < 2; ++dx) {
+                        int c_base = 4 * c + 2 * dx;
+                        int pc0 = c_base % 6, pc1 = (c_base + 1) % 6;
+                        float gs = 0.0f;
+                        int gc = 0;
+                        if (uf.cfa6x6[pr0][pc0] == 1) { gs += (raw_sample_f32_plan(uf, r0[2 * dx])     - uf.black_6x6[pr0][pc0]) * inv_s; ++gc; }
+                        if (uf.cfa6x6[pr0][pc1] == 1) { gs += (raw_sample_f32_plan(uf, r0[2 * dx + 1]) - uf.black_6x6[pr0][pc1]) * inv_s; ++gc; }
+                        if (uf.cfa6x6[pr1][pc0] == 1) { gs += (raw_sample_f32_plan(uf, r1[2 * dx])     - uf.black_6x6[pr1][pc0]) * inv_s; ++gc; }
+                        if (uf.cfa6x6[pr1][pc1] == 1) { gs += (raw_sample_f32_plan(uf, r1[2 * dx + 1]) - uf.black_6x6[pr1][pc1]) * inv_s; ++gc; }
+                        gv[k++] = (gc > 0) ? (gs / (float)gc) : 0.0f;
+                    }
+                }
+                const float sum4 = (gv[0] + gv[1]) + (gv[2] + gv[3]);
+                const float lo = std::min(std::min(gv[0], gv[1]), std::min(gv[2], gv[3]));
+                const float hi = std::max(std::max(gv[0], gv[1]), std::max(gv[2], gv[3]));
+                const float v = 0.25f * sum4;
+                gq[(size_t)r * Wq + c] = v;
+                gtrim[(size_t)r * Wq + c] = 0.5f * (sum4 - lo - hi);
+                if (((r | c) & 3) == 0) samp.push_back(v);
+            }
+        }
+    }
+    const int cfa_step8 = uf.is_xtrans ? 6 : 2;
+    int c0_g8 = 0;
+    for (int c_try = 0; c_try < 6; ++c_try) if (uf.cfa6x6[0][c_try] == 1) { c0_g8 = c_try; break; }
+    for (int tr = 0; tr < t.H && (8 * tr + 8) <= uf.H; ++tr) {
+        for (int tc = 0; tc < t.W && (8 * tc + 8) <= uf.W; ++tc) {
+            uint8_t sat_f = 0u;
+            for (int dr = 0; dr < 8 && !sat_f; ++dr) {
+                if (use_g2 && (dr & 1) != g2_py) continue;
+                const uint16_t* rp = uf.bayer.data() + (size_t)(8 * tr + dr) * uf.W + 8 * tc;
+                for (int dc = 0; dc < 8; ++dc) {
+                    if (use_g2 && (dc & 1) != g2_px) continue;
+                    if (raw_sample_f32_plan(uf, rp[dc]) >= sat8_thr) { sat_f = 1u; break; }
+                }
+            }
+            const size_t ti = (size_t)tr * (size_t)t.W + (size_t)tc;
+            t.raw_sat8[ti] = sat_f;
+            if (!uf.is_xtrans) {
+                double gsq = 0.0, hsq = 0.0;
+                int gcnt = 0;
+                for (int dr = 0; dr < 6; ++dr) {
+                    const int r_abs = 8 * tr + dr;
+                    if (use_g2 && (r_abs & 1) != g2_py) continue;
+                    const uint16_t* rp0 = uf.bayer.data() + (size_t)r_abs * uf.W + 8 * tc;
+                    const uint16_t* rp2 = rp0 + 2 * uf.W;
+                    for (int dc = 0; dc < 6; ++dc) {
+                        if (use_g2 ? (((8 * tc + dc) & 1) != g2_px) : (uf.cfa6x6[r_abs % 6][(8 * tc + dc) % 6] != 1)) continue;
+                        const float g00 = raw_sample_f32_plan(uf, rp0[dc]);
+                        const float g01 = raw_sample_f32_plan(uf, rp0[dc + 2]);
+                        const float g10 = raw_sample_f32_plan(uf, rp2[dc]);
+                        const float g11 = raw_sample_f32_plan(uf, rp2[dc + 2]);
+                        const double gx = (double)(g01 - g00) * inv_s;
+                        const double gy = (double)(g10 - g00) * inv_s;
+                        const double hh = 0.5 * (double)(g00 - g01 - g10 + g11) * inv_s;
+                        gsq += gx * gx + gy * gy;
+                        hsq += hh * hh;
+                        ++gcnt;
+                    }
+                }
+                t.grad_1x_sq[ti] = (gcnt > 0) ? (float)(gsq / (double)gcnt) : 0.0f;
+                t.hh_1x_sq[ti] = (gcnt > 0) ? (float)(hsq / (double)gcnt) : 0.0f;
+            } else if (8 * tr + cfa_step8 < uf.H && 8 * tc + c0_g8 + cfa_step8 < uf.W) {
+                const int r_g = 8 * tr + ((8 * tr) % 6 == 0 ? 0 : (6 - ((8 * tr) % 6)));
+                const int c_g = 8 * tc + ((8 * tc) % 6 <= c0_g8 ? (c0_g8 - ((8 * tc) % 6)) : (6 + c0_g8 - ((8 * tc) % 6)));
+                if (r_g + 6 < uf.H && c_g + 6 < uf.W) {
+                    const float g00 = raw_sample_f32_plan(uf, uf.bayer[(size_t)r_g * uf.W + c_g]);
+                    const float g01 = raw_sample_f32_plan(uf, uf.bayer[(size_t)r_g * uf.W + c_g + 6]);
+                    const float g10 = raw_sample_f32_plan(uf, uf.bayer[(size_t)(r_g + 6) * uf.W + c_g]);
+                    const float g11 = raw_sample_f32_plan(uf, uf.bayer[(size_t)(r_g + 6) * uf.W + c_g + 6]);
+                    const double gx = (double)(g01 - g00) * inv_s;
+                    const double gy = (double)(g10 - g00) * inv_s;
+                    const double hh = 0.5 * (double)(g00 - g01 - g10 + g11) * inv_s;
+                    t.grad_1x_sq[ti] = (float)(gx * gx + gy * gy);
+                    t.hh_1x_sq[ti] = (float)(hh * hh);
+                }
+            }
+        }
+    }
+    finish_fast_thumb_from_quads(t, Hq, Wq, gq, gtrim, samp, ext_flt);
     return t;
 }
 
@@ -904,6 +1073,31 @@ static void measure_pair_motion_1x(
     const int H = ref.H, W = ref.W;
     const int bw = std::max(4, std::min(40, std::min(H, W) / 4));
     const int rad = std::max(2, std::min(24, std::min(H, W) / 4)); // +-24 thumb px = +-192 1x pixels!
+
+    auto estimate_thumb_noise_var = [&](const FastThumb& ft) -> double {
+        std::vector<float> hh;
+        hh.reserve((size_t)((ft.H - 1) * (ft.W - 1)) / 4u + 16u);
+        const int step = std::max(1, std::min(ft.H, ft.W) / 64);
+        const bool has_sat = (ft.sat_count > 0 && ft.sat_mask.size() == ft.img.size());
+        for (int r = 0; r + 1 < ft.H; r += step) {
+            const size_t i0 = (size_t)r * ft.W;
+            const size_t i1 = i0 + ft.W;
+            for (int c = 0; c + 1 < ft.W; c += step) {
+                if (has_sat && (ft.sat_mask[i0 + c] || ft.sat_mask[i0 + c + 1] ||
+                                ft.sat_mask[i1 + c] || ft.sat_mask[i1 + c + 1])) continue;
+                const float d = 0.5f * std::fabs(ft.img[i0 + c] + ft.img[i1 + c + 1] -
+                                                 ft.img[i0 + c + 1] - ft.img[i1 + c]);
+                hh.push_back(d);
+            }
+        }
+        if (hh.size() < 16u) return 1e-10;
+        const size_t m = hh.size() / 2u;
+        std::nth_element(hh.begin(), hh.begin() + (std::ptrdiff_t)m, hh.end());
+        const double sd = (double)hh[m] / 0.67448975;
+        return std::max(1e-12, sd * sd);
+    };
+    const double v_thumb_ref = estimate_thumb_noise_var(ref);
+    const double v_thumb_cur = estimate_thumb_noise_var(cur);
 
     struct CandPatch { int y0, x0; double score; double grad_e; double r_mean; double r_var; };
     std::vector<CandPatch> cands;
@@ -1047,6 +1241,10 @@ static void measure_pair_motion_1x(
                 }
             }
             if (best_ncc < 0.15) continue;
+            if (r_var < 3.0 * (double)Np * v_thumb_ref) {
+                const double sig_ncc_null = 1.0 / std::sqrt((double)std::max(4, Np - 1));
+                if (best_ncc < std::max(0.58, 4.8 * sig_ncc_null)) continue;
+            }
 
             double second_ncc = -2.0;
             for (const auto& ps : grid_vals) {
@@ -1246,8 +1444,38 @@ static void measure_pair_motion_1x(
     }
 
     if (hits.empty()) {
-        out_zncc = 0.0f;
-        out_shift_1x = 999.0f;
+        std::vector<double> zero_d2;
+        zero_d2.reserve((size_t)(H * W));
+        const bool ref_sat = (ref.sat_count > 0 && ref.sat_mask.size() == ref.img.size());
+        const bool cur_sat = (cur.sat_count > 0 && cur.sat_mask.size() == cur.img.size());
+        for (size_t i = 0; i < (size_t)(H * W); ++i) {
+            if ((ref_sat && ref.sat_mask[i]) || (cur_sat && cur.sat_mask[i])) continue;
+            const double d = (double)cur.img[i] - (double)ref.img[i];
+            zero_d2.push_back(d * d);
+        }
+        bool flat_stationary = false;
+        if (zero_d2.size() >= (size_t)(H * W) / 2u && zero_d2.size() >= 32u) {
+            const size_t m50 = zero_d2.size() / 2u;
+            std::nth_element(zero_d2.begin(), zero_d2.begin() + (std::ptrdiff_t)m50, zero_d2.end());
+            const double v_pair = zero_d2[m50] / 0.4549364;
+            const size_t m95 = (zero_d2.size() * 95u) / 100u;
+            std::nth_element(zero_d2.begin(), zero_d2.begin() + (std::ptrdiff_t)m95, zero_d2.end());
+            const double q95 = zero_d2[m95];
+            const double v_null = v_thumb_ref + v_thumb_cur;
+            if (v_pair <= 3.5 * v_null + 4e-8 && q95 <= 4.5 * 3.8414588 * v_null + 1.5e-7) {
+                flat_stationary = true;
+            }
+        }
+        if (flat_stationary) {
+            out_dx_1x = 0.0f;
+            out_dy_1x = 0.0f;
+            out_shift_1x = 0.0f;
+            out_spread_1x = 0.0f;
+            out_zncc = 1.0f;
+        } else {
+            out_zncc = 0.0f;
+            out_shift_1x = 999.0f;
+        }
     }
 }
 
@@ -1519,8 +1747,20 @@ static PlannedGroup finalize_planned_group(
         auto chosen = std::find(clean_indices.begin(), clean_indices.end(), anchor_mode - 1);
         if (chosen != clean_indices.end()) best_pos = (int)(chosen - clean_indices.begin());
     } else {
+        float min_clip = 1.0f, max_clip = 0.0f;
+        for (int idx : clean_indices) {
+            min_clip = std::min(min_clip, diags[idx].clipped_fraction);
+            max_clip = std::max(max_clip, diags[idx].clipped_fraction);
+        }
+        const bool penalize_clip = (max_clip - min_clip) > 0.03f;
+        auto anchor_rank = [&](int idx) noexcept -> double {
+            const double w_unclip = penalize_clip
+                ? (1.0 - 0.85 * std::clamp((double)diags[idx].clipped_fraction, 0.0, 0.95))
+                : 1.0;
+            return diags[idx].acutance * w_unclip;
+        };
         for (size_t k = 1; k < clean_indices.size(); ++k) {
-            if (diags[clean_indices[k]].acutance > diags[clean_indices[best_pos]].acutance) {
+            if (anchor_rank(clean_indices[k]) > anchor_rank(clean_indices[best_pos])) {
                 best_pos = (int)k;
             }
         }
@@ -1574,9 +1814,769 @@ static PlannedGroup finalize_planned_group(
 }
 
 template <typename UFrame, typename PctFn>
-static ClusterPlanResult analyze_and_plan_cluster(
+static void eval_single_frame_diag_and_thumb(
+    const UFrame& uf,
+    int i,
+    const std::vector<RawHeaderInfo>& hdr_meta,
+    PctFn&& quick_pct,
+    FrameDiag& d,
+    FastThumb& out_thumb,
+    bool g2_only_geom = false
+) {
+    d = FrameDiag{};
+    d.idx = i;
+    d.path = uf.path;
+    if (i < (int)hdr_meta.size()) {
+        d.timestamp = hdr_meta[i].timestamp;
+        d.subsec_ms = hdr_meta[i].subsec_ms;
+        d.iso = hdr_meta[i].iso;
+        d.shutter = hdr_meta[i].shutter;
+    }
+    int g2_py = 1, g2_px = 0;
+    if (!uf.is_xtrans) {
+        bool found_b = false;
+        for (int py = 0; py < 2 && !found_b; ++py) {
+            for (int px = 0; px < 2 && !found_b; ++px) {
+                if (uf.cfa6x6[py][px] == 2) { g2_py = py; g2_px = 1 - px; found_b = true; }
+            }
+        }
+    }
+    const bool use_g2 = g2_only_geom && !uf.is_xtrans;
+    int bh = 64, bw = 64;
+    std::vector<float> bmeans;
+    bmeans.reserve((size_t)std::max(1, uf.H / bh) * std::max(1, uf.W / bw));
+    float avg_black = 0.0f;
+    if (use_g2) {
+        avg_black = uf.black_6x6[g2_py][g2_px];
+    } else {
+        for (int py = 0; py < 6; ++py)
+            for (int px = 0; px < 6; ++px) avg_black += uf.black_6x6[py][px];
+        avg_black *= (1.0f / 36.0f);
+    }
+    if (avg_black <= 0.0f) avg_black = 0.25f * (uf.black_c[0] + uf.black_c[1] + uf.black_c[2] + uf.black_c[3]);
+    const float min_sp = min_span_plan(uf);
+    const float span_raw = std::max(min_sp, uf.white - avg_black);
+    const bool ext_flt = uf.is_extended_float_carrier();
+    const float clip_raw_thr = ext_flt ? 65500.0f : (avg_black + 0.98f * span_raw);
+    size_t clip_cnt = 0, clip_tot = 0;
+    for (int by = 0; by < uf.H / bh; ++by) {
+        for (int bx = 0; bx < uf.W / bw; ++bx) {
+            double s = 0.0;
+            int cnt = 0;
+            for (int r = 0; r < bh; ++r) {
+                int r_abs = by * bh + r;
+                if (use_g2 && (r_abs & 1) != g2_py) continue;
+                const uint16_t* row = uf.bayer.data() + (size_t)r_abs * uf.W + bx * bw;
+                for (int c = 0; c < bw; ++c) {
+                    if (use_g2 && ((bx * bw + c) & 1) != g2_px) continue;
+                    const float fv = raw_sample_f32_plan(uf, row[c]);
+                    if (!(fv < clip_raw_thr)) ++clip_cnt;
+                    ++clip_tot;
+                    s += (double)fv - (double)uf.black_6x6[r_abs % 6][(bx * bw + c) % 6];
+                    ++cnt;
+                }
+            }
+            bmeans.push_back((float)(s / (double)std::max(1, cnt)));
+        }
+    }
+    if (clip_tot == 0 && !uf.bayer.empty()) {
+        for (int r = 0; r < uf.H; ++r) {
+            if (use_g2 && (r & 1) != g2_py) continue;
+            const uint16_t* row = uf.bayer.data() + (size_t)r * uf.W;
+            for (int c = 0; c < uf.W; ++c) {
+                if (use_g2 && (c & 1) != g2_px) continue;
+                if (!(raw_sample_f32_plan(uf, row[c]) < clip_raw_thr)) ++clip_cnt;
+                ++clip_tot;
+            }
+        }
+    }
+    d.clipped_fraction = (clip_tot > 0) ? (float)((double)clip_cnt / (double)clip_tot) : 0.0f;
+    float p25 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.25f);
+    float p50 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.50f);
+    float p75 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.75f);
+
+    std::vector<float> hh;
+    hh.reserve((size_t)(uf.H / 6 + 1) * (size_t)(uf.W / 6 + 1));
+    double grad_sq = 0.0, af_grad_sq = 0.0;
+    int64_t grad_cnt = 0, af_grad_cnt = 0;
+    float inv_span = 1.0f / span_raw;
+    const int cfa_step = uf.is_xtrans ? 6 : 2;
+    const bool has_af = (uf.af_norm_x >= 0.02f && uf.af_norm_x <= 0.98f && uf.af_norm_y >= 0.02f && uf.af_norm_y <= 0.98f);
+    const int af_x0 = has_af ? (int)((uf.af_norm_x - 0.08f) * uf.W) : 0;
+    const int af_x1 = has_af ? (int)((uf.af_norm_x + 0.08f) * uf.W) : 0;
+    const int af_y0 = has_af ? (int)((uf.af_norm_y - 0.08f) * uf.H) : 0;
+    const int af_y1 = has_af ? (int)((uf.af_norm_y + 0.08f) * uf.H) : 0;
+
+    const float sat_raw_thr = ext_flt ? 65500.0f : (avg_black + 0.78f * span_raw);
+    const int scan_step = uf.is_xtrans ? 6 : 2;
+    auto map_acu_norm = [&](float g_raw) noexcept -> double {
+        const double u = (double)(g_raw - avg_black) * (double)inv_span;
+        if (!ext_flt || u <= 0.78) return u;
+        return 0.78 + 0.22 * std::tanh((u - 0.78) / 0.22);
+    };
+    auto is_spike_quad4 = [](double v0, double v1, double v2, double v3) noexcept -> bool {
+        auto swp = [](double& a, double& b) noexcept { if (b < a) { const double t = a; a = b; b = t; } };
+        swp(v0, v1); swp(v2, v3); swp(v0, v2); swp(v1, v3); swp(v1, v2);
+        return ((v3 - v2) > 4.5 * std::max(v2 - v0, 1.5e-3)) ||
+               ((v1 - v0) > 4.5 * std::max(v3 - v1, 1.5e-3));
+    };
+    struct AcuGrid2D {
+        int n_r = 0, n_c = 0, br_n = 0, bc_n = 0;
+        std::vector<double> sq;
+        std::vector<uint32_t> cnt;
+        void init(int nr, int nc, int max_bins) {
+            n_r = std::max(1, nr);
+            n_c = std::max(1, nc);
+            br_n = std::min(n_r, max_bins);
+            bc_n = std::min(n_c, max_bins);
+            sq.assign((size_t)br_n * (size_t)bc_n, 0.0);
+            cnt.assign((size_t)br_n * (size_t)bc_n, 0u);
+        }
+        inline void add(int ir, int ic, double ge) noexcept {
+            if (br_n <= 0 || bc_n <= 0) return;
+            const int br = std::clamp((int)(((int64_t)ir * br_n) / n_r), 0, br_n - 1);
+            const int bc = std::clamp((int)(((int64_t)ic * bc_n) / n_c), 0, bc_n - 1);
+            const size_t idx = (size_t)br * (size_t)bc_n + (size_t)bc;
+            sq[idx] += ge;
+            ++cnt[idx];
+        }
+        void finalize(double& out_sq, int64_t& out_cnt) const {
+            out_sq = 0.0;
+            out_cnt = 0;
+            if (br_n <= 0 || bc_n <= 0) return;
+            std::vector<double> r_sq((size_t)br_n, 0.0), c_sq((size_t)bc_n, 0.0);
+            std::vector<int64_t> r_cnt((size_t)br_n, 0), c_cnt((size_t)bc_n, 0);
+            for (int br = 0; br < br_n; ++br) {
+                for (int bc = 0; bc < bc_n; ++bc) {
+                    const size_t idx = (size_t)br * (size_t)bc_n + (size_t)bc;
+                    const uint32_t k = cnt[idx];
+                    if (!k) continue;
+                    const double s = sq[idx];
+                    r_sq[(size_t)br] += s;
+                    r_cnt[(size_t)br] += (int64_t)k;
+                    c_sq[(size_t)bc] += s;
+                    c_cnt[(size_t)bc] += (int64_t)k;
+                }
+            }
+            std::vector<uint8_t> bad_r((size_t)br_n, 0u), bad_c((size_t)bc_n, 0u);
+            std::vector<int> nz_r, nz_c;
+            nz_r.reserve((size_t)br_n);
+            nz_c.reserve((size_t)bc_n);
+            for (int br = 0; br < br_n; ++br) if (r_cnt[(size_t)br] > 0) nz_r.push_back(br);
+            for (int bc = 0; bc < bc_n; ++bc) if (c_cnt[(size_t)bc] > 0) nz_c.push_back(bc);
+            if (nz_r.size() >= 16u) {
+                std::sort(nz_r.begin(), nz_r.end(), [&](int a, int b) {
+                    return r_sq[(size_t)a] * (double)r_cnt[(size_t)b] < r_sq[(size_t)b] * (double)r_cnt[(size_t)a];
+                });
+                const size_t k_trim = std::max<size_t>(2u, nz_r.size() / 20u);
+                for (size_t t = nz_r.size() - k_trim; t < nz_r.size(); ++t) bad_r[(size_t)nz_r[t]] = 1u;
+            }
+            if (nz_c.size() >= 16u) {
+                std::sort(nz_c.begin(), nz_c.end(), [&](int a, int b) {
+                    return c_sq[(size_t)a] * (double)c_cnt[(size_t)b] < c_sq[(size_t)b] * (double)c_cnt[(size_t)a];
+                });
+                const size_t k_trim = std::max<size_t>(2u, nz_c.size() / 20u);
+                for (size_t t = nz_c.size() - k_trim; t < nz_c.size(); ++t) bad_c[(size_t)nz_c[t]] = 1u;
+            }
+            for (int br = 0; br < br_n; ++br) {
+                if (bad_r[(size_t)br]) continue;
+                for (int bc = 0; bc < bc_n; ++bc) {
+                    if (bad_c[(size_t)bc]) continue;
+                    const size_t idx = (size_t)br * (size_t)bc_n + (size_t)bc;
+                    out_sq += sq[idx];
+                    out_cnt += (int64_t)cnt[idx];
+                }
+            }
+        }
+    };
+    int c0_green = 0;
+    for (int c_try = 0; c_try < 6; ++c_try) if (uf.cfa6x6[0][c_try] == 1) { c0_green = c_try; break; }
+    const int r0_scan = use_g2 ? g2_py : 0;
+    const int c0_scan = use_g2 ? g2_px : c0_green;
+    const int n_scan_r = (uf.H > r0_scan + cfa_step) ? ((uf.H - 1 - r0_scan - cfa_step) / scan_step + 1) : 1;
+    const int n_scan_c = (uf.W > c0_scan + cfa_step) ? ((uf.W - 1 - c0_scan - cfa_step) / scan_step + 1) : 1;
+    const int af_y0_cl = std::clamp(af_y0, 0, std::max(0, uf.H - 1));
+    const int af_y1_cl = std::clamp(af_y1, af_y0_cl, std::max(0, uf.H - 1));
+    const int af_x0_cl = std::clamp(af_x0, 0, std::max(0, uf.W - 1));
+    const int af_x1_cl = std::clamp(af_x1, af_x0_cl, std::max(0, uf.W - 1));
+    AcuGrid2D acu_grid, af_acu_grid;
+    acu_grid.init(n_scan_r, n_scan_c, 256);
+    if (has_af) af_acu_grid.init((af_y1_cl - af_y0_cl) / scan_step + 1, (af_x1_cl - af_x0_cl) / scan_step + 1, 64);
+    for (int r = r0_scan; r + cfa_step < uf.H; r += scan_step) {
+        const bool hh_row = !uf.is_xtrans && (((r - r0_scan) % 6) == 0);
+        const int ir = (r - r0_scan) / scan_step;
+        for (int c = c0_scan; c + cfa_step < uf.W; c += scan_step) {
+            float g00 = raw_sample_f32_plan(uf, uf.bayer[(size_t)r * uf.W + c]);
+            float g01 = raw_sample_f32_plan(uf, uf.bayer[(size_t)r * uf.W + c + cfa_step]);
+            float g10 = raw_sample_f32_plan(uf, uf.bayer[(size_t)(r + cfa_step) * uf.W + c]);
+            float g11 = raw_sample_f32_plan(uf, uf.bayer[(size_t)(r + cfa_step) * uf.W + c + cfa_step]);
+            if (g00 >= sat_raw_thr || g01 >= sat_raw_thr || g10 >= sat_raw_thr || g11 >= sat_raw_thr) continue;
+            if (hh_row && ((c - c0_scan) % 6 == 0)) hh.push_back(std::fabs(0.5f * (g00 - g01 - g10 + g11)));
+            const double u00 = map_acu_norm(g00);
+            const double u01 = map_acu_norm(g01);
+            const double u10 = map_acu_norm(g10);
+            const double u11 = map_acu_norm(g11);
+            if (is_spike_quad4(u00, u01, u10, u11)) continue;
+            const double gx = u01 - u00;
+            const double gy = u10 - u00;
+            const double ge = gx * gx + gy * gy;
+            acu_grid.add(ir, (c - c0_scan) / scan_step, ge);
+            if (has_af && r >= af_y0 && r <= af_y1 && c >= af_x0 && c <= af_x1) {
+                af_acu_grid.add((r - af_y0_cl) / scan_step, (c - af_x0_cl) / scan_step, ge);
+            }
+        }
+    }
+    acu_grid.finalize(grad_sq, grad_cnt);
+    if (has_af) af_acu_grid.finalize(af_grad_sq, af_grad_cnt);
+    if (uf.is_xtrans) {
+        int gr0 = 0, gc0 = 0;
+        bool found_g2x2 = false;
+        for (int rr = 0; rr < 5 && !found_g2x2; ++rr) {
+            for (int cc = 0; cc < 5 && !found_g2x2; ++cc) {
+                if (uf.cfa6x6[rr][cc] == 1 && uf.cfa6x6[rr][cc+1] == 1 &&
+                    uf.cfa6x6[rr+1][cc] == 1 && uf.cfa6x6[rr+1][cc+1] == 1) {
+                    gr0 = rr; gc0 = cc; found_g2x2 = true;
+                }
+            }
+        }
+        for (int r = gr0; r + 1 < uf.H; r += 6) {
+            for (int c = gc0; c + 1 < uf.W; c += 6) {
+                float v00 = raw_sample_f32_plan(uf, uf.bayer[(size_t)r * uf.W + c]) - uf.black_6x6[r%6][c%6];
+                float v01 = raw_sample_f32_plan(uf, uf.bayer[(size_t)r * uf.W + c + 1]) - uf.black_6x6[r%6][(c+1)%6];
+                float v10 = raw_sample_f32_plan(uf, uf.bayer[(size_t)(r + 1) * uf.W + c]) - uf.black_6x6[(r+1)%6][c%6];
+                float v11 = raw_sample_f32_plan(uf, uf.bayer[(size_t)(r + 1) * uf.W + c + 1]) - uf.black_6x6[(r+1)%6][(c+1)%6];
+                hh.push_back(std::fabs(0.5f * (v00 - v01 - v10 + v11)));
+            }
+        }
+    }
+    d.med_sig = p50;
+    d.block_iqr = p75 - p25;
+    const float hf_floor = uf.is_float_raw ? (1e-6f * span_raw) : 1.0f;
+    d.hf_sigma = std::max(hf_floor, hh.empty() ? hf_floor : (quick_pct(hh, 0.50f) / 0.6745f));
+    double noise_grad_bias = 4.0 * (double)(d.hf_sigma * inv_span) * (double)(d.hf_sigma * inv_span);
+    double whole_acu = std::sqrt(std::max(0.0, grad_sq / (double)std::max<int64_t>(1, grad_cnt) - noise_grad_bias)) * 1000.0;
+    d.af_acutance = (af_grad_cnt >= 16)
+        ? (std::sqrt(std::max(0.0, af_grad_sq / (double)af_grad_cnt - noise_grad_bias)) * 1000.0)
+        : whole_acu;
+    d.acutance = (af_grad_cnt >= 16) ? (0.65 * d.af_acutance + 0.35 * whole_acu) : whole_acu;
+    if (uf.H >= 16 && uf.W >= 16 && uf.bayer.size() >= (size_t)uf.H * (size_t)uf.W) {
+        uint64_t fnv = 14695981039346656037ULL;
+        if (use_g2) {
+            const int Hh = uf.H / 2, Wh = uf.W / 2;
+            const size_t tot_h = (size_t)Hh * (size_t)Wh;
+            const size_t step_h = std::max<size_t>(1u, tot_h / 4096u);
+            for (size_t hi = 0; hi < tot_h; hi += step_h) {
+                const size_t ry = 2u * (hi / (size_t)Wh) + (size_t)g2_py;
+                const size_t rx = 2u * (hi % (size_t)Wh) + (size_t)g2_px;
+                const uint16_t rv = uf.bayer[ry * (size_t)uf.W + rx];
+                fnv = (fnv ^ (rv & 0xFFu)) * 1099511628211ULL;
+                fnv = (fnv ^ ((rv >> 8) & 0xFFu)) * 1099511628211ULL;
+            }
+        } else {
+            const size_t tot_px = (size_t)uf.H * (size_t)uf.W;
+            const size_t step_h = std::max<size_t>(1u, tot_px / 4096u);
+            for (size_t idx = 0; idx < tot_px; idx += step_h) {
+                const uint16_t rv = uf.bayer[idx];
+                fnv = (fnv ^ (rv & 0xFFu)) * 1099511628211ULL;
+                fnv = (fnv ^ ((rv >> 8) & 0xFFu)) * 1099511628211ULL;
+            }
+        }
+        d.raw_fnv64 = fnv;
+        for (int k = 0; k < 64; ++k) {
+            int ry = std::clamp(((k / 8) * (uf.H - 8)) / 7 + 4, 0, uf.H - 1);
+            int rx = std::clamp(((k % 8) * (uf.W - 8)) / 7 + 4, 0, uf.W - 1);
+            if (use_g2) {
+                ry = std::clamp((ry & ~1) + g2_py, 0, uf.H - 1);
+                rx = std::clamp((rx & ~1) + g2_px, 0, uf.W - 1);
+            }
+            const float blk = uf.black_6x6[ry % 6][rx % 6];
+            d.dup_cal_probe[(size_t)k] = (raw_sample_f32_plan(uf, uf.bayer[(size_t)ry * uf.W + rx]) - blk) / std::max(min_sp, uf.white - blk);
+        }
+        d.has_dup_probe = 1;
+    }
+    out_thumb = build_fast_thumb(uf, g2_only_geom);
+}
+
+template <typename UFrame, typename PctFn, typename BandReadFn>
+static bool eval_streaming_frame_diag_and_thumb(
+    const UFrame& uf,
+    int i,
+    const std::vector<RawHeaderInfo>& hdr_meta,
+    PctFn&& quick_pct,
+    BandReadFn&& read_band,
+    FrameDiag& d,
+    FastThumb& out_thumb
+) {
+    d = FrameDiag{};
+    d.idx = i;
+    d.path = uf.path;
+    if (i < (int)hdr_meta.size()) {
+        d.timestamp = hdr_meta[i].timestamp;
+        d.subsec_ms = hdr_meta[i].subsec_ms;
+        d.iso = hdr_meta[i].iso;
+        d.shutter = hdr_meta[i].shutter;
+    }
+    const int bh = 64, bw = 64;
+    std::vector<float> bmeans;
+    bmeans.reserve((size_t)std::max(1, uf.H / bh) * std::max(1, uf.W / bw));
+    float avg_black = 0.0f;
+    for (int py = 0; py < 6; ++py)
+        for (int px = 0; px < 6; ++px) avg_black += uf.black_6x6[py][px];
+    avg_black *= (1.0f / 36.0f);
+    if (avg_black <= 0.0f) avg_black = 0.25f * (uf.black_c[0] + uf.black_c[1] + uf.black_c[2] + uf.black_c[3]);
+    const float min_sp = min_span_plan(uf);
+    const float span_raw = std::max(min_sp, uf.white - avg_black);
+    const bool ext_flt = uf.is_extended_float_carrier();
+    const float nom_clip_raw_thr = avg_black + 0.98f * span_raw;
+    size_t clip_cnt = 0, clip_tot = 0;
+
+    std::vector<float> hh, hh_xtrans;
+    hh.reserve((size_t)(uf.H / 6 + 1) * (size_t)(uf.W / 6 + 1));
+    double grad_sq = 0.0, af_grad_sq = 0.0;
+    int64_t grad_cnt = 0, af_grad_cnt = 0;
+    const float inv_span = 1.0f / span_raw;
+    const int cfa_step = uf.is_xtrans ? 6 : 2;
+    const bool has_af = (uf.af_norm_x >= 0.02f && uf.af_norm_x <= 0.98f && uf.af_norm_y >= 0.02f && uf.af_norm_y <= 0.98f);
+    const int af_x0 = has_af ? (int)((uf.af_norm_x - 0.08f) * uf.W) : 0;
+    const int af_x1 = has_af ? (int)((uf.af_norm_x + 0.08f) * uf.W) : 0;
+    const int af_y0 = has_af ? (int)((uf.af_norm_y - 0.08f) * uf.H) : 0;
+    const int af_y1 = has_af ? (int)((uf.af_norm_y + 0.08f) * uf.H) : 0;
+    const float nom_sat_raw_thr = avg_black + 0.78f * span_raw;
+    int c0_green = 0;
+    for (int c_try = 0; c_try < 6; ++c_try) if (uf.cfa6x6[0][c_try] == 1) { c0_green = c_try; break; }
+
+    int gr0 = 0, gc0 = 0;
+    bool found_g2x2 = false;
+    if (uf.is_xtrans) {
+        for (int rr = 0; rr < 5 && !found_g2x2; ++rr) {
+            for (int cc = 0; cc < 5 && !found_g2x2; ++cc) {
+                if (uf.cfa6x6[rr][cc] == 1 && uf.cfa6x6[rr][cc + 1] == 1 &&
+                    uf.cfa6x6[rr + 1][cc] == 1 && uf.cfa6x6[rr + 1][cc + 1] == 1) {
+                    gr0 = rr; gc0 = cc; found_g2x2 = true;
+                }
+            }
+        }
+    }
+
+    out_thumb = FastThumb{};
+    out_thumb.orig_H = uf.H;
+    out_thumb.orig_W = uf.W;
+    out_thumb.H = std::max(1, uf.H / 8);
+    out_thumb.W = std::max(1, uf.W / 8);
+    out_thumb.img.resize((size_t)out_thumb.H * out_thumb.W, 0.0f);
+    out_thumb.grad_1x_sq.assign((size_t)out_thumb.H * out_thumb.W, 0.0f);
+    out_thumb.hh_1x_sq.assign((size_t)out_thumb.H * out_thumb.W, 0.0f);
+    out_thumb.raw_sat8.assign((size_t)out_thumb.H * out_thumb.W, 0u);
+    float b_g = 0.0f;
+    int bg_cnt = 0;
+    for (int py = 0; py < 6; ++py) {
+        for (int px = 0; px < 6; ++px) {
+            if (uf.cfa6x6[py][px] == 1) { b_g += uf.black_6x6[py][px]; ++bg_cnt; }
+        }
+    }
+    b_g = (bg_cnt > 0) ? (b_g / (float)bg_cnt) : (0.5f * (uf.black_c[1] + uf.black_c[2]));
+    const float span_g = std::max(min_sp, uf.white - b_g);
+    const float inv_s = 1.0f / span_g;
+    const float sat8_nom_thr = b_g + 0.78f * span_g;
+    const int Hq = std::max(1, uf.H / 4), Wq = std::max(1, uf.W / 4);
+    std::vector<float> gq((size_t)Hq * Wq, 0.0f), gtrim((size_t)Hq * Wq, 0.0f);
+    std::vector<float> samp;
+    samp.reserve((size_t)(Hq / 4 + 1) * (Wq / 4 + 1));
+    const bool fast_bayer_2x2 = !uf.is_xtrans &&
+        ((uf.cfa6x6[0][0] == 1) != (uf.cfa6x6[0][1] == 1)) &&
+        ((uf.cfa6x6[1][0] == 1) != (uf.cfa6x6[1][1] == 1));
+    const int g0_dx = (uf.cfa6x6[0][1] == 1) ? 1 : 0;
+    const int g1_dx = 1 - g0_dx;
+    const float b_sum = uf.black_6x6[0][g0_dx] + uf.black_6x6[1][g1_dx];
+    const float half_inv = 0.5f * inv_s;
+
+    // 384 is divisible by 64 (block mean), 8 (FastThumb cell), 4 (FastThumb quad), 6 (CFA gradient stride), and 8 (ARW6/TicoRAW row_step)
+    constexpr int kStepY = 384;
+    const int extra_ov = uf.is_xtrans ? 6 : 2;
+    const int scan_step = uf.is_xtrans ? 6 : 2;
+    double ext_grad_sq = 0.0, ext_af_grad_sq = 0.0;
+    int64_t ext_grad_cnt = 0, ext_af_grad_cnt = 0;
+    std::vector<float> hh_ext;
+    if (uf.is_float_raw && !uf.is_xtrans) {
+        hh_ext.reserve((size_t)(uf.H / 6 + 1) * (size_t)(uf.W / 6 + 1));
+    }
+    auto map_ext_acu = [&](float g_raw) noexcept -> double {
+        const double u = (double)(g_raw - avg_black) * (double)inv_span;
+        return (u <= 0.78) ? u : (0.78 + 0.22 * std::tanh((u - 0.78) / 0.22));
+    };
+    auto is_spike_quad4_s = [](double v0, double v1, double v2, double v3) noexcept -> bool {
+        auto swp = [](double& a, double& b) noexcept { if (b < a) { const double t = a; a = b; b = t; } };
+        swp(v0, v1); swp(v2, v3); swp(v0, v2); swp(v1, v3); swp(v1, v2);
+        return ((v3 - v2) > 4.5 * std::max(v2 - v0, 1.5e-3)) ||
+               ((v1 - v0) > 4.5 * std::max(v3 - v1, 1.5e-3));
+    };
+    struct AcuGrid2DS {
+        int n_r = 0, n_c = 0, br_n = 0, bc_n = 0;
+        std::vector<double> sq;
+        std::vector<uint32_t> cnt;
+        void init(int nr, int nc, int max_bins) {
+            n_r = std::max(1, nr);
+            n_c = std::max(1, nc);
+            br_n = std::min(n_r, max_bins);
+            bc_n = std::min(n_c, max_bins);
+            sq.assign((size_t)br_n * (size_t)bc_n, 0.0);
+            cnt.assign((size_t)br_n * (size_t)bc_n, 0u);
+        }
+        inline void add(int ir, int ic, double ge) noexcept {
+            if (br_n <= 0 || bc_n <= 0) return;
+            const int br = std::clamp((int)(((int64_t)ir * br_n) / n_r), 0, br_n - 1);
+            const int bc = std::clamp((int)(((int64_t)ic * bc_n) / n_c), 0, bc_n - 1);
+            const size_t idx = (size_t)br * (size_t)bc_n + (size_t)bc;
+            sq[idx] += ge;
+            ++cnt[idx];
+        }
+        void finalize(double& out_sq, int64_t& out_cnt) const {
+            out_sq = 0.0;
+            out_cnt = 0;
+            if (br_n <= 0 || bc_n <= 0) return;
+            std::vector<double> r_sq((size_t)br_n, 0.0), c_sq((size_t)bc_n, 0.0);
+            std::vector<int64_t> r_cnt((size_t)br_n, 0), c_cnt((size_t)bc_n, 0);
+            for (int br = 0; br < br_n; ++br) {
+                for (int bc = 0; bc < bc_n; ++bc) {
+                    const size_t idx = (size_t)br * (size_t)bc_n + (size_t)bc;
+                    const uint32_t k = cnt[idx];
+                    if (!k) continue;
+                    const double s = sq[idx];
+                    r_sq[(size_t)br] += s;
+                    r_cnt[(size_t)br] += (int64_t)k;
+                    c_sq[(size_t)bc] += s;
+                    c_cnt[(size_t)bc] += (int64_t)k;
+                }
+            }
+            std::vector<uint8_t> bad_r((size_t)br_n, 0u), bad_c((size_t)bc_n, 0u);
+            std::vector<int> nz_r, nz_c;
+            nz_r.reserve((size_t)br_n);
+            nz_c.reserve((size_t)bc_n);
+            for (int br = 0; br < br_n; ++br) if (r_cnt[(size_t)br] > 0) nz_r.push_back(br);
+            for (int bc = 0; bc < bc_n; ++bc) if (c_cnt[(size_t)bc] > 0) nz_c.push_back(bc);
+            if (nz_r.size() >= 16u) {
+                std::sort(nz_r.begin(), nz_r.end(), [&](int a, int b) {
+                    return r_sq[(size_t)a] * (double)r_cnt[(size_t)b] < r_sq[(size_t)b] * (double)r_cnt[(size_t)a];
+                });
+                const size_t k_trim = std::max<size_t>(2u, nz_r.size() / 20u);
+                for (size_t t = nz_r.size() - k_trim; t < nz_r.size(); ++t) bad_r[(size_t)nz_r[t]] = 1u;
+            }
+            if (nz_c.size() >= 16u) {
+                std::sort(nz_c.begin(), nz_c.end(), [&](int a, int b) {
+                    return c_sq[(size_t)a] * (double)c_cnt[(size_t)b] < c_sq[(size_t)b] * (double)c_cnt[(size_t)a];
+                });
+                const size_t k_trim = std::max<size_t>(2u, nz_c.size() / 20u);
+                for (size_t t = nz_c.size() - k_trim; t < nz_c.size(); ++t) bad_c[(size_t)nz_c[t]] = 1u;
+            }
+            for (int br = 0; br < br_n; ++br) {
+                if (bad_r[(size_t)br]) continue;
+                for (int bc = 0; bc < bc_n; ++bc) {
+                    if (bad_c[(size_t)bc]) continue;
+                    const size_t idx = (size_t)br * (size_t)bc_n + (size_t)bc;
+                    out_sq += sq[idx];
+                    out_cnt += (int64_t)cnt[idx];
+                }
+            }
+        }
+    };
+    const int n_scan_r_s = (uf.H > cfa_step) ? ((uf.H - 1 - cfa_step) / scan_step + 1) : 1;
+    const int n_scan_c_s = (uf.W > c0_green + cfa_step) ? ((uf.W - 1 - c0_green - cfa_step) / scan_step + 1) : 1;
+    const int af_y0_cls = std::clamp(af_y0, 0, std::max(0, uf.H - 1));
+    const int af_y1_cls = std::clamp(af_y1, af_y0_cls, std::max(0, uf.H - 1));
+    const int af_x0_cls = std::clamp(af_x0, 0, std::max(0, uf.W - 1));
+    const int af_x1_cls = std::clamp(af_x1, af_x0_cls, std::max(0, uf.W - 1));
+    const int n_af_r_s = (af_y1_cls - af_y0_cls) / scan_step + 1;
+    const int n_af_c_s = (af_x1_cls - af_x0_cls) / scan_step + 1;
+    AcuGrid2DS acu_grid_s, af_acu_grid_s, ext_acu_grid_s, ext_af_acu_grid_s;
+    acu_grid_s.init(n_scan_r_s, n_scan_c_s, 256);
+    if (has_af) af_acu_grid_s.init(n_af_r_s, n_af_c_s, 64);
+    if (uf.is_float_raw) {
+        ext_acu_grid_s.init(n_scan_r_s, n_scan_c_s, 256);
+        if (has_af) ext_af_acu_grid_s.init(n_af_r_s, n_af_c_s, 64);
+    }
+    std::vector<uint16_t> band_buf((size_t)(kStepY + extra_ov) * (size_t)uf.W);
+    const int full_by_end = (uf.H / bh) * bh;
+    const int full_hq_end = Hq * 4;
+    const int full_ht_end = out_thumb.H * 8;
+    uint64_t fnv_stream = 14695981039346656037ULL;
+    const size_t tot_px_s = (size_t)uf.H * (size_t)uf.W;
+    const size_t step_h_s = std::max<size_t>(1u, tot_px_s / 4096u);
+    std::array<int, 64> pr_y{}, pr_x{};
+    if (uf.H >= 16 && uf.W >= 16) {
+        for (int k = 0; k < 64; ++k) {
+            pr_y[(size_t)k] = std::clamp(((k / 8) * (uf.H - 8)) / 7 + 4, 0, uf.H - 1);
+            pr_x[(size_t)k] = std::clamp(((k % 8) * (uf.W - 8)) / 7 + 4, 0, uf.W - 1);
+        }
+    }
+
+    for (int y0 = 0; y0 < uf.H; y0 += kStepY) {
+        const int core_h = std::min(kStepY, uf.H - y0);
+        const int read_h = std::min(kStepY + extra_ov, uf.H - y0);
+        if (!read_band(y0, read_h, band_buf.data())) return false;
+        const float eff_clip_thr = ext_flt ? 65500.0f : nom_clip_raw_thr;
+        if (uf.H >= 16 && uf.W >= 16) {
+            const size_t band_base = (size_t)y0 * (size_t)uf.W;
+            const size_t band_px = (size_t)core_h * (size_t)uf.W;
+            const size_t f_off = (band_base % step_h_s == 0) ? 0u : (step_h_s - (band_base % step_h_s));
+            for (size_t li = f_off; li < band_px; li += step_h_s) {
+                const uint16_t rv = band_buf[li];
+                fnv_stream = (fnv_stream ^ (rv & 0xFFu)) * 1099511628211ULL;
+                fnv_stream = (fnv_stream ^ ((rv >> 8) & 0xFFu)) * 1099511628211ULL;
+            }
+            for (int k = 0; k < 64; ++k) {
+                const int ry = pr_y[(size_t)k];
+                if (ry >= y0 && ry < y0 + core_h) {
+                    const int rx = pr_x[(size_t)k];
+                    const float blk = uf.black_6x6[ry % 6][rx % 6];
+                    d.dup_cal_probe[(size_t)k] = (raw_sample_f32_plan(uf, band_buf[(size_t)(ry - y0) * uf.W + rx]) - blk) / std::max(min_sp, uf.white - blk);
+                }
+            }
+        }
+
+        // 1. 64x64 block means & clipping fraction
+        for (int r_loc = 0; r_loc + bh <= core_h && (y0 + r_loc) < full_by_end; r_loc += bh) {
+            for (int bx = 0; bx < uf.W / bw; ++bx) {
+                double s = 0.0;
+                int cnt = 0;
+                for (int r = 0; r < bh; ++r) {
+                    const int r_abs = y0 + r_loc + r;
+                    const uint16_t* row = band_buf.data() + (size_t)(r_loc + r) * uf.W + bx * bw;
+                    for (int c = 0; c < bw; ++c) {
+                        const float fv = raw_sample_f32_plan(uf, row[c]);
+                        if (!(fv < eff_clip_thr)) ++clip_cnt;
+                        ++clip_tot;
+                        s += (double)fv - (double)uf.black_6x6[r_abs % 6][(bx * bw + c) % 6];
+                        ++cnt;
+                    }
+                }
+                bmeans.push_back((float)(s / (double)std::max(1, cnt)));
+            }
+        }
+        if (uf.H < bh || uf.W < bw) {
+            for (int r_loc = 0; r_loc < core_h; ++r_loc) {
+                const uint16_t* row = band_buf.data() + (size_t)r_loc * uf.W;
+                for (int c = 0; c < uf.W; ++c) {
+                    const float fv = raw_sample_f32_plan(uf, row[c]);
+                    if (!(fv < eff_clip_thr)) ++clip_cnt;
+                    ++clip_tot;
+                }
+            }
+        }
+
+        const float eff_sat8_thr = ext_flt ? 65500.0f : sat8_nom_thr;
+
+        // 2. Same-CFA Green gradients & HH noise probe
+        for (int r_abs = y0; r_abs < y0 + core_h && r_abs + cfa_step < y0 + read_h; r_abs += scan_step) {
+            const int r_loc = r_abs - y0;
+            const int ir = r_abs / scan_step;
+            const bool hh_row = !uf.is_xtrans && (r_abs % 6 == 0);
+            const uint16_t* row0 = band_buf.data() + (size_t)r_loc * uf.W;
+            const uint16_t* row1 = band_buf.data() + (size_t)(r_loc + cfa_step) * uf.W;
+            for (int c = c0_green; c + cfa_step < uf.W; c += scan_step) {
+                const int ic = (c - c0_green) / scan_step;
+                float g00 = raw_sample_f32_plan(uf, row0[c]);
+                float g01 = raw_sample_f32_plan(uf, row0[c + cfa_step]);
+                float g10 = raw_sample_f32_plan(uf, row1[c]);
+                float g11 = raw_sample_f32_plan(uf, row1[c + cfa_step]);
+                const bool in_af = (has_af && r_abs >= af_y0 && r_abs <= af_y1 && c >= af_x0 && c <= af_x1);
+                const bool sample_hh = hh_row && ((c - c0_green) % 6 == 0);
+                if (uf.is_float_raw && !(g00 >= 65500.0f || g01 >= 65500.0f || g10 >= 65500.0f || g11 >= 65500.0f)) {
+                    if (sample_hh) hh_ext.push_back(std::fabs(0.5f * (g00 - g01 - g10 + g11)));
+                    const double u00 = map_ext_acu(g00);
+                    const double u01 = map_ext_acu(g01);
+                    const double u10 = map_ext_acu(g10);
+                    const double u11 = map_ext_acu(g11);
+                    if (!is_spike_quad4_s(u00, u01, u10, u11)) {
+                        const double gx_e = u01 - u00;
+                        const double gy_e = u10 - u00;
+                        const double ge_e = gx_e * gx_e + gy_e * gy_e;
+                        ext_acu_grid_s.add(ir, ic, ge_e);
+                        if (in_af) {
+                            ext_af_acu_grid_s.add((r_abs - af_y0_cls) / scan_step, (c - af_x0_cls) / scan_step, ge_e);
+                        }
+                    }
+                }
+                if (g00 >= nom_sat_raw_thr || g01 >= nom_sat_raw_thr || g10 >= nom_sat_raw_thr || g11 >= nom_sat_raw_thr) continue;
+                if (sample_hh) hh.push_back(std::fabs(0.5f * (g00 - g01 - g10 + g11)));
+                const double n00 = (double)(g00 - avg_black) * (double)inv_span;
+                const double n01 = (double)(g01 - avg_black) * (double)inv_span;
+                const double n10 = (double)(g10 - avg_black) * (double)inv_span;
+                const double n11 = (double)(g11 - avg_black) * (double)inv_span;
+                if (is_spike_quad4_s(n00, n01, n10, n11)) continue;
+                const double gx = n01 - n00;
+                const double gy = n10 - n00;
+                const double ge = gx * gx + gy * gy;
+                acu_grid_s.add(ir, ic, ge);
+                if (in_af) {
+                    af_acu_grid_s.add((r_abs - af_y0_cls) / scan_step, (c - af_x0_cls) / scan_step, ge);
+                }
+            }
+        }
+        if (uf.is_xtrans) {
+            for (int r_abs = y0 + gr0; r_abs < y0 + core_h && r_abs + 1 < uf.H; r_abs += 6) {
+                const int r_loc = r_abs - y0;
+                const uint16_t* row0 = band_buf.data() + (size_t)r_loc * uf.W;
+                const uint16_t* row1 = row0 + uf.W;
+                for (int c = gc0; c + 1 < uf.W; c += 6) {
+                    float v00 = raw_sample_f32_plan(uf, row0[c]) - uf.black_6x6[r_abs % 6][c % 6];
+                    float v01 = raw_sample_f32_plan(uf, row0[c + 1]) - uf.black_6x6[r_abs % 6][(c + 1) % 6];
+                    float v10 = raw_sample_f32_plan(uf, row1[c]) - uf.black_6x6[(r_abs + 1) % 6][c % 6];
+                    float v11 = raw_sample_f32_plan(uf, row1[c + 1]) - uf.black_6x6[(r_abs + 1) % 6][(c + 1) % 6];
+                    hh_xtrans.push_back(std::fabs(0.5f * (v00 - v01 - v10 + v11)));
+                }
+            }
+        }
+
+        // 3. 1/4-scale FastThumb Green quads
+        for (int r_loc = 0; r_loc + 4 <= core_h && (y0 + r_loc) < full_hq_end; r_loc += 4) {
+            const int rq = (y0 + r_loc) / 4;
+            if (fast_bayer_2x2) {
+                const uint16_t* r0_top = band_buf.data() + (size_t)r_loc * uf.W;
+                const uint16_t* r1_top = r0_top + uf.W;
+                const uint16_t* r0_bot = r0_top + (size_t)2 * uf.W;
+                const uint16_t* r1_bot = r0_bot + uf.W;
+                for (int c = 0; c < Wq; ++c) {
+                    const int cx = 4 * c;
+                    const float g0 = (raw_sample_f32_plan(uf, r0_top[cx + g0_dx]) + raw_sample_f32_plan(uf, r1_top[cx + g1_dx]) - b_sum) * half_inv;
+                    const float g1 = (raw_sample_f32_plan(uf, r0_top[cx + 2 + g0_dx]) + raw_sample_f32_plan(uf, r1_top[cx + 2 + g1_dx]) - b_sum) * half_inv;
+                    const float g2 = (raw_sample_f32_plan(uf, r0_bot[cx + g0_dx]) + raw_sample_f32_plan(uf, r1_bot[cx + g1_dx]) - b_sum) * half_inv;
+                    const float g3 = (raw_sample_f32_plan(uf, r0_bot[cx + 2 + g0_dx]) + raw_sample_f32_plan(uf, r1_bot[cx + 2 + g1_dx]) - b_sum) * half_inv;
+                    const float sum4 = (g0 + g1) + (g2 + g3);
+                    const float lo = std::min(std::min(g0, g1), std::min(g2, g3));
+                    const float hi = std::max(std::max(g0, g1), std::max(g2, g3));
+                    const float v = 0.25f * sum4;
+                    gq[(size_t)rq * Wq + c] = v;
+                    gtrim[(size_t)rq * Wq + c] = 0.5f * (sum4 - lo - hi);
+                    if (((rq | c) & 3) == 0) samp.push_back(v);
+                }
+            } else {
+                for (int c = 0; c < Wq; ++c) {
+                    float gv[4];
+                    int k = 0;
+                    for (int dy = 0; dy < 2; ++dy) {
+                        const int r_base_abs = y0 + r_loc + 2 * dy;
+                        const uint16_t* r0 = band_buf.data() + (size_t)(r_loc + 2 * dy) * uf.W + 4 * c;
+                        const uint16_t* r1 = r0 + uf.W;
+                        const int pr0 = r_base_abs % 6, pr1 = (r_base_abs + 1) % 6;
+                        for (int dx = 0; dx < 2; ++dx) {
+                            const int c_base = 4 * c + 2 * dx;
+                            const int pc0 = c_base % 6, pc1 = (c_base + 1) % 6;
+                            float gs = 0.0f;
+                            int gc = 0;
+                            if (uf.cfa6x6[pr0][pc0] == 1) { gs += (raw_sample_f32_plan(uf, r0[2 * dx])     - uf.black_6x6[pr0][pc0]) * inv_s; ++gc; }
+                            if (uf.cfa6x6[pr0][pc1] == 1) { gs += (raw_sample_f32_plan(uf, r0[2 * dx + 1]) - uf.black_6x6[pr0][pc1]) * inv_s; ++gc; }
+                            if (uf.cfa6x6[pr1][pc0] == 1) { gs += (raw_sample_f32_plan(uf, r1[2 * dx])     - uf.black_6x6[pr1][pc0]) * inv_s; ++gc; }
+                            if (uf.cfa6x6[pr1][pc1] == 1) { gs += (raw_sample_f32_plan(uf, r1[2 * dx + 1]) - uf.black_6x6[pr1][pc1]) * inv_s; ++gc; }
+                            gv[k++] = (gc > 0) ? (gs / (float)gc) : 0.0f;
+                        }
+                    }
+                    const float sum4 = (gv[0] + gv[1]) + (gv[2] + gv[3]);
+                    const float lo = std::min(std::min(gv[0], gv[1]), std::min(gv[2], gv[3]));
+                    const float hi = std::max(std::max(gv[0], gv[1]), std::max(gv[2], gv[3]));
+                    const float v = 0.25f * sum4;
+                    gq[(size_t)rq * Wq + c] = v;
+                    gtrim[(size_t)rq * Wq + c] = 0.5f * (sum4 - lo - hi);
+                    if (((rq | c) & 3) == 0) samp.push_back(v);
+                }
+            }
+        }
+
+        // 4. 1/8-scale 1x same-CFA Green gradient energy & 8x8 uncensored support mask
+        for (int r_loc = 0; r_loc + 8 <= core_h && (y0 + r_loc) < full_ht_end; r_loc += 8) {
+            const int tr = (y0 + r_loc) / 8;
+            for (int tc = 0; tc < out_thumb.W && (8 * tc + 8) <= uf.W; ++tc) {
+                uint8_t sat_f = 0u;
+                for (int dr = 0; dr < 8 && !sat_f; ++dr) {
+                    const uint16_t* rp = band_buf.data() + (size_t)(r_loc + dr) * uf.W + 8 * tc;
+                    for (int dc = 0; dc < 8; ++dc) {
+                        if (raw_sample_f32_plan(uf, rp[dc]) >= eff_sat8_thr) { sat_f = 1u; break; }
+                    }
+                }
+                const size_t ti = (size_t)tr * (size_t)out_thumb.W + (size_t)tc;
+                out_thumb.raw_sat8[ti] = sat_f;
+                if (!uf.is_xtrans) {
+                    double gsq = 0.0, hsq = 0.0;
+                    int gcnt = 0;
+                    for (int dr = 0; dr < 6; ++dr) {
+                        const int r_abs = y0 + r_loc + dr;
+                        const uint16_t* rp0 = band_buf.data() + (size_t)(r_loc + dr) * uf.W + 8 * tc;
+                        const uint16_t* rp2 = rp0 + 2 * uf.W;
+                        for (int dc = 0; dc < 6; ++dc) {
+                            if (uf.cfa6x6[r_abs % 6][(8 * tc + dc) % 6] != 1) continue;
+                            const float g00 = raw_sample_f32_plan(uf, rp0[dc]);
+                            const float g01 = raw_sample_f32_plan(uf, rp0[dc + 2]);
+                            const float g10 = raw_sample_f32_plan(uf, rp2[dc]);
+                            const float g11 = raw_sample_f32_plan(uf, rp2[dc + 2]);
+                            const double gx = (double)(g01 - g00) * inv_s;
+                            const double gy = (double)(g10 - g00) * inv_s;
+                            const double hh = 0.5 * (double)(g00 - g01 - g10 + g11) * inv_s;
+                            gsq += gx * gx + gy * gy;
+                            hsq += hh * hh;
+                            ++gcnt;
+                        }
+                    }
+                    out_thumb.grad_1x_sq[ti] = (gcnt > 0) ? (float)(gsq / (double)gcnt) : 0.0f;
+                    out_thumb.hh_1x_sq[ti] = (gcnt > 0) ? (float)(hsq / (double)gcnt) : 0.0f;
+                } else if (r_loc + 8 + extra_ov <= read_h && 8 * tc + c0_green + 6 < uf.W) {
+                    const int r_abs_base = y0 + r_loc;
+                    const int r_off = (r_abs_base % 6 == 0) ? 0 : (6 - (r_abs_base % 6));
+                    const int c_g = 8 * tc + ((8 * tc) % 6 <= c0_green ? (c0_green - ((8 * tc) % 6)) : (6 + c0_green - ((8 * tc) % 6)));
+                    if (r_loc + r_off + 6 < read_h && c_g + 6 < uf.W) {
+                        const float g00 = raw_sample_f32_plan(uf, band_buf[(size_t)(r_loc + r_off) * uf.W + c_g]);
+                        const float g01 = raw_sample_f32_plan(uf, band_buf[(size_t)(r_loc + r_off) * uf.W + c_g + 6]);
+                        const float g10 = raw_sample_f32_plan(uf, band_buf[(size_t)(r_loc + r_off + 6) * uf.W + c_g]);
+                        const float g11 = raw_sample_f32_plan(uf, band_buf[(size_t)(r_loc + r_off + 6) * uf.W + c_g + 6]);
+                        const double gx = (double)(g01 - g00) * inv_s;
+                        const double gy = (double)(g10 - g00) * inv_s;
+                        const double hh = 0.5 * (double)(g00 - g01 - g10 + g11) * inv_s;
+                        out_thumb.grad_1x_sq[ti] = (float)(gx * gx + gy * gy);
+                        out_thumb.hh_1x_sq[ti] = (float)(hh * hh);
+                    }
+                }
+            }
+        }
+    }
+    acu_grid_s.finalize(grad_sq, grad_cnt);
+    if (has_af) af_acu_grid_s.finalize(af_grad_sq, af_grad_cnt);
+    if (ext_flt && uf.is_float_raw) {
+        ext_acu_grid_s.finalize(ext_grad_sq, ext_grad_cnt);
+        if (has_af) ext_af_acu_grid_s.finalize(ext_af_grad_sq, ext_af_grad_cnt);
+        grad_sq = ext_grad_sq;
+        grad_cnt = ext_grad_cnt;
+        af_grad_sq = ext_af_grad_sq;
+        af_grad_cnt = ext_af_grad_cnt;
+        if (!uf.is_xtrans && !hh_ext.empty()) hh = std::move(hh_ext);
+    }
+    if (uf.is_xtrans) hh = std::move(hh_xtrans);
+
+    d.clipped_fraction = (clip_tot > 0) ? (float)((double)clip_cnt / (double)clip_tot) : 0.0f;
+    const float p25 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.25f);
+    const float p50 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.50f);
+    const float p75 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.75f);
+    d.med_sig = p50;
+    d.block_iqr = p75 - p25;
+    const float hf_floor = uf.is_float_raw ? (1e-6f * span_raw) : 1.0f;
+    d.hf_sigma = std::max(hf_floor, hh.empty() ? hf_floor : (quick_pct(hh, 0.50f) / 0.6745f));
+    const double noise_grad_bias = 4.0 * (double)(d.hf_sigma * inv_span) * (double)(d.hf_sigma * inv_span);
+    const double whole_acu = std::sqrt(std::max(0.0, grad_sq / (double)std::max<int64_t>(1, grad_cnt) - noise_grad_bias)) * 1000.0;
+    d.af_acutance = (af_grad_cnt >= 16)
+        ? (std::sqrt(std::max(0.0, af_grad_sq / (double)af_grad_cnt - noise_grad_bias)) * 1000.0)
+        : whole_acu;
+    d.acutance = (af_grad_cnt >= 16) ? (0.65 * d.af_acutance + 0.35 * whole_acu) : whole_acu;
+    if (uf.H >= 16 && uf.W >= 16) {
+        d.raw_fnv64 = fnv_stream;
+        d.has_dup_probe = 1;
+    }
+    finish_fast_thumb_from_quads(out_thumb, Hq, Wq, gq, gtrim, samp, ext_flt);
+    return true;
+}
+
+template <typename UFrame, typename PctFn>
+static ClusterPlanResult analyze_and_plan_cluster_precomputed(
     const std::vector<UFrame>& uframes,
     const std::vector<RawHeaderInfo>& hdr_meta,
+    std::vector<FrameDiag>&& diags_in,
+    const std::vector<FastThumb>& thumbs,
     ExecPolicy policy,
     bool is_batch_scan,
     int target_group_size,
@@ -1586,158 +2586,29 @@ static ClusterPlanResult analyze_and_plan_cluster(
     PctFn&& quick_pct,
     int anchor_mode = 0,
     const std::string& current_preset = "photo",
-    int n_threads = 0,
     int min_valid_frames = 5,
-    PlanDepthGate depth_gate = {}
+    PlanDepthGate depth_gate = {},
+    bool allow_roi_rescue = false
 ) {
     ClusterPlanResult res;
     const int n_total = (int)uframes.size();
-    res.diags.resize(n_total);
-    if (n_total == 0) return res;
+    res.diags = std::move(diags_in);
+    if (n_total == 0 || (int)res.diags.size() != n_total || (int)thumbs.size() != n_total) return res;
 
-    // 1 & 2. Parallel per-frame signal/noise/acutance + 1/4 & 1/8 FastThumb telemetry
-    std::vector<FastThumb> thumbs(n_total);
-    auto eval_one_frame = [&](int i) {
-        const auto& uf = uframes[i];
-        FrameDiag& d = res.diags[i];
-        d.idx = i;
-        d.path = uf.path;
-        if (i < (int)hdr_meta.size()) {
-            d.timestamp = hdr_meta[i].timestamp;
-            d.subsec_ms = hdr_meta[i].subsec_ms;
-            d.iso = hdr_meta[i].iso;
-            d.shutter = hdr_meta[i].shutter;
-        }
-        int bh = 64, bw = 64;
-        std::vector<float> bmeans;
-        bmeans.reserve((size_t)std::max(1, uf.H / bh) * std::max(1, uf.W / bw));
-        float avg_black = 0.0f;
-        for (int py = 0; py < 6; ++py)
-            for (int px = 0; px < 6; ++px) avg_black += uf.black_6x6[py][px];
-        avg_black *= (1.0f / 36.0f);
-        if (avg_black <= 0.0f) avg_black = 0.25f * (uf.black_c[0] + uf.black_c[1] + uf.black_c[2] + uf.black_c[3]);
-        const float clip_raw_thr = avg_black + 0.98f * std::max(1.0f, uf.white - avg_black);
-        size_t clip_cnt = 0, clip_tot = 0;
-        for (int by = 0; by < uf.H / bh; ++by) {
-            for (int bx = 0; bx < uf.W / bw; ++bx) {
-                double s = 0.0;
-                int cnt = 0;
-                for (int r = 0; r < bh; ++r) {
-                    int r_abs = by * bh + r;
-                    const uint16_t* row = uf.bayer.data() + (size_t)r_abs * uf.W + bx * bw;
-                    for (int c = 0; c < bw; ++c) {
-                        const uint16_t rv = row[c];
-                        if ((float)rv >= clip_raw_thr) ++clip_cnt;
-                        ++clip_tot;
-                        s += (double)rv - (double)uf.black_6x6[r_abs % 6][(bx * bw + c) % 6];
-                        ++cnt;
-                    }
-                }
-                bmeans.push_back((float)(s / (double)std::max(1, cnt)));
-            }
-        }
-        if (clip_tot == 0 && !uf.bayer.empty()) {
-            for (int r = 0; r < uf.H; ++r) {
-                const uint16_t* row = uf.bayer.data() + (size_t)r * uf.W;
-                for (int c = 0; c < uf.W; ++c) {
-                    if ((float)row[c] >= clip_raw_thr) ++clip_cnt;
-                    ++clip_tot;
-                }
-            }
-        }
-        d.clipped_fraction = (clip_tot > 0) ? (float)((double)clip_cnt / (double)clip_tot) : 0.0f;
-        float p25 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.25f);
-        float p50 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.50f);
-        float p75 = bmeans.empty() ? 0.0f : quick_pct(bmeans, 0.75f);
-
-        std::vector<float> hh;
-        hh.reserve((size_t)(uf.H / 6 + 1) * (size_t)(uf.W / 6 + 1));
-        double grad_sq = 0.0, af_grad_sq = 0.0;
-        int64_t grad_cnt = 0, af_grad_cnt = 0;
-        float inv_span = 1.0f / std::max(1.0f, uf.white - avg_black);
-        const int cfa_step = uf.is_xtrans ? 6 : 2;
-        const bool has_af = (uf.af_norm_x >= 0.02f && uf.af_norm_x <= 0.98f && uf.af_norm_y >= 0.02f && uf.af_norm_y <= 0.98f);
-        const int af_x0 = has_af ? (int)((uf.af_norm_x - 0.08f) * uf.W) : 0;
-        const int af_x1 = has_af ? (int)((uf.af_norm_x + 0.08f) * uf.W) : 0;
-        const int af_y0 = has_af ? (int)((uf.af_norm_y - 0.08f) * uf.H) : 0;
-        const int af_y1 = has_af ? (int)((uf.af_norm_y + 0.08f) * uf.H) : 0;
-
-        const float sat_raw_thr = avg_black + 0.78f * std::max(1.0f, uf.white - avg_black);
-        int c0_green = 0;
-        for (int c_try = 0; c_try < 6; ++c_try) if (uf.cfa6x6[0][c_try] == 1) { c0_green = c_try; break; }
-        for (int r = 0; r + cfa_step < uf.H; r += 6) {
-            for (int c = c0_green; c + cfa_step < uf.W; c += 6) {
-                float g00 = (float)uf.bayer[(size_t)r * uf.W + c];
-                float g01 = (float)uf.bayer[(size_t)r * uf.W + c + cfa_step];
-                float g10 = (float)uf.bayer[(size_t)(r + cfa_step) * uf.W + c];
-                float g11 = (float)uf.bayer[(size_t)(r + cfa_step) * uf.W + c + cfa_step];
-                if (g00 >= sat_raw_thr || g01 >= sat_raw_thr || g10 >= sat_raw_thr || g11 >= sat_raw_thr) continue;
-                if (!uf.is_xtrans) hh.push_back(std::fabs(0.5f * (g00 - g01 - g10 + g11)));
-                double gx = (double)(g01 - g00) * inv_span;
-                double gy = (double)(g10 - g00) * inv_span;
-                double ge = gx * gx + gy * gy;
-                grad_sq += ge;
-                ++grad_cnt;
-                if (has_af && r >= af_y0 && r <= af_y1 && c >= af_x0 && c <= af_x1) {
-                    af_grad_sq += ge;
-                    ++af_grad_cnt;
-                }
-            }
-        }
-        if (uf.is_xtrans) {
-            int gr0 = 0, gc0 = 0;
-            bool found_g2x2 = false;
-            for (int rr = 0; rr < 5 && !found_g2x2; ++rr) {
-                for (int cc = 0; cc < 5 && !found_g2x2; ++cc) {
-                    if (uf.cfa6x6[rr][cc] == 1 && uf.cfa6x6[rr][cc+1] == 1 &&
-                        uf.cfa6x6[rr+1][cc] == 1 && uf.cfa6x6[rr+1][cc+1] == 1) {
-                        gr0 = rr; gc0 = cc; found_g2x2 = true;
-                    }
-                }
-            }
-            for (int r = gr0; r + 1 < uf.H; r += 6) {
-                for (int c = gc0; c + 1 < uf.W; c += 6) {
-                    float v00 = (float)uf.bayer[(size_t)r * uf.W + c] - uf.black_6x6[r%6][c%6];
-                    float v01 = (float)uf.bayer[(size_t)r * uf.W + c + 1] - uf.black_6x6[r%6][(c+1)%6];
-                    float v10 = (float)uf.bayer[(size_t)(r + 1) * uf.W + c] - uf.black_6x6[(r+1)%6][c%6];
-                    float v11 = (float)uf.bayer[(size_t)(r + 1) * uf.W + c + 1] - uf.black_6x6[(r+1)%6][(c+1)%6];
-                    hh.push_back(std::fabs(0.5f * (v00 - v01 - v10 + v11)));
-                }
-            }
-        }
-        d.med_sig = p50;
-        d.block_iqr = p75 - p25;
-        d.hf_sigma = std::max(1.0f, hh.empty() ? 1.0f : (quick_pct(hh, 0.50f) / 0.6745f));
-        double noise_grad_bias = 4.0 * (double)(d.hf_sigma * inv_span) * (double)(d.hf_sigma * inv_span);
-        double whole_acu = std::sqrt(std::max(0.0, grad_sq / (double)std::max<int64_t>(1, grad_cnt) - noise_grad_bias)) * 1000.0;
-        d.af_acutance = (af_grad_cnt >= 16)
-            ? (std::sqrt(std::max(0.0, af_grad_sq / (double)af_grad_cnt - noise_grad_bias)) * 1000.0)
-            : whole_acu;
-        d.acutance = (af_grad_cnt >= 16) ? (0.65 * d.af_acutance + 0.35 * whole_acu) : whole_acu;
-        thumbs[i] = build_fast_thumb(uf);
+    auto adu_unit = [&](int idx) noexcept -> float {
+        const auto& u = uframes[(size_t)idx];
+        if (!u.is_float_raw) return 1.0f;
+        const float b = 0.25f * (u.black_c[0] + u.black_c[1] + u.black_c[2] + u.black_c[3]);
+        return std::max(1e-6f, u.white - b) / 16383.0f;
+    };
+    auto span_of = [&](int idx) noexcept -> float {
+        const auto& u = uframes[(size_t)idx];
+        const float b = 0.25f * (u.black_c[0] + u.black_c[1] + u.black_c[2] + u.black_c[3]);
+        return std::max(min_span_plan(u), u.white - b);
     };
 
-    const int hw_nt = (int)std::max(1u, std::thread::hardware_concurrency());
-    const int eff_nt = std::min(n_total, std::min(8, n_threads > 0 ? n_threads : hw_nt));
-    if (eff_nt <= 1) {
-        for (int i = 0; i < n_total; ++i) eval_one_frame(i);
-    } else {
-        std::atomic<int> next_f{0};
-        std::vector<heraw_sync::JoiningThread> workers;
-        workers.reserve((size_t)eff_nt);
-        for (int t = 0; t < eff_nt; ++t) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    const int i = next_f.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= n_total) break;
-                    eval_one_frame(i);
-                }
-            });
-        }
-    }
-
-    float max_iqr = 0.0f;
-    for (int i = 0; i < n_total; ++i) max_iqr = std::max(max_iqr, res.diags[i].block_iqr);
+    float max_iqr_adu = 0.0f;
+    for (int i = 0; i < n_total; ++i) max_iqr_adu = std::max(max_iqr_adu, res.diags[i].block_iqr / adu_unit(i));
 
     int astro_like_cnt = 0;
     for (int i = 0; i < n_total; ++i) {
@@ -1754,14 +2625,15 @@ static ClusterPlanResult analyze_and_plan_cluster(
 
     std::vector<int> dark_idx, light_raw;
     for (int i = 0; i < n_total; ++i) {
+        const float au_i = adu_unit(i);
         // Guard against high-ISO night-sky noise self-triggering: never flag frames containing real optical stars,
         // and only apply mixed-cluster relative blank check when another frame has structured daytime IQR (>1.8*hf_sigma)
         bool is_blank = thumbs[i].is_dark_frame ||
                         ((n_total >= 2) &&
                          (thumbs[i].stars_snr65_cnt == 0 && thumbs[i].max_star_snr < 7.5f) &&
-                         (max_iqr > std::max(30.0f, 1.8f * res.diags[i].hf_sigma)) &&
+                         (max_iqr_adu * au_i > std::max(30.0f * au_i, 1.8f * res.diags[i].hf_sigma)) &&
                          (std::fabs(res.diags[i].med_sig) < 0.25f * res.diags[i].hf_sigma) &&
-                         (res.diags[i].block_iqr < std::max(6.0f, 0.20f * res.diags[i].hf_sigma)));
+                         (res.diags[i].block_iqr < std::max(6.0f * au_i, 0.20f * res.diags[i].hf_sigma)));
         if (is_blank) {
             res.diags[i].flags |= SUIT_DARK;
             dark_idx.push_back(i);
@@ -1831,7 +2703,7 @@ static ClusterPlanResult analyze_and_plan_cluster(
         float eff_max_sh = (thumbs[seg_anchor].stars_1x.size() >= 2 && thumbs[seg_anchor].max_star_snr >= 10.0f)
             ? std::max(max_shift_px, 360.0f) : max_shift_px;
         bool coherent_to_anchor = (ncc >= 0.36f && sh <= eff_max_sh && sp <= 38.0f);
-        if (coherent_to_anchor) {
+        if (coherent_to_anchor || (allow_roi_rescue && !is_batch_scan && policy != ExecPolicy::MULTI_GROUP)) {
             raw_segments.back().push_back(idx);
         } else if ((is_batch_scan || policy == ExecPolicy::MULTI_GROUP || same_dim_lights.size() >= 8) && s_ncc >= 0.36f && s_sh <= eff_max_sh) {
             // Start a fresh super-resolution group when panning drifts beyond anchor window
@@ -1883,7 +2755,8 @@ static ClusterPlanResult analyze_and_plan_cluster(
                 float dx_t = 0, dy_t = 0, sh_t = 0, ncc_t = 1.0f, sp_t = 0;
                 if (idx != ref_i) measure_pair_motion_1x(thumbs[ref_i], thumbs[idx], dx_t, dy_t, sh_t, ncc_t, sp_t);
                 if (idx == ref_i || ncc_t >= 0.72f) {
-                    float s = std::max(1.0f, res.diags[idx].med_sig);
+                    const float sf = adu_unit(idx);
+                    float s = std::max(sf, res.diags[idx].med_sig) / sf;
                     sig_lo = std::min(sig_lo, s);
                     sig_hi = std::max(sig_hi, s);
                     seg_sigs.push_back(s);
@@ -1901,12 +2774,132 @@ static ClusterPlanResult analyze_and_plan_cluster(
                 const auto& h=hdr_meta[idx];
                 return std::max(0.01f,h.shutter*h.iso/(h.aperture>0?h.aperture*h.aperture:1.0f)/reference_exposure);
             }
-            return std::max(0.01f, std::max(1.0f, res.diags[idx].med_sig) / std::max(1.0f, med_sig_anchor));
+            const float sf = adu_unit(idx);
+            const float s_adu = std::max(sf, res.diags[idx].med_sig) / sf;
+            return std::max(0.01f, s_adu / std::max(1.0f, med_sig_anchor));
         };
         for (int idx : seg) {
-            meds.push_back(std::max(1.0f, res.diags[idx].med_sig)/exposure_scale(idx));
-            res.diags[idx].acutance/=exposure_scale(idx);
+            const float sf = adu_unit(idx);
+            meds.push_back((std::max(sf, res.diags[idx].med_sig) / sf) / exposure_scale(idx));
+            res.diags[idx].acutance /= exposure_scale(idx);
             acuts.push_back((float)res.diags[idx].acutance);
+        }
+        if (bracket && seg.size() >= 2) {
+            const size_t K = seg.size();
+            std::vector<float> base_cp = acuts;
+            const double base_acu = std::max(0.5, (double)quick_pct(base_cp, 0.50f));
+            std::vector<std::vector<double>> pair_ratios(K);
+            for (size_t ka = 0; ka < K; ++ka) {
+                const int ia = seg[ka];
+                const FastThumb& ta = thumbs[(size_t)ia];
+                if (ta.grad_1x_sq.empty() || ta.hh_1x_sq.empty() || ta.raw_sat8.empty() || ta.H < 8 || ta.W < 8) continue;
+                const bool is_xt = uframes[(size_t)ia].is_xtrans;
+                const double hh_qnorm = is_xt ? 0.0358 : 0.5077;
+                const float hh_qpct = is_xt ? 0.15f : 0.10f;
+                for (size_t kb = ka + 1; kb < K; ++kb) {
+                    const int ib = seg[kb];
+                    const FastThumb& tb = thumbs[(size_t)ib];
+                    if (tb.H != ta.H || tb.W != ta.W || tb.grad_1x_sq.empty() || tb.hh_1x_sq.empty() || tb.raw_sat8.empty()) continue;
+                    const float sh_pair = std::hypot(res.diags[(size_t)ib].dx_1x - res.diags[(size_t)ia].dx_1x,
+                                                     res.diags[(size_t)ib].dy_1x - res.diags[(size_t)ia].dy_1x);
+                    const int ddy_reg = (int)std::lrintf((res.diags[(size_t)ib].dy_1x - res.diags[(size_t)ia].dy_1x) / 8.0f);
+                    const int ddx_reg = (int)std::lrintf((res.diags[(size_t)ib].dx_1x - res.diags[(size_t)ia].dx_1x) / 8.0f);
+                    auto cell_uncensored = [](const FastThumb& tf, int r, int c, int pad) noexcept -> bool {
+                        for (int dy = -pad; dy <= pad; ++dy) {
+                            for (int dx = -pad; dx <= pad; ++dx) {
+                                if (tf.raw_sat8[(size_t)(r + dy) * (size_t)tf.W + (size_t)(c + dx)]) return false;
+                            }
+                        }
+                        return true;
+                    };
+                    struct PairStats {
+                        double sum_ma = 0.0, sum_mb = 0.0, sum_aa = 0.0, sum_bb = 0.0, sum_ab = 0.0;
+                        double sum_ga = 0.0, sum_gb = 0.0, corr = -2.0;
+                        int64_t cnt = 0;
+                        std::vector<float> ha_cells, hb_cells;
+                    };
+                    auto eval_shift_support = [&](int ddy, int ddx, int pad_b) -> PairStats {
+                        PairStats ps;
+                        ps.ha_cells.reserve((size_t)ta.H * (size_t)ta.W);
+                        ps.hb_cells.reserve((size_t)ta.H * (size_t)ta.W);
+                        for (int r = pad_b; r + pad_b < ta.H; ++r) {
+                            const int rb = r + ddy;
+                            if (rb < pad_b || rb + pad_b >= tb.H) continue;
+                            for (int c = pad_b; c + pad_b < ta.W; ++c) {
+                                const int cb = c + ddx;
+                                if (cb < pad_b || cb + pad_b >= tb.W) continue;
+                                if (!cell_uncensored(ta, r, c, pad_b) || !cell_uncensored(tb, rb, cb, pad_b)) continue;
+                                const size_t ia_i = (size_t)r * (size_t)ta.W + (size_t)c;
+                                const size_t ib_i = (size_t)rb * (size_t)tb.W + (size_t)cb;
+                                const double ma = (double)ta.img[ia_i];
+                                const double mb = (double)tb.img[ib_i];
+                                ps.sum_ma += ma; ps.sum_mb += mb;
+                                ps.sum_aa += ma * ma; ps.sum_bb += mb * mb; ps.sum_ab += ma * mb;
+                                ps.sum_ga += (double)ta.grad_1x_sq[ia_i];
+                                ps.sum_gb += (double)tb.grad_1x_sq[ib_i];
+                                ps.ha_cells.push_back(ta.hh_1x_sq[ia_i]);
+                                ps.hb_cells.push_back(tb.hh_1x_sq[ib_i]);
+                                ++ps.cnt;
+                            }
+                        }
+                        if (ps.cnt >= 16) {
+                            const double va = ps.sum_aa - (ps.sum_ma * ps.sum_ma) / (double)ps.cnt;
+                            const double vb = ps.sum_bb - (ps.sum_mb * ps.sum_mb) / (double)ps.cnt;
+                            if (va > 1e-10 && vb > 1e-10) {
+                                ps.corr = (ps.sum_ab - (ps.sum_ma * ps.sum_mb) / (double)ps.cnt) / std::sqrt(va * vb);
+                            }
+                        }
+                        return ps;
+                    };
+                    PairStats ps = eval_shift_support(ddy_reg, ddx_reg, (sh_pair > 1.5f) ? 1 : 0);
+                    if (ddy_reg != 0 || ddx_reg != 0) {
+                        PairStats ps0 = eval_shift_support(0, 0, 0);
+                        if (ps0.cnt >= 16 && ps0.corr > ps.corr + 0.03) ps = std::move(ps0);
+                    }
+                    if (ps.cnt < 16) continue;
+                    const double var_1x_a = std::max(0.0, (double)quick_pct(ps.ha_cells, hh_qpct) / hh_qnorm);
+                    const double var_1x_b = std::max(0.0, (double)quick_pct(ps.hb_cells, hh_qpct) / hh_qnorm);
+                    const double sig1_a = std::sqrt(var_1x_a);
+                    const double sig1_b = std::sqrt(var_1x_b);
+                    const double nb_a = 4.0 * var_1x_a;
+                    const double nb_b = 4.0 * var_1x_b;
+                    const double exp_b = (double)exposure_scale(ib);
+                    const double mean_ma = ps.sum_ma / (double)ps.cnt;
+                    const double mean_mb = ps.sum_mb / (double)ps.cnt;
+                    double r_ab = (double)exposure_scale(ia) / std::max(1e-4, exp_b);
+                    if (ps.corr >= 0.80 && mean_ma > std::max(0.003, 2.0 * sig1_a) && mean_mb > std::max(0.003, 2.0 * sig1_b)) {
+                        r_ab = std::clamp(mean_ma / mean_mb, 1.0 / 64.0, 64.0);
+                    }
+                    const double acu_a = std::sqrt(std::max(0.0, ps.sum_ga / (double)ps.cnt - nb_a)) * 1000.0 / std::max(1e-4, r_ab * exp_b);
+                    const double acu_b = std::sqrt(std::max(0.0, ps.sum_gb / (double)ps.cnt - nb_b)) * 1000.0 / std::max(1e-4, exp_b);
+                    const double noise_floor_acu = 350.0 * std::max(sig1_a / std::max(1e-4, r_ab * exp_b), sig1_b / std::max(1e-4, exp_b));
+                    if (std::max(acu_a, acu_b) > std::max(0.5, noise_floor_acu)) {
+                        const double ratio_ab = std::clamp(acu_a / std::max(0.05, acu_b), 0.02, 50.0);
+                        pair_ratios[ka].push_back(ratio_ab);
+                        pair_ratios[kb].push_back(1.0 / ratio_ab);
+                    }
+                }
+            }
+            bool any_pair = false;
+            std::vector<float> rel_acu(K, 1.0f);
+            for (size_t k = 0; k < K; ++k) {
+                auto& pr = pair_ratios[k];
+                if (!pr.empty()) {
+                    std::sort(pr.begin(), pr.end());
+                    rel_acu[k] = (float)pr[(pr.size() - 1u) / 2u];
+                    any_pair = true;
+                }
+            }
+            if (any_pair) {
+                std::vector<float> rel_cp = rel_acu;
+                const double med_rel = std::max(1e-4, (double)quick_pct(rel_cp, 0.50f));
+                acuts.clear();
+                for (size_t k = 0; k < K; ++k) {
+                    const int idx = seg[k];
+                    res.diags[(size_t)idx].acutance = base_acu * ((double)rel_acu[k] / med_rel);
+                    acuts.push_back((float)res.diags[(size_t)idx].acutance);
+                }
+            }
         }
         float med_exp = quick_pct(meds, 0.50f);
         float med_acu = quick_pct(acuts, 0.50f);
@@ -1934,18 +2927,93 @@ static ClusterPlanResult analyze_and_plan_cluster(
 
         std::vector<int> seg_clean;
         for (int idx : seg) {
-            float eratio = std::max(1.0f, res.diags[idx].med_sig) / exposure_scale(idx) / std::max(1.0f, med_exp);
+            const float sf_i = adu_unit(idx);
+            const float sig_adu = std::max(sf_i, res.diags[idx].med_sig) / sf_i;
+            float eratio = sig_adu / exposure_scale(idx) / std::max(1.0f, med_exp);
+            if (!bracket && res.diags[idx].shift_1x > 4.0f && idx != seg[0]) {
+                const FastThumb& ta = thumbs[(size_t)seg[0]];
+                const FastThumb& tb = thumbs[(size_t)idx];
+                if (ta.H >= 8 && ta.W >= 8 && tb.H == ta.H && tb.W == ta.W &&
+                    !ta.raw_sat8.empty() && !tb.raw_sat8.empty()) {
+                    const int ddy = (int)std::lrintf(res.diags[idx].dy_1x / 8.0f);
+                    const int ddx = (int)std::lrintf(res.diags[idx].dx_1x / 8.0f);
+                    double sum_ma = 0.0, sum_mb = 0.0;
+                    int64_t ov_cnt = 0;
+                    for (int r = 1; r + 1 < ta.H; ++r) {
+                        const int rb = r + ddy;
+                        if (rb < 1 || rb + 1 >= tb.H) continue;
+                        for (int c = 1; c + 1 < ta.W; ++c) {
+                            const int cb = c + ddx;
+                            if (cb < 1 || cb + 1 >= tb.W) continue;
+                            bool unc = true;
+                            for (int py = -1; py <= 1 && unc; ++py) {
+                                for (int px = -1; px <= 1; ++px) {
+                                    if (ta.raw_sat8[(size_t)(r + py) * (size_t)ta.W + (size_t)(c + px)] ||
+                                        tb.raw_sat8[(size_t)(rb + py) * (size_t)tb.W + (size_t)(cb + px)]) {
+                                        unc = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!unc) continue;
+                            sum_ma += (double)ta.img[(size_t)r * (size_t)ta.W + (size_t)c];
+                            sum_mb += (double)tb.img[(size_t)rb * (size_t)tb.W + (size_t)cb];
+                            ++ov_cnt;
+                        }
+                    }
+                    if (ov_cnt >= 16 && sum_ma > 1e-5 * (double)ov_cnt) {
+                        eratio = (float)((sum_mb / std::max(1e-5, sum_ma)) / (double)exposure_scale(idx));
+                    }
+                }
+            }
             if (!bracket && med_exp > 25.0f && (eratio < 0.52f || eratio > 1.92f)) {
                 res.diags[idx].flags |= SUIT_EXPOSURE_OUTLIER;
                 ++dropped_anomalies;
                 continue;
             }
-            if (seg.size() >= 3 && res.diags[idx].acutance < (seg_is_focus_sweep ? 0.25 : 1.0) * (double)min_rel_sharpness * (double)med_acu) {
+            if (seg.size() >= 3 && med_acu > 0.35f &&
+                res.diags[idx].acutance < (seg_is_focus_sweep ? 0.25 : 1.0) * (double)min_rel_sharpness * (double)med_acu) {
                 res.diags[idx].flags |= SUIT_MOTION_BLUR;
                 ++dropped_anomalies;
                 continue;
             }
             seg_clean.push_back(idx);
+        }
+
+        // Always prune duplicate exposures when policy != FORCE_ALL so duplicate files never spoof burst frame count
+        if (policy != ExecPolicy::FORCE_ALL && seg_clean.size() >= 2u) {
+            auto is_dup_exposure_pair = [&](int ia, int ib) -> bool {
+                const auto& da = res.diags[(size_t)ia];
+                const auto& db = res.diags[(size_t)ib];
+                if (!da.has_dup_probe || !db.has_dup_probe) return false;
+                const float wa = span_of(ia);
+                const float wb = span_of(ib);
+                if (da.raw_fnv64 != 0 && da.raw_fnv64 == db.raw_fnv64 && std::fabs(wa - wb) <= 1e-4f * std::max(wa, wb)) return true;
+                double d2_sum = 0.0, max_abs = 0.0;
+                for (size_t k = 0; k < 64u; ++k) {
+                    const double df = (double)da.dup_cal_probe[k] - (double)db.dup_cal_probe[k];
+                    d2_sum += df * df;
+                    max_abs = std::max(max_abs, std::fabs(df));
+                }
+                const double rms = std::sqrt(d2_sum / 64.0);
+                const double noise_sd = std::min((double)da.hf_sigma / (double)wa, (double)db.hf_sigma / (double)wb);
+                return (max_abs <= 1e-6) || (rms <= std::max(1.5e-5, 0.22 * noise_sd) && max_abs <= 3.0 / 16383.0);
+            };
+            std::vector<int> uniq_clean;
+            uniq_clean.reserve(seg_clean.size());
+            for (int idx : seg_clean) {
+                bool dup_e = false;
+                for (int kept : uniq_clean) {
+                    if (is_dup_exposure_pair(kept, idx)) { dup_e = true; break; }
+                }
+                if (dup_e) {
+                    res.diags[(size_t)idx].flags |= SUIT_DUPLICATE_EXPOSURE;
+                    ++dropped_anomalies;
+                } else {
+                    uniq_clean.push_back(idx);
+                }
+            }
+            seg_clean.swap(uniq_clean);
         }
 
         // Remove near-identical phase duplicates ONLY when segment has > grp_sz frames
@@ -2209,7 +3277,7 @@ static ClusterPlanResult analyze_and_plan_cluster(
         }
         if (same_dim_lights.size() >= 3) {
             int f0 = same_dim_lights[0], f1 = same_dim_lights[1];
-            if (res.diags[f0].acutance < 0.88 * res.diags[f1].acutance) {
+            if (res.diags[f1].acutance > 0.35 && res.diags[f0].acutance < 0.88 * res.diags[f1].acutance) {
                 res.diags[f0].shutter_shock = true;
                 rx.shutter_shock_first = true;
             }
@@ -2218,13 +3286,14 @@ static ClusterPlanResult analyze_and_plan_cluster(
         // Exposure spread (AEB bracket check) & ISO / Shutter telemetry
         float sig_min = 1e30f, sig_max = 0.0f, max_iso = 0.0f, max_shut = 0.0f;
         for (int idx : same_dim_lights) {
-            float s = std::max(1.0f, res.diags[idx].med_sig);
+            const float sf_i = adu_unit(idx);
+            float s = std::max(sf_i, res.diags[idx].med_sig) / sf_i;
             sig_min = std::min(sig_min, s);
             sig_max = std::max(sig_max, s);
             max_iso = std::max(max_iso, res.diags[idx].iso);
             max_shut = std::max(max_shut, res.diags[idx].shutter);
         }
-        if (sig_max > 25.0f && sig_min > 1.0f) {
+        if (sig_max > 25.0f && sig_min >= 1.0f) {
             rx.max_ev_spread = std::log2(sig_max / sig_min);
         }
 
@@ -2258,8 +3327,13 @@ static ClusterPlanResult analyze_and_plan_cluster(
                 rx.prelim_suitability = "MARGINAL_2X";
             }
         } else if (!same_dim_lights.empty()) {
-            rx.snr_gain_db_est = (float)(10.0 * std::log10((double)same_dim_lights.size()));
-            rx.prelim_suitability = (same_dim_lights.size() < 2) ? "INSUFFICIENT_EVIDENCE" : "RECOMMEND_1X";
+            size_t uniq_lights = 0;
+            for (int idx : same_dim_lights) {
+                if (!(res.diags[(size_t)idx].flags & SUIT_DUPLICATE_EXPOSURE)) ++uniq_lights;
+            }
+            if (uniq_lights == 0) uniq_lights = 1;
+            rx.snr_gain_db_est = (float)(10.0 * std::log10((double)uniq_lights));
+            rx.prelim_suitability = (uniq_lights < 2) ? "INSUFFICIENT_EVIDENCE" : "RECOMMEND_1X";
         }
         if (same_dim_lights.size() >= 2 && thumbs[crown_idx].H >= 24 && thumbs[crown_idx].W >= 24) {
             const FastThumb& t0 = thumbs[crown_idx];
@@ -2268,7 +3342,7 @@ static ClusterPlanResult analyze_and_plan_cluster(
             float dx_t = 0, dy_t = 0, sh_t = 0, ncc_t = 0, sp_t = 0;
             measure_pair_motion_1x(t0, t1, dx_t, dy_t, sh_t, ncc_t, sp_t);
             int idy = (int)std::lrintf(dy_t / 8.0f), idx_x = (int)std::lrintf(dx_t / 8.0f);
-            float noise_thr = std::max(0.020f, 4.5f * (res.diags[crown_idx].hf_sigma / std::max(1.0f, (float)uframes[crown_idx].white)));
+            float noise_thr = std::max(0.020f, 4.5f * (res.diags[crown_idx].hf_sigma / span_of(crown_idx)));
             int mov_cnt = 0, tot_cnt = 0;
             for (int r = 4; r + 4 < t0.H; r += 2) {
                 int rr = r + idy;
@@ -2661,6 +3735,58 @@ static ClusterPlanResult analyze_and_plan_cluster(
     }
     mark_assigned(res.selected_groups);
     return res;
+}
+
+template <typename UFrame, typename PctFn>
+static ClusterPlanResult analyze_and_plan_cluster(
+    const std::vector<UFrame>& uframes,
+    const std::vector<RawHeaderInfo>& hdr_meta,
+    ExecPolicy policy,
+    bool is_batch_scan,
+    int target_group_size,
+    int max_frames_cap,
+    float min_rel_sharpness,
+    float max_shift_px,
+    PctFn&& quick_pct,
+    int anchor_mode = 0,
+    const std::string& current_preset = "photo",
+    int n_threads = 0,
+    int min_valid_frames = 5,
+    PlanDepthGate depth_gate = {},
+    bool allow_roi_rescue = false,
+    bool g2_only_geom = false
+) {
+    const int n_total = static_cast<int>(uframes.size());
+    if (n_total <= 0) return ClusterPlanResult{};
+    std::vector<FrameDiag> diags(static_cast<size_t>(n_total));
+    std::vector<FastThumb> thumbs(static_cast<size_t>(n_total));
+    const int hw_t = static_cast<int>(std::thread::hardware_concurrency());
+    const int eff_nt = std::max(1, std::min(n_total, (n_threads > 0) ? n_threads : std::min(8, std::max(1, hw_t))));
+    if (eff_nt <= 1) {
+        for (int i = 0; i < n_total; ++i) {
+            eval_single_frame_diag_and_thumb(uframes[static_cast<size_t>(i)], i, hdr_meta, quick_pct,
+                                             diags[static_cast<size_t>(i)], thumbs[static_cast<size_t>(i)], g2_only_geom);
+        }
+    } else {
+        std::atomic<int> next_i{0};
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(eff_nt));
+        for (int t = 0; t < eff_nt; ++t) {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    const int i = next_i.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= n_total) break;
+                    eval_single_frame_diag_and_thumb(uframes[static_cast<size_t>(i)], i, hdr_meta, quick_pct,
+                                                     diags[static_cast<size_t>(i)], thumbs[static_cast<size_t>(i)], g2_only_geom);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+    return analyze_and_plan_cluster_precomputed(
+        uframes, hdr_meta, std::move(diags), thumbs, policy, is_batch_scan,
+        target_group_size, max_frames_cap, min_rel_sharpness, max_shift_px,
+        quick_pct, anchor_mode, current_preset, min_valid_frames, depth_gate, allow_roi_rescue);
 }
 
 // F-G: Marginal Fisher information (delta log det) Next-Shot Planner.

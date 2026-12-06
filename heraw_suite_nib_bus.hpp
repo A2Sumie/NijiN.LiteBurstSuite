@@ -1055,6 +1055,7 @@ inline void write_nib_file(const std::string& path, const NibBundle& b,
     detail::write_le64(hdr + NIB1_H_META_BYTES, static_cast<uint64_t>(manifest.size()));
     detail::write_le64(hdr + NIB1_H_DIRECTORY, NIB1_HEADER_BYTES);
 
+    heraw_fs::ensure_parent_dir_utf8(path);
     const std::string tmp_path = path + ".tmp_nib";
     {
         std::ofstream fp(heraw_fs::from_utf8(tmp_path), std::ios::binary | std::ios::trunc);

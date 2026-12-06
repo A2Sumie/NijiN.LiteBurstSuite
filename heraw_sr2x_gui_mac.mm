@@ -303,19 +303,28 @@ static NSImage* loadEmbeddedPng(const unsigned char* bytes, size_t len, NSSize l
 }
 
 static NSColor* lakeAccentColor(void) {
-    return [NSColor colorWithSRGBRed:0.306 green:0.463 blue:0.659 alpha:1.0]; // #4E76A8 muted lake blue
+    return [NSColor colorWithSRGBRed:0.231 green:0.388 blue:0.580 alpha:1.0]; // #3B6394 crisp studio accent
 }
 static NSColor* lakeAccentDarkColor(void) {
-    return [NSColor colorWithSRGBRed:0.235 green:0.373 blue:0.549 alpha:1.0]; // #3C5F8C
+    return [NSColor colorWithSRGBRed:0.110 green:0.227 blue:0.380 alpha:1.0]; // #1C3A61 active foreground
+}
+static NSColor* lakePrimaryCtaColor(void) {
+    return [NSColor colorWithSRGBRed:0.169 green:0.357 blue:0.580 alpha:1.0]; // #2B5B94 single primary CTA
+}
+static NSColor* lakePrimaryCtaPressedColor(void) {
+    return [NSColor colorWithSRGBRed:0.129 green:0.282 blue:0.467 alpha:1.0]; // #214877
 }
 static NSColor* lakeBadgeTextColor(void) {
-    return [NSColor colorWithSRGBRed:0.227 green:0.361 blue:0.533 alpha:1.0]; // #3A5C88
+    return [NSColor colorWithSRGBRed:0.180 green:0.329 blue:0.510 alpha:1.0]; // #2E5482
 }
 static NSColor* lakeTextMainColor(void) {
-    return [NSColor colorWithSRGBRed:0.125 green:0.173 blue:0.243 alpha:1.0]; // #202C3E
+    return [NSColor colorWithSRGBRed:0.094 green:0.141 blue:0.208 alpha:1.0]; // #182435 high-contrast readout
+}
+static NSColor* lakeCaptionColor(void) {
+    return [NSColor colorWithSRGBRed:0.290 green:0.357 blue:0.439 alpha:1.0]; // #4A5B70 calm parameter caption
 }
 static NSColor* lakeTextMutedColor(void) {
-    return [NSColor colorWithSRGBRed:0.384 green:0.455 blue:0.549 alpha:1.0]; // #62748C
+    return [NSColor colorWithSRGBRed:0.384 green:0.455 blue:0.549 alpha:1.0]; // #62748C secondary metadata
 }
 
 static void drawRoundedCard(NSRect r, CGFloat radius) {
@@ -544,35 +553,187 @@ struct FieldSpec {
 @interface AquaButton : NSButton
 @property (nonatomic, assign) BOOL stopMode;
 @property (nonatomic, assign) BOOL compactFont;
+@property (nonatomic, assign) BOOL secondaryTinted;
 @end
 
 @implementation AquaButton
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
-    NSBezierPath* bp = [NSBezierPath bezierPathWithRoundedRect:r xRadius:8 yRadius:8];
+    NSRect r = NSInsetRect(self.bounds, 0.75, 0.75);
+    NSBezierPath* bp = [NSBezierPath bezierPathWithRoundedRect:r xRadius:7.5 yRadius:7.5];
+    if (self.secondaryTinted) {
+        NSColor* fill = !self.enabled
+            ? [NSColor colorWithSRGBRed:0.925 green:0.941 blue:0.965 alpha:1.0]
+            : (self.isHighlighted
+                ? [NSColor colorWithSRGBRed:0.808 green:0.867 blue:0.945 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.863 green:0.910 blue:0.969 alpha:1.0]);
+        NSColor* stroke = !self.enabled
+            ? [NSColor colorWithSRGBRed:0.812 green:0.847 blue:0.894 alpha:1.0]
+            : lakeAccentColor();
+        [fill setFill];
+        [bp fill];
+        [stroke setStroke];
+        bp.lineWidth = self.enabled ? 1.4 : 1.0;
+        [bp stroke];
+        NSDictionary* attrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:(self.compactFont ? 12.0 : 12.5) weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: self.enabled
+                ? lakeAccentDarkColor()
+                : [NSColor colorWithSRGBRed:0.541 green:0.600 blue:0.678 alpha:1.0]
+        };
+        NSSize sz = [self.title sizeWithAttributes:attrs];
+        [self.title drawAtPoint:NSMakePoint((self.bounds.size.width - sz.width) * 0.5,
+                                            (self.bounds.size.height - sz.height) * 0.5)
+                 withAttributes:attrs];
+        return;
+    }
+
     NSColor* bg = nil;
     if (!self.enabled) {
-        bg = [NSColor colorWithSRGBRed:0.68 green:0.73 blue:0.81 alpha:1.0];
+        bg = [NSColor colorWithSRGBRed:0.745 green:0.788 blue:0.847 alpha:1.0];
     } else if (self.stopMode) {
         bg = self.isHighlighted
             ? [NSColor colorWithSRGBRed:0.52 green:0.25 blue:0.24 alpha:1.0]
             : [NSColor colorWithSRGBRed:0.62 green:0.31 blue:0.30 alpha:1.0];
     } else {
-        bg = self.isHighlighted ? lakeAccentDarkColor() : lakeAccentColor();
+        bg = self.isHighlighted ? lakePrimaryCtaPressedColor() : lakePrimaryCtaColor();
     }
     [bg setFill];
     [bp fill];
 
     NSDictionary* attrs = @{
-        NSFontAttributeName: [NSFont boldSystemFontOfSize:(self.compactFont ? 12.0 : 12.5)],
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:(self.compactFont ? 12.0 : 13.0)],
         NSForegroundColorAttributeName: [NSColor whiteColor]
     };
     NSSize sz = [self.title sizeWithAttributes:attrs];
     [self.title drawAtPoint:NSMakePoint((self.bounds.size.width - sz.width) * 0.5,
                                         (self.bounds.size.height - sz.height) * 0.5)
              withAttributes:attrs];
+}
+@end
+
+@interface NijiSegmentedControl : NSSegmentedControl
+@end
+
+@implementation NijiSegmentedControl
++ (instancetype)segmentedControlWithLabels:(NSArray<NSString*>*)labels
+                              trackingMode:(NSSegmentSwitchTracking)trackingMode
+                                    target:(id)target
+                                    action:(SEL)action {
+    NijiSegmentedControl* seg = [[NijiSegmentedControl alloc] initWithFrame:NSMakeRect(0, 0, 180, 25)];
+    seg.segmentCount = (NSInteger)labels.count;
+    seg.trackingMode = trackingMode;
+    for (NSUInteger i = 0; i < labels.count; ++i) {
+        [seg setLabel:labels[i] forSegment:(NSInteger)i];
+    }
+    seg.target = target;
+    seg.action = action;
+    return seg;
+}
+- (BOOL)isFlipped { return YES; }
+- (void)setSelectedSegment:(NSInteger)newValue {
+    [super setSelectedSegment:newValue];
+    [self setNeedsDisplay:YES];
+}
+- (void)setEnabled:(BOOL)enabled {
+    [super setEnabled:enabled];
+    [self setNeedsDisplay:YES];
+}
+- (void)setEnabled:(BOOL)enabled forSegment:(NSInteger)segment {
+    [super setEnabled:enabled forSegment:segment];
+    [self setNeedsDisplay:YES];
+}
+- (void)setLabel:(NSString*)label forSegment:(NSInteger)segment {
+    [super setLabel:label forSegment:segment];
+    [self setNeedsDisplay:YES];
+}
+- (void)mouseDown:(NSEvent*)event {
+    if (!self.enabled || self.segmentCount <= 0) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat segW = self.bounds.size.width / (CGFloat)self.segmentCount;
+    NSInteger idx = std::clamp((NSInteger)(pt.x / std::max(1.0, (double)segW)), (NSInteger)0, self.segmentCount - 1);
+    if (![self isEnabledForSegment:idx]) return;
+    if (self.selectedSegment != idx || self.trackingMode == NSSegmentSwitchTrackingMomentary) {
+        [super setSelectedSegment:idx];
+        [self setNeedsDisplay:YES];
+        if (self.action) [NSApp sendAction:self.action to:self.target from:self];
+    }
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSInteger n = self.segmentCount;
+    if (n <= 0) return;
+    BOOL en = self.enabled;
+    NSRect outer = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath* track = [NSBezierPath bezierPathWithRoundedRect:outer xRadius:6.5 yRadius:6.5];
+    NSColor* trackFill = en
+        ? [NSColor colorWithSRGBRed:0.933 green:0.953 blue:0.980 alpha:1.0]  // #EEF3FA
+        : [NSColor colorWithSRGBRed:0.929 green:0.945 blue:0.965 alpha:1.0]; // #EDF1F6
+    NSColor* trackStroke = en
+        ? [NSColor colorWithSRGBRed:0.808 green:0.851 blue:0.910 alpha:1.0]  // #CED9E8
+        : [NSColor colorWithSRGBRed:0.839 green:0.871 blue:0.914 alpha:1.0]; // #D6DEE9
+    [trackFill setFill];
+    [track fill];
+    [trackStroke setStroke];
+    track.lineWidth = 1.0;
+    [track stroke];
+
+    CGFloat pad = 2.0;
+    CGFloat innerW = std::max(1.0, (double)self.bounds.size.width - pad * 2.0);
+    CGFloat segW = innerW / (CGFloat)n;
+    CGFloat segH = std::max(1.0, (double)self.bounds.size.height - pad * 2.0);
+    NSInteger sel = self.selectedSegment;
+
+    for (NSInteger i = 1; i < n; ++i) {
+        if (i == sel || i - 1 == sel) continue;
+        CGFloat dx = std::round(pad + segW * i) + 0.5;
+        NSBezierPath* dv = [NSBezierPath bezierPath];
+        [dv moveToPoint:NSMakePoint(dx, pad + 4.0)];
+        [dv lineToPoint:NSMakePoint(dx, pad + segH - 4.0)];
+        [[NSColor colorWithSRGBRed:0.835 green:0.875 blue:0.925 alpha:1.0] setStroke];
+        dv.lineWidth = 1.0;
+        [dv stroke];
+    }
+
+    if (sel >= 0 && sel < n) {
+        NSRect sr = NSMakeRect(pad + segW * sel + 0.5, pad + 0.5, segW - 1.0, segH - 1.0);
+        NSBezierPath* sbp = [NSBezierPath bezierPathWithRoundedRect:sr xRadius:5.0 yRadius:5.0];
+        if (en && [self isEnabledForSegment:sel]) {
+            [[NSColor colorWithSRGBRed:0.863 green:0.910 blue:0.969 alpha:1.0] setFill]; // #DCE8F7 soft tint
+            [sbp fill];
+            [lakeAccentColor() setStroke]; // #3B6394 crisp border
+            sbp.lineWidth = 1.4;
+            [sbp stroke];
+        } else {
+            [[NSColor colorWithSRGBRed:0.882 green:0.910 blue:0.945 alpha:1.0] setFill]; // #E1E8F1 quiet neutral
+            [sbp fill];
+            [[NSColor colorWithSRGBRed:0.776 green:0.824 blue:0.882 alpha:1.0] setStroke];
+            sbp.lineWidth = 1.0;
+            [sbp stroke];
+        }
+    }
+
+    CGFloat fontSz = (self.controlSize == NSControlSizeSmall) ? 11.0 : 11.5;
+    for (NSInteger i = 0; i < n; ++i) {
+        NSString* lbl = [self labelForSegment:i] ?: @"";
+        BOOL active = (i == sel);
+        BOOL segEn = en && [self isEnabledForSegment:i];
+        NSColor* tCol = !segEn
+            ? [NSColor colorWithSRGBRed:0.541 green:0.600 blue:0.678 alpha:1.0] // #8A99AD disabled
+            : (active ? lakeAccentDarkColor() : lakeCaptionColor());
+        NSFont* fnt = [NSFont monospacedDigitSystemFontOfSize:fontSz
+                                                       weight:(active && segEn) ? NSFontWeightSemibold : NSFontWeightMedium];
+        NSDictionary* attrs = @{
+            NSFontAttributeName: fnt,
+            NSForegroundColorAttributeName: tCol
+        };
+        NSSize tsz = [lbl sizeWithAttributes:attrs];
+        CGFloat sx = pad + segW * i;
+        [lbl drawAtPoint:NSMakePoint(sx + (segW - tsz.width) * 0.5,
+                                     pad + (segH - tsz.height) * 0.5)
+          withAttributes:attrs];
+    }
 }
 @end
 
@@ -1181,7 +1342,7 @@ struct FieldSpec {
         tc = lakeTextMutedColor();
     }
     NSDictionary* attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: tc
     };
     [txt drawAtPoint:NSMakePoint(222, 3) withAttributes:attrs];
@@ -1197,11 +1358,14 @@ struct FieldSpec {
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    drawSubBox(NSInsetRect(self.bounds, 0.5, 0.5), heraw_i18n::tr_ns("t4.traj_title"));
-
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
-    NSRect plotRect = NSMakeRect(16, 34, w - 32, h - 98);
+    NSDictionary* hdrAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: lakeTextMainColor()
+    };
+    [heraw_i18n::tr_ns("t4.traj_title") drawAtPoint:NSMakePoint(4, 6) withAttributes:hdrAttrs];
+    NSRect plotRect = NSMakeRect(4, 30, w - 12, h - 92);
     CGFloat cx = NSMidX(plotRect);
     CGFloat cy = NSMidY(plotRect);
     CGFloat radius = std::min(plotRect.size.width, plotRect.size.height) * 0.44;
@@ -1317,7 +1481,7 @@ struct FieldSpec {
         }
     }
     // Bottom 2x2 Subpixel Quadrant Mini-Grid + Telemetry Summary
-    CGFloat qx0 = 16;
+    CGFloat qx0 = 4;
     CGFloat qy0 = NSMaxY(plotRect) + 10;
     CGFloat cell = 11.0;
     for (int r = 0; r < 2; ++r) {
@@ -1337,11 +1501,11 @@ struct FieldSpec {
     }
 
     NSDictionary* sumBold = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName: lakeTextMainColor()
     };
     NSDictionary* sumSub = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular],
         NSForegroundColorAttributeName: lakeTextMutedColor()
     };
     NSString* qText = self.group && (self.group.hasTelemetry || self.group.phaseQuadrants.count == 4)
@@ -1374,28 +1538,31 @@ struct FieldSpec {
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    drawSubBox(NSInsetRect(self.bounds, 0.5, 0.5), heraw_i18n::tr_ns("t4.radar_title"));
-
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
+    NSDictionary* hdrAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: lakeTextMainColor()
+    };
+    [heraw_i18n::tr_ns("t4.radar_title") drawAtPoint:NSMakePoint(8, 6) withAttributes:hdrAttrs];
 
     // Tier badge on top-right
     NSString* badge = (self.telemetry && self.telemetry.tierBadge.length > 0)
         ? self.telemetry.tierBadge : heraw_i18n::tr_ns("t4.badge_pending");
     NSDictionary* bAttrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName: (self.telemetry && self.telemetry.populated)
             ? lakeBadgeTextColor()
             : lakeTextMutedColor()
     };
     NSSize bSz = [badge sizeWithAttributes:bAttrs];
-    NSRect bRect = NSMakeRect(w - bSz.width - 26, 7, bSz.width + 14, 18);
+    NSRect bRect = NSMakeRect(w - bSz.width - 18, 5, bSz.width + 14, 18);
     NSBezierPath* bBp = [NSBezierPath bezierPathWithRoundedRect:bRect xRadius:5 yRadius:5];
-    [[NSColor colorWithSRGBRed:0.871 green:0.914 blue:0.969 alpha:1.0] setFill];
+    [[NSColor colorWithSRGBRed:0.894 green:0.925 blue:0.969 alpha:1.0] setFill];
     [bBp fill];
     [badge drawAtPoint:NSMakePoint(bRect.origin.x + 7, bRect.origin.y + 2) withAttributes:bAttrs];
 
-    NSRect plotRect = NSMakeRect(16, 34, w - 32, h - 98);
+    NSRect plotRect = NSMakeRect(8, 30, w - 12, h - 92);
     NSBezierPath* pbg = [NSBezierPath bezierPathWithRoundedRect:plotRect xRadius:6 yRadius:6];
     [[NSColor whiteColor] setFill];
     [pbg fill];
@@ -1526,11 +1693,11 @@ struct FieldSpec {
     // Bottom LCA & Astigmatism readout
     CGFloat by = NSMaxY(plotRect) + 8;
     NSDictionary* sumBold = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName: lakeTextMainColor()
     };
     NSDictionary* sumSub = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular],
         NSForegroundColorAttributeName: lakeTextMutedColor()
     };
     int validZones = 0;
@@ -1543,8 +1710,8 @@ struct FieldSpec {
     NSString* l2 = pop
         ? heraw_i18n::trf_ns("t4.radar_l2_fmt", rLca.c_str(), bLca.c_str())
         : heraw_i18n::tr_ns("t4.radar_l2_idle");
-    [l1 drawAtPoint:NSMakePoint(16, by) withAttributes:sumBold];
-    [l2 drawAtPoint:NSMakePoint(16, by + 16) withAttributes:sumSub];
+    [l1 drawAtPoint:NSMakePoint(8, by) withAttributes:sumBold];
+    [l2 drawAtPoint:NSMakePoint(8, by + 16) withAttributes:sumSub];
 }
 @end
 
@@ -1896,6 +2063,7 @@ static NSUserDefaults* nijinPrefs(void) {
 @property (strong) NSTextField* lblBusPreflight;
 @property (copy) NSString* defaultBusInPath;
 @property (strong) NSTextField* lblR3Title;
+@property (strong) NSTextField* lblReceiptHdr;
 @property (strong) NSTextField* lblLiveReceipt;
 
 // Shared Canonical Motion State: "auto" | "first" | "middle" | "clean-plate" | "virtual-nd" | "strobe"
@@ -1987,6 +2155,7 @@ static NSUserDefaults* nijinPrefs(void) {
 @property (strong) NSButton* chkRolloff;
 @property (strong) NSButton* chkEdgePolish;
 @property (strong) NSPopUpButton* popHighlightMode;
+@property (strong) NSPopUpButton* popM5bMode;
 @property (strong) NSButton* chkDither;
 
 @property (strong) NSPopUpButton* popBackend;
@@ -2157,6 +2326,7 @@ static NSUserDefaults* nijinPrefs(void) {
 @property (strong) NSButton* chkExportTiles;
 @property (strong) NSTextField* lblTileSizeCap;
 @property (strong) NSSegmentedControl* segTileSize;
+@property (strong) NSPopUpButton* popDatasetMode;
 @property (strong) NSTextField* lblTileConfCap;
 @property (strong) NSSlider* sldTileConf;
 @property (strong) NSTextField* edtTileConf;
@@ -2308,6 +2478,10 @@ static NSArray<NSString*>* rgb1xTierCodes(void) {
 
 static NSArray<NSString*>* highlightModeCodes(void) {
     return @[@"legacy", @"oklab-stage", @"hard-clip"];
+}
+
+static NSArray<NSString*>* m5bModeCodes(void) {
+    return @[@"auto", @"flux", @"fft", @"off"];
 }
 
 static NSArray<NSString*>* streamingModeCodes(void) {
@@ -2485,13 +2659,50 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 - (int)minValidFramesRequired {
     BOOL emitRaw = (self.chkEmitRaw && self.chkEmitRaw.state == NSControlStateValueOn);
     BOOL emitRgb = (!self.chkEmitRgb || self.chkEmitRgb.state == NSControlStateValueOn);
+    BOOL emitField = (self.chkEmitField && self.chkEmitField.state == NSControlStateValueOn);
+    NSString* fieldMode = selectedCodeInPop(self.popFieldMode, fieldModeCodes(), @"split");
+    NSString* curRgbCode = [self selectedRgbFormatCode];
+    BOOL isTiff16Fmt = ([curRgbCode isEqualToString:@"tiff-deflate"] ||
+                        [curRgbCode isEqualToString:@"tiff-lzw"] ||
+                        [curRgbCode isEqualToString:@"tiff-hq"] ||
+                        [curRgbCode isEqualToString:@"tiff-raw"]);
+    BOOL effRgb = emitRgb || (emitField && [fieldMode isEqualToString:@"tiff-alpha"] && isTiff16Fmt);
+    BOOL wantCanvasConsumer =
+        (self.chkEvalSelf && self.chkEvalSelf.state == NSControlStateValueOn) ||
+        (self.chkBusExport && self.chkBusExport.state == NSControlStateValueOn) ||
+        (self.chkExportRefocus && self.chkExportRefocus.state == NSControlStateValueOn) ||
+        (self.chkExportParallax && self.chkExportParallax.state == NSControlStateValueOn);
+    BOOL emitTiles = (self.chkExportTiles && self.chkExportTiles.state == NSControlStateValueOn);
     NSString* sc = [self selectedRgbScaleCode];
-    if (!emitRaw && emitRgb && [sc isEqualToString:@"1x"]) return 3;
+    NSArray<NSString*>* dmCodes = @[@"auto", @"1x-rgb", @"1x-cfa", @"2x-rgb"];
+    NSString* dm = selectedCodeInPop(self.popDatasetMode, dmCodes, @"auto");
+    BOOL dsIs1x = ([dm isEqualToString:@"1x-rgb"] || [dm isEqualToString:@"1x-cfa"] ||
+                   ([dm isEqualToString:@"auto"] && [sc isEqualToString:@"1x"]));
+    BOOL hasObservers = ([self selectedObserverCount] > 0);
+    BOOL needs2x = ((emitRaw || effRgb || wantCanvasConsumer) && ![sc isEqualToString:@"1x"]) ||
+                   (emitTiles && !dsIs1x);
+    BOOL anyNon2x = ((emitRaw || effRgb || wantCanvasConsumer) && [sc isEqualToString:@"1x"]) ||
+                    (emitTiles && dsIs1x) ||
+                    emitField ||
+                    (self.chkEmitTransientTab2 && self.chkEmitTransientTab2.state == NSControlStateValueOn) ||
+                    (self.chkEmitDiffuse && self.chkEmitDiffuse.state == NSControlStateValueOn) ||
+                    (self.chkEmitLightSplit && self.chkEmitLightSplit.state == NSControlStateValueOn) ||
+                    (self.chkWriteObsReport && self.chkWriteObsReport.state == NSControlStateValueOn) ||
+                    hasObservers ||
+                    (self.chkNextShotPlan && self.chkNextShotPlan.state == NSControlStateValueOn);
+    if (!needs2x && anyNon2x) return 3;
     NSString* mp = selectedCodeInPop(self.popMotionProfile, motionProfileCodes(), @"auto");
     if ([mp isEqualToString:@"dxo-superraw"]) return 4;
-    for (NSString* p in self.rawInputPaths) {
-        NSString* ext = [[stripVirtualFrameTag(p) pathExtension] lowercaseString];
-        if ([ext isEqualToString:@"dxo"] || [ext isEqualToString:@"4rw"]) return 4;
+    if (self.rawInputPaths.count > 0) {
+        BOOL allDxo = YES;
+        for (NSString* p in self.rawInputPaths) {
+            NSString* ext = [[stripVirtualFrameTag(p) pathExtension] lowercaseString];
+            if (![ext isEqualToString:@"dxo"] && ![ext isEqualToString:@"4rw"]) {
+                allDxo = NO;
+                break;
+            }
+        }
+        if (allDxo) return 4;
     }
     return 5;
 }
@@ -2556,6 +2767,10 @@ static NSArray<NSString*>* olpfModeCodes(void) {
                                                            action:@selector(onOpenMixedPanel:) keyEquivalent:@"o"];
     openFilesItem.target = self;
     [fileMenu addItem:openFilesItem];
+    NSMenuItem* expTopKItem = [[NSMenuItem alloc] initWithTitle:heraw_i18n::tr_ns("qmenu.export_topk")
+                                                         action:@selector(onExportTopK:) keyEquivalent:@"k"];
+    expTopKItem.target = self;
+    [fileMenu addItem:expTopKItem];
     NSMenuItem* expLogItem = [[NSMenuItem alloc] initWithTitle:heraw_i18n::tr_ns("menu.export_log")
                                                         action:@selector(onExportDiagLog:) keyEquivalent:@"l"];
     expLogItem.target = self;
@@ -2829,11 +3044,14 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     if (!self.lblEngineStrip) return;
     NSString* cli = [self autoDetectCliPath:YES];
     std::string cliShown = cli ? [[cli lastPathComponent] UTF8String] : heraw_i18n::tr_s("t1.engine_select_cli");
-    std::string lrShown = (self.customLibRawPath && self.customLibRawPath.length > 0)
+    bool hasExtLr = (self.customLibRawPath && self.customLibRawPath.length > 0);
+    std::string lrFull = hasExtLr
         ? heraw_i18n::trf("t1.engine_ext_lr_fmt", [[self.customLibRawPath lastPathComponent] UTF8String])
         : heraw_i18n::tr_s("t1.engine_builtin_lr");
+    std::string lrCompact = hasExtLr ? (std::string(" · ") + lrFull) : std::string();
     std::string cpuBadge = [[self macCpuTopologyBadge] UTF8String] ?: "";
-    self.lblEngineStrip.stringValue = heraw_i18n::trf_ns("t1.engine_strip_fmt", cpuBadge.c_str(), cliShown.c_str(), lrShown.c_str());
+    self.lblEngineStrip.stringValue = heraw_i18n::trf_ns("t1.engine_strip_fmt", cpuBadge.c_str(), cliShown.c_str(), lrCompact.c_str());
+    self.lblEngineStrip.toolTip = [NSString stringWithUTF8String:(cpuBadge + " · " + cliShown + " · " + lrFull).c_str()];
 }
 
 - (NSString*)resolveActiveCliOrPrompt {
@@ -3129,9 +3347,12 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         NSRect perfCard = NSMakeRect(16, 64, W - 32, 232);
         NSRect credCard = NSMakeRect(16, 306, W - 32, 216);
         root.cardRects = @[[NSValue valueWithRect:perfCard], [NSValue valueWithRect:credCard]];
-        root.subBoxRects = @[[NSValue valueWithRect:NSMakeRect(30, 130, W - 60, 44)]];
-        root.subBoxTitles = @[@""];
-        root.dividerLines = @[[NSValue valueWithRect:NSMakeRect(30, 123, W - 60, 1)]];
+        root.subBoxRects = @[];
+        root.subBoxTitles = @[];
+        root.dividerLines = @[
+            [NSValue valueWithRect:NSMakeRect(30, 123, W - 60, 1)],
+            [NSValue valueWithRect:NSMakeRect(30, 178, W - 60, 1)]
+        ];
 
         // Row 0: Language Auto-Detected Selection (First thing user sees!)
         NSTextField* lLang = [NSTextField labelWithString:heraw_i18n::tr_ns("welcome.lang_lbl")];
@@ -3735,6 +3956,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     if ((self.chkRolloff.state == NSControlStateValueOn) != d.rolloff) return YES;
     if (self.chkEdgePolish && (self.chkEdgePolish.state == NSControlStateValueOn) != d.edgePolish) return YES;
     if ((self.chkDither.state == NSControlStateValueOn) != d.dither) return YES;
+    if (self.popM5bMode && self.popM5bMode.indexOfSelectedItem > 0) return YES;
     return NO;
 }
 
@@ -3761,6 +3983,9 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         self.chkEdgePolish.state = d.edgePolish ? NSControlStateValueOn : NSControlStateValueOff;
     }
     self.chkDither.state       = d.dither       ? NSControlStateValueOn : NSControlStateValueOff;
+    if (self.popM5bMode && self.popM5bMode.numberOfItems > 0) {
+        [self.popM5bMode selectItemAtIndex:0];
+    }
 
     [self syncAllUiState];
     [self.tblQueue reloadData];
@@ -3875,7 +4100,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     BOOL relayOn = emitRaw && (self.chkRelayRaw.state == NSControlStateValueOn);
 
     BOOL emitRgb = (self.chkEmitRgb.state == NSControlStateValueOn);
-    if (self.segRgbScale) self.segRgbScale.enabled = emitRgb;
+    if (self.segRgbScale) self.segRgbScale.enabled = YES;
     self.popRgbFmt.enabled = emitRgb;
     self.segColorSpace.enabled = emitRgb;
 
@@ -3913,7 +4138,10 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     BOOL evalSelfOn = (self.chkEvalSelf && self.chkEvalSelf.state == NSControlStateValueOn);
     BOOL busExpOn = (self.chkBusExport && self.chkBusExport.state == NSControlStateValueOn);
     BOOL anyOut = emitRaw || emitRgb || emitFld || emitTrans || busExpOn || obsWriteOn || nextPlanOn ||
-                  emitDiffOn || emitLSplitOn || evalSelfOn || ([self selectedObserverCount] > 0);
+                  emitDiffOn || emitLSplitOn || evalSelfOn || ([self selectedObserverCount] > 0) ||
+                  (self.chkExportParallax && self.chkExportParallax.state == NSControlStateValueOn) ||
+                  (self.chkExportRefocus && self.chkExportRefocus.state == NSControlStateValueOn) ||
+                  (self.chkExportTiles && self.chkExportTiles.state == NSControlStateValueOn);
     if (self.popCodecConstraint) self.popCodecConstraint.enabled = anyOut;
     if (self.popSatModel)        self.popSatModel.enabled        = anyOut;
     if (self.popRgb1xTier) self.popRgb1xTier.enabled = (emitRgb && ![[self selectedRgbScaleCode] isEqualToString:@"2x"]);
@@ -4043,6 +4271,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     // 6. Workspace 3 Fields (Core 11 + Extended 16), Observers & Dataset Tiles
     BOOL tilesOn = (self.chkExportTiles.state == NSControlStateValueOn);
     self.segTileSize.enabled = tilesOn;
+    if (self.popDatasetMode) self.popDatasetMode.enabled = tilesOn;
     self.sldTileConf.enabled = tilesOn;
     self.edtTileConf.enabled = tilesOn;
     BOOL showExtBank = (self.segFieldBank && self.segFieldBank.selectedSegment == 1);
@@ -4426,6 +4655,10 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
     [ud setBool:(self.chkExportTiles.state == NSControlStateValueOn) forKey:@"ExportTiles"];
     [ud setInteger:self.segTileSize.selectedSegment forKey:@"TileSizeIdx"];
+    if (self.popDatasetMode) {
+        NSArray<NSString*>* dmCodes = @[@"auto", @"1x-rgb", @"1x-cfa", @"2x-rgb"];
+        [ud setObject:selectedCodeInPop(self.popDatasetMode, dmCodes, @"auto") forKey:@"DatasetMode"];
+    }
     [ud setObject:self.edtTileConf.stringValue forKey:@"TileMinConf"];
 
     [ud setObject:self.edtDenoise.stringValue  forKey:@"Denoise"];
@@ -4463,6 +4696,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     if (self.popCodecConstraint)[ud setObject:selectedCodeInPop(self.popCodecConstraint, codecConstraintCodes(), @"off") forKey:@"CodecConstraintCode"];
     if (self.popSatModel)      [ud setObject:selectedCodeInPop(self.popSatModel, satModelCodes(), @"hard") forKey:@"SatModelCode"];
     if (self.popHighlightMode) [ud setObject:selectedCodeInPop(self.popHighlightMode, highlightModeCodes(), @"legacy") forKey:@"HighlightModeCode"];
+    if (self.popM5bMode)       [ud setObject:selectedCodeInPop(self.popM5bMode, m5bModeCodes(), @"auto") forKey:@"M5bModeCode"];
     if (self.popStreaming)     [ud setObject:selectedCodeInPop(self.popStreaming, streamingModeCodes(), @"auto") forKey:@"StreamingModeCode"];
     if (self.edtMemBudget.stringValue.length > 0) [ud setObject:self.edtMemBudget.stringValue forKey:@"MemBudgetGb"];
     if (self.popShutterMode)   [ud setObject:selectedCodeInPop(self.popShutterMode, shutterModeCodes(), @"anchor") forKey:@"ShutterModeCode"];
@@ -4642,6 +4876,10 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
     if ([ud objectForKey:@"ExportTiles"]) self.chkExportTiles.state = [ud boolForKey:@"ExportTiles"] ? NSControlStateValueOn : NSControlStateValueOff;
     if ([ud objectForKey:@"TileSizeIdx"]) self.segTileSize.selectedSegment = ([ud integerForKey:@"TileSizeIdx"] == 1) ? 1 : 0;
+    if (self.popDatasetMode) {
+        NSArray<NSString*>* dmCodes = @[@"auto", @"1x-rgb", @"1x-cfa", @"2x-rgb"];
+        selectCodeInPop(self.popDatasetMode, dmCodes, [ud stringForKey:@"DatasetMode"] ?: @"auto");
+    }
     NSString* tConf = [ud stringForKey:@"TileMinConf"];
     if (tConf.length > 0) { self.edtTileConf.stringValue = tConf; self.sldTileConf.doubleValue = tConf.doubleValue; }
 
@@ -4695,6 +4933,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     selectCodeInPop(self.popCodecConstraint, codecConstraintCodes(), [ud stringForKey:@"CodecConstraintCode"]);
     selectCodeInPop(self.popSatModel, satModelCodes(), [ud stringForKey:@"SatModelCode"]);
     selectCodeInPop(self.popHighlightMode, highlightModeCodes(), [ud stringForKey:@"HighlightModeCode"]);
+    selectCodeInPop(self.popM5bMode, m5bModeCodes(), [ud stringForKey:@"M5bModeCode"]);
     selectCodeInPop(self.popStreaming, streamingModeCodes(), [ud stringForKey:@"StreamingModeCode"]);
     loadKnob(@"MemBudgetGb", self.edtMemBudget, nil);
     selectCodeInPop(self.popShutterMode, shutterModeCodes(), [ud stringForKey:@"ShutterModeCode"]);
@@ -4960,7 +5199,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     }
     if (singleGroup) [args addObject:@"--single-group"];
     if (minReq == 3) {
-        [args addObjectsFromArray:@[@"--rgb-scale", @"1x"]];
+        [args addObjectsFromArray:@[@"--rgb-scale", @"1x", @"--raw-scale", @"1x"]];
     }
     NSString* mp = selectedCodeInPop(self.popMotionProfile, motionProfileCodes(), @"auto");
     if (![mp isEqualToString:@"auto"]) {
@@ -5995,6 +6234,12 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     cleanIt.enabled = ([self hasStrayGroups] && !self.currentTask);
     [m addItem:cleanIt];
 
+    NSMenuItem* topkIt = [[NSMenuItem alloc] initWithTitle:heraw_i18n::tr_ns("qmenu.export_topk")
+                                                    action:@selector(onExportTopK:) keyEquivalent:@""];
+    topkIt.target = self;
+    topkIt.enabled = (self.burstGroups.count >= 1 && !self.currentTask);
+    [m addItem:topkIt];
+
     NSMenuItem* remIt = [[NSMenuItem alloc] initWithTitle:(sel.count >= 2
             ? heraw_i18n::tr_ns("qmenu.remove_multi") : heraw_i18n::tr_ns("qmenu.remove_one"))
         action:@selector(onRemoveSelectedGroup:) keyEquivalent:@""];
@@ -6409,27 +6654,45 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 }
 
 - (void)onObsCheckboxChanged:(NSButton*)sender {
+    int prevMin = [self minValidFramesRequired];
     if (sender.state == NSControlStateValueOn && self.chkWriteObsReport &&
         [self selectedObserverCount] == 1 && self.chkWriteObsReport.state == NSControlStateValueOff) {
         self.chkWriteObsReport.state = NSControlStateValueOn;
     }
     [self syncAllUiState];
+    if ([self minValidFramesRequired] != prevMin) {
+        [self reapplySuitabilityForCurrentThreshold];
+        [self syncAllUiState];
+        if (self.rawInputPaths.count > 0 && !self.currentTask) [self triggerBackgroundPlanJson];
+    }
     [self saveUiPrefs];
 }
 
 - (void)onObsSelectAll:(id)sender {
     (void)sender;
+    int prevMin = [self minValidFramesRequired];
     for (NSButton* b in self.chkObs) b.state = NSControlStateValueOn;
     if (self.chkWriteObsReport) self.chkWriteObsReport.state = NSControlStateValueOn;
     [self syncAllUiState];
+    if ([self minValidFramesRequired] != prevMin) {
+        [self reapplySuitabilityForCurrentThreshold];
+        [self syncAllUiState];
+        if (self.rawInputPaths.count > 0 && !self.currentTask) [self triggerBackgroundPlanJson];
+    }
     [self saveUiPrefs];
 }
 
 - (void)onObsClearAll:(id)sender {
     (void)sender;
+    int prevMin = [self minValidFramesRequired];
     for (NSButton* b in self.chkObs) b.state = NSControlStateValueOff;
     if (self.chkWriteObsReport) self.chkWriteObsReport.state = NSControlStateValueOff;
     [self syncAllUiState];
+    if ([self minValidFramesRequired] != prevMin) {
+        [self reapplySuitabilityForCurrentThreshold];
+        [self syncAllUiState];
+        if (self.rawInputPaths.count > 0 && !self.currentTask) [self triggerBackgroundPlanJson];
+    }
     [self saveUiPrefs];
 }
 
@@ -6478,7 +6741,11 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
 - (void)onTransientTab2Changed:(NSButton*)sender {
     (void)sender;
+    [self reapplySuitabilityForCurrentThreshold];
     [self syncAllUiState];
+    if (self.rawInputPaths.count > 0 && !self.currentTask) {
+        [self triggerBackgroundPlanJson];
+    }
     [self saveUiPrefs];
 }
 
@@ -6542,10 +6809,18 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
 - (void)onGenericOptionChanged:(id)sender {
     BOOL scaleImpact = (sender == self.chkEmitRaw || sender == self.chkEmitRgb ||
-                        sender == self.segRgbScale || sender == self.popMotionProfile);
+                        sender == self.segRgbScale || sender == self.popMotionProfile ||
+                        sender == self.chkEmitField || sender == self.popFieldMode ||
+                        sender == self.popRgbFmt || sender == self.chkExportTiles ||
+                        sender == self.popDatasetMode || sender == self.chkEvalSelf ||
+                        sender == self.chkBusExport || sender == self.chkExportRefocus ||
+                        sender == self.chkExportParallax || sender == self.chkEmitDiffuse ||
+                        sender == self.chkEmitLightSplit || sender == self.chkWriteObsReport ||
+                        sender == self.chkNextShotPlan);
     if (sender == self.popRgbFmt) {
         NSString* rc = [self selectedRgbFormatCode];
         BOOL isTiff = ([rc isEqualToString:@"tiff-deflate"] ||
+                       [rc isEqualToString:@"tiff-lzw"] ||
                        [rc isEqualToString:@"tiff-hq"] ||
                        [rc isEqualToString:@"tiff-raw"]);
         if (!isTiff && self.popFieldMode.indexOfSelectedItem == 0) {
@@ -7288,6 +7563,10 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
     // Motion & Pose Anchor
     NSString* mm = self.motionMode ?: @"auto";
+    NSString* anchorVal = (grp.customAnchor1Based > 0)
+        ? [NSString stringWithFormat:@"%d", grp.customAnchor1Based]
+        : (([mm isEqualToString:@"first"] || [mm isEqualToString:@"middle"]) ? mm : @"auto");
+    [a addObjectsFromArray:@[@"--anchor-frame", anchorVal]];
     if ([mm isEqualToString:@"clean-plate"]) {
         [a addObjectsFromArray:@[@"--motion-mode", @"clean-plate", @"--clean-sens", self.edtCleanSens.stringValue]];
     } else if ([mm isEqualToString:@"virtual-nd"]) {
@@ -7300,12 +7579,6 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         [a addObjectsFromArray:@[@"--motion-mode", @"strobe", @"--strobe-step", stepStr, @"--strobe-fade", fadeStr]];
     } else if ([mm isEqualToString:@"focus-stack"]) {
         [a addObjectsFromArray:@[@"--motion-mode", @"focus-stack"]];
-    } else {
-        if (grp.customAnchor1Based > 0) {
-            [a addObjectsFromArray:@[@"--anchor-frame", [NSString stringWithFormat:@"%d", grp.customAnchor1Based]]];
-        } else {
-            [a addObjectsFromArray:@[@"--anchor-frame", mm]];
-        }
     }
 
     // Per-frame skip CSV (1-based)
@@ -7377,8 +7650,24 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     NSString* curRgbCode = [self selectedRgbFormatCode];
     [a addObjectsFromArray:@[@"--rgb-format", curRgbCode]];
     NSString* scCode = [self selectedRgbScaleCode];
-    if (![scCode isEqualToString:@"2x"]) {
+    BOOL wantRgb = (self.chkEmitRgb.state == NSControlStateValueOn);
+    BOOL wantField = (self.chkEmitField.state == NSControlStateValueOn);
+    NSString* fieldModeCode = selectedCodeInPop(self.popFieldMode, fieldModeCodes(), @"split");
+    BOOL isTiff16Fmt = ([curRgbCode isEqualToString:@"tiff-deflate"] ||
+                        [curRgbCode isEqualToString:@"tiff-lzw"] ||
+                        [curRgbCode isEqualToString:@"tiff-hq"] ||
+                        [curRgbCode isEqualToString:@"tiff-raw"]);
+    BOOL effRgb = wantRgb || (wantField && [fieldModeCode isEqualToString:@"tiff-alpha"] && isTiff16Fmt);
+    BOOL wantCanvasConsumer =
+        (self.chkEvalSelf && self.chkEvalSelf.state == NSControlStateValueOn) ||
+        (self.chkBusExport && self.chkBusExport.state == NSControlStateValueOn) ||
+        (self.chkExportRefocus && self.chkExportRefocus.state == NSControlStateValueOn) ||
+        (self.chkExportParallax && self.chkExportParallax.state == NSControlStateValueOn);
+    if (effRgb || wantCanvasConsumer || ![scCode isEqualToString:@"2x"]) {
         [a addObjectsFromArray:@[@"--rgb-scale", scCode]];
+    }
+    if (wantRaw && ![scCode isEqualToString:@"2x"]) {
+        [a addObjectsFromArray:@[@"--raw-scale", scCode]];
     }
     if (self.edtJxsBpp.stringValue.length > 0) {
         [a addObjectsFromArray:@[@"--jxs-bpp", self.edtJxsBpp.stringValue]];
@@ -7475,6 +7764,11 @@ static NSArray<NSString*>* olpfModeCodes(void) {
             @"--tile-size", tSz,
             @"--tile-min-conf", self.edtTileConf.stringValue
         ]];
+        NSArray<NSString*>* dmCodes = @[@"auto", @"1x-rgb", @"1x-cfa", @"2x-rgb"];
+        NSString* dm = selectedCodeInPop(self.popDatasetMode, dmCodes, @"auto");
+        if (![dm isEqualToString:@"auto"]) {
+            [a addObjectsFromArray:@[@"--dataset-mode", dm]];
+        }
     }
 
     // V3 Options (only emit when active / non-default or needed by output format)
@@ -7491,6 +7785,8 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     if (![r1t isEqualToString:@"sinc"]) [a addObjectsFromArray:@[@"--rgb-1x-tier", r1t]];
     NSString* hlM = selectedCodeInPop(self.popHighlightMode, highlightModeCodes(), @"legacy");
     if (![hlM isEqualToString:@"legacy"]) [a addObjectsFromArray:@[@"--highlight-mode", hlM]];
+    NSString* m5bM = selectedCodeInPop(self.popM5bMode, m5bModeCodes(), @"auto");
+    if (![m5bM isEqualToString:@"auto"]) [a addObjectsFromArray:@[@"--m5b-mode", m5bM]];
     NSString* ccM = selectedCodeInPop(self.popCodecConstraint, codecConstraintCodes(), @"off");
     if (![ccM isEqualToString:@"off"]) [a addObjectsFromArray:@[@"--codec-constraint", ccM]];
     NSString* smM = selectedCodeInPop(self.popSatModel, satModelCodes(), @"hard");
@@ -7652,7 +7948,11 @@ static NSArray<NSString*>* olpfModeCodes(void) {
                   (self.chkExportTiles.state == NSControlStateValueOn) ||
                   (self.chkBusExport && self.chkBusExport.state == NSControlStateValueOn) ||
                   (self.chkWriteObsReport && self.chkWriteObsReport.state == NSControlStateValueOn) ||
-                  (self.chkNextShotPlan && self.chkNextShotPlan.state == NSControlStateValueOn);
+                  (self.chkNextShotPlan && self.chkNextShotPlan.state == NSControlStateValueOn) ||
+                  (self.chkEmitDiffuse && self.chkEmitDiffuse.state == NSControlStateValueOn) ||
+                  (self.chkEmitLightSplit && self.chkEmitLightSplit.state == NSControlStateValueOn) ||
+                  (self.chkEvalSelf && self.chkEvalSelf.state == NSControlStateValueOn) ||
+                  ([self selectedObserversCsv].length > 0);
     if (!anyOut) {
         NSAlert* a = [[NSAlert alloc] init];
         a.messageText = heraw_i18n::tr_ns("st.alert_no_output");
@@ -7674,7 +7974,8 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         BOOL hasOutput = NO;
         for (NSString* flag in @[@"--emit-raw", @"--emit-rgb", @"--emit-rgb-1x", @"--emit-field", @"--emit-transient",
                                 @"--export-parallax-html", @"--export-refocus", @"--export-dataset-tiles",
-                                @"--bus-export", @"--observer-report", @"--next-shot-plan"])
+                                @"--bus-export", @"--observer-report", @"--next-shot-plan",
+                                @"--emit-diffuse", @"--emit-light-split", @"--eval-self", @"--observers"])
             hasOutput |= [job containsObject:flag];
         if (hasOutput) { [jobs addObject:job]; [runnable addObject:g]; }
     }
@@ -7877,7 +8178,9 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         NSDictionary* mroot = (md.length > 0) ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
         if ([mroot isKindOfClass:[NSDictionary class]]) {
             NSString* verd = [mroot[@"verdict"] isKindOfClass:[NSString class]] ? mroot[@"verdict"] : nil;
-            if (verd.length > 0) {
+            NSString* mstatus = [mroot[@"measurement_status"] isKindOfClass:[NSString class]] ? mroot[@"measurement_status"] : @"";
+            BOOL isMeasuredFrc = (mstatus.length == 0 || [mstatus isEqualToString:@"measured_split_half_frc"]);
+            if (verd.length > 0 && isMeasuredFrc) {
                 grp.hasMeasuredMetrics = YES;
                 grp.metricsVerdict = verd;
                 NSDictionary* schur = [mroot[@"alias_schur"] isKindOfClass:[NSDictionary class]] ? mroot[@"alias_schur"] : nil;
@@ -7898,6 +8201,8 @@ static NSArray<NSString*>* olpfModeCodes(void) {
                 else if ([mroot[@"mtf50_1x"] isKindOfClass:[NSNumber class]]) grp.metricsMtf50 = [mroot[@"mtf50_1x"] doubleValue];
                 if ([esfr[@"residual_fringe_1x_px"] isKindOfClass:[NSNumber class]]) grp.metricsFringePx = [esfr[@"residual_fringe_1x_px"] doubleValue];
                 else if ([mroot[@"chroma_fringe_px"] isKindOfClass:[NSNumber class]]) grp.metricsFringePx = [mroot[@"chroma_fringe_px"] doubleValue];
+            } else if (mstatus.length > 0 && !isMeasuredFrc) {
+                grp.hasMeasuredMetrics = NO;
             }
         }
     }
@@ -7956,20 +8261,22 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         [NSValue valueWithRect:NSMakeRect(0, c1H + gap, rdW, c2H)],
         [NSValue valueWithRect:NSMakeRect(0, c3Y, rdW, c3H)]
     ];
-    self.rightDockView.dividerLines = @[
-        [NSValue valueWithRect:NSMakeRect(14, 102, rdW - 28, 1)],
-        [NSValue valueWithRect:NSMakeRect(14, c3Y + 90, rdW - 28, 1)],
-        [NSValue valueWithRect:NSMakeRect(14, c3Y + 153, rdW - 28, 1)]
-    ];
-
     NSString* curRgbCode = [self selectedRgbFormatCode];
     BOOL isExrFmt = [curRgbCode isEqualToString:@"exr"];
     CGFloat rcptTop = isExrFmt ? (c3Y + 275.0) : (c3Y + 246.0);
-    NSRect subRcpt = NSMakeRect(14, rcptTop, rdW - 28, std::max(84.0, (double)(c3Y + c3H - 12.0 - rcptTop)));
-    self.rightDockView.subBoxRects = @[[NSValue valueWithRect:subRcpt]];
-    self.rightDockView.subBoxTitles = @[heraw_i18n::tr_ns("r3.receipt_hdr")];
-    self.lblLiveReceipt.frame = NSMakeRect(subRcpt.origin.x + 10, subRcpt.origin.y + 28,
-                                           subRcpt.size.width - 20, std::max(48.0, (double)subRcpt.size.height - 34.0));
+    self.rightDockView.dividerLines = @[
+        [NSValue valueWithRect:NSMakeRect(14, 102, rdW - 28, 1)],
+        [NSValue valueWithRect:NSMakeRect(14, c3Y + 90, rdW - 28, 1)],
+        [NSValue valueWithRect:NSMakeRect(14, c3Y + 153, rdW - 28, 1)],
+        [NSValue valueWithRect:NSMakeRect(14, rcptTop, rdW - 28, 1)]
+    ];
+    self.rightDockView.subBoxRects = @[];
+    self.rightDockView.subBoxTitles = @[];
+    if (self.lblReceiptHdr) {
+        self.lblReceiptHdr.frame = NSMakeRect(14, rcptTop + 8, rdW - 28, 17);
+    }
+    self.lblLiveReceipt.frame = NSMakeRect(14, rcptTop + 28,
+                                           rdW - 28, std::max(48.0, (double)(c3Y + c3H - 12.0 - (rcptTop + 28.0))));
     [self.rightDockView setNeedsDisplay:YES];
 }
 
@@ -8003,7 +8310,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.chkRecursive.frame   = NSMakeRect(lx + lw - 108, topY + 3, 108, 22);
 
     CGFloat upperCardY = topY + 30.0;
-    CGFloat availCardsH = workH - 30.0 - 38.0 - 28.0;
+    CGFloat availCardsH = workH - 30.0 - 44.0 - 28.0;
     CGFloat upperH = std::floor(availCardsH * 0.52);
     CGFloat lowerH = availCardsH - upperH;
 
@@ -8022,14 +8329,16 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     }
 
     CGFloat actY = NSMaxY(upperCard) + 6.0;
-    self.btnAddFiles.frame    = NSMakeRect(lx,       actY, 56, 28);
-    self.btnAddFolder.frame   = NSMakeRect(lx + 62,  actY, 56, 28);
-    self.btnMergeGroups.frame = NSMakeRect(lx + 124, actY, 62, 28);
-    self.btnCleanStray.frame  = NSMakeRect(lx + 192, actY, 62, 28);
-    self.btnExportTopK.frame  = NSMakeRect(lx + 260, actY, 78, 28);
-    self.btnClearQueue.frame  = NSMakeRect(lx + 344, actY, 52, 28);
+    self.btnAddFiles.frame    = NSMakeRect(lx,       actY, 132, 32);
+    self.btnAddFolder.frame   = NSZeroRect;
+    self.btnAddFolder.hidden  = YES;
+    self.btnMergeGroups.frame = NSMakeRect(lx + 140, actY, 84,  32);
+    self.btnCleanStray.frame  = NSMakeRect(lx + 232, actY, 84,  32);
+    self.btnExportTopK.frame  = NSZeroRect;
+    self.btnExportTopK.hidden = YES;
+    self.btnClearQueue.frame  = NSMakeRect(lx + 324, actY, 72,  32);
 
-    CGFloat inspHdrY = actY + 36.0;
+    CGFloat inspHdrY = actY + 42.0;
     self.lblInspectorHeader.frame = NSMakeRect(lx + 2,   inspHdrY, 146, 20);
     self.lblInspectorHint.frame   = NSMakeRect(lx + 150, inspHdrY + 2, 166, 17);
     self.btnSplitFrames.frame     = NSMakeRect(lx + 318, inspHdrY - 2, 78, 24);
@@ -8051,8 +8360,8 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.lblR1GroupSummary.frame = NSMakeRect(14, 34, rwDock - 28, 18);
     self.lblR1GateSr.frame       = NSMakeRect(14, 57, rwDock - 28, 17);
     self.lblR1GatePar.frame      = NSMakeRect(14, 78, rwDock - 28, 17);
-    self.lblEngineStrip.frame    = NSMakeRect(14, 108, rwDock - 130, 17);
-    self.btnEngineSheet.frame    = NSMakeRect(rwDock - 112, 105, 98, 23);
+    self.lblEngineStrip.frame    = NSMakeRect(14, 108, rwDock - 108, 17);
+    self.btnEngineSheet.frame    = NSMakeRect(rwDock - 90, 104, 76, 25);
 
     self.lblR2Title.frame        = NSMakeRect(14, r2Y + 10, rwDock - 28, 19);
     self.edtBusIn.frame          = NSMakeRect(14, r2Y + 36, rwDock - 122, 24);
@@ -8136,29 +8445,29 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     CGFloat c2y = p0Card2.origin.y;
     self.lblT2Card1Title.frame  = NSMakeRect(16, c2y + 8, pw - 32, 20);
     self.radT2Freeze.frame      = NSMakeRect(16, c2y + 33, 128, 22);
-    self.segT2FreezePose.frame  = NSMakeRect(148, c2y + 31, std::min(450.0, (double)pw - 166.0), 25);
+    self.segT2FreezePose.frame  = NSMakeRect(148, c2y + 31, std::min(516.0, (double)pw - 164.0), 25);
 
-    self.radT2Clean.frame       = NSMakeRect(16, c2y + 59, 214, 22);
-    self.lblCleanSens.frame     = NSMakeRect(236, c2y + 61, 98, 18);
-    self.sldCleanSens.frame     = NSMakeRect(338, c2y + 61, std::max(96.0, (double)pw - 414.0), 19);
+    self.radT2Clean.frame       = NSMakeRect(16, c2y + 59, 198, 22);
+    self.lblCleanSens.frame     = NSMakeRect(226, c2y + 61, 98, 18);
+    self.sldCleanSens.frame     = NSMakeRect(332, c2y + 61, std::max(96.0, (double)pw - 408.0), 19);
     self.edtCleanSens.frame     = NSMakeRect(pw - 68, c2y + 58, 52, 22);
 
-    self.radT2Vnd.frame         = NSMakeRect(16, c2y + 85, 214, 22);
-    self.lblVndThresh.frame     = NSMakeRect(236, c2y + 87, 98, 18);
-    self.sldVndThresh.frame     = NSMakeRect(338, c2y + 87, std::max(96.0, (double)pw - 414.0), 19);
+    self.radT2Vnd.frame         = NSMakeRect(16, c2y + 85, 198, 22);
+    self.lblVndThresh.frame     = NSMakeRect(226, c2y + 87, 98, 18);
+    self.sldVndThresh.frame     = NSMakeRect(332, c2y + 87, std::max(96.0, (double)pw - 408.0), 19);
     self.edtVndThresh.frame     = NSMakeRect(pw - 68, c2y + 84, 52, 22);
 
-    self.radT2Strobe.frame      = NSMakeRect(16, c2y + 111, 214, 22);
-    self.lblStrobeStep.frame    = NSMakeRect(236, c2y + 113, 64, 18);
-    self.popStrobeStep.frame    = NSMakeRect(302, c2y + 109, 96, 26);
-    self.segStrobeFade.frame    = NSMakeRect(406, c2y + 109, std::min(176.0, (double)pw - 422.0), 25);
+    self.radT2Strobe.frame      = NSMakeRect(16, c2y + 111, 198, 22);
+    self.lblStrobeStep.frame    = NSMakeRect(226, c2y + 113, 62, 18);
+    self.popStrobeStep.frame    = NSMakeRect(294, c2y + 109, 96, 26);
+    self.segStrobeFade.frame    = NSMakeRect(400, c2y + 109, std::min(182.0, (double)pw - 416.0), 25);
 
-    self.radT2FocusStack.frame  = NSMakeRect(16, c2y + 138, 194, 22);
-    self.lblShutCap.frame       = NSMakeRect(214, c2y + 140, 56, 18);
-    self.popShutterMode.frame   = NSMakeRect(272, c2y + 137, 114, 25);
-    self.lblKappaCap.frame      = NSMakeRect(390, c2y + 140, 14, 18);
-    self.edtFlowKappa.frame     = NSMakeRect(406, c2y + 138, 46, 22);
-    self.popIntraDeblur.frame   = NSMakeRect(456, c2y + 137, std::min(126.0, (double)pw - 470.0), 25);
+    self.radT2FocusStack.frame  = NSMakeRect(16, c2y + 138, 178, 22);
+    self.lblShutCap.frame       = NSMakeRect(206, c2y + 140, 54, 18);
+    self.popShutterMode.frame   = NSMakeRect(266, c2y + 137, 108, 25);
+    self.lblKappaCap.frame      = NSMakeRect(382, c2y + 140, 14, 18);
+    self.edtFlowKappa.frame     = NSMakeRect(398, c2y + 138, 46, 22);
+    self.popIntraDeblur.frame   = NSMakeRect(452, c2y + 137, std::min(126.0, (double)pw - 468.0), 25);
 
     self.chkEmitTransientTab2.frame = NSMakeRect(16, c2y + 174, pw - 32, 21);
     self.lblTransSigma.frame    = NSMakeRect(38, c2y + 198, 88, 18);
@@ -8166,8 +8475,8 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.edtTransSigma.frame    = NSMakeRect(pw - 248, c2y + 196, 48, 22);
     self.segTransColor.frame    = NSMakeRect(pw - 188, c2y + 195, 172, 25);
 
-    self.chkReflection.frame    = NSMakeRect(16, c2y + 225, 246, 22);
-    self.segReflectionMode.frame= NSMakeRect(266, c2y + 223, std::min(238.0, (double)pw - 282.0), 25);
+    self.chkReflection.frame    = NSMakeRect(16, c2y + 225, 232, 22);
+    self.segReflectionMode.frame= NSMakeRect(260, c2y + 223, std::min(254.0, (double)pw - 276.0), 25);
     self.lblDriftReadout.frame  = NSMakeRect(38, c2y + 252, pw - 54, 18);
 
     // Card 3: 超分反演、空频降噪与高光/码字似然
@@ -8212,11 +8521,15 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.chkDither.frame       = NSMakeRect(16 + togColW * 2.0, togY2, togColW, 21);
 
     CGFloat likeY = NSMaxY(p0Card3) - 34.0;
-    CGFloat pop4W = std::min(164.0, (pw - 32.0 - 24.0) / 4.0);
-    self.popRgb1xTier.frame       = NSMakeRect(16,                    likeY, pop4W, 25);
-    self.popHighlightMode.frame   = NSMakeRect(16 + (pop4W + 8),      likeY, pop4W, 25);
-    self.popCodecConstraint.frame = NSMakeRect(16 + (pop4W + 8) * 2,  likeY, pop4W, 25);
-    self.popSatModel.frame        = NSMakeRect(16 + (pop4W + 8) * 3,  likeY, pop4W, 25);
+    CGFloat pop5Gap = 6.0;
+    CGFloat pop5W = std::min(144.0, (pw - 32.0 - pop5Gap * 4.0) / 5.0);
+    self.popRgb1xTier.frame       = NSMakeRect(16,                       likeY, pop5W, 25);
+    if (self.popM5bMode) {
+        self.popM5bMode.frame     = NSMakeRect(16 + (pop5W + pop5Gap),   likeY, pop5W, 25);
+    }
+    self.popHighlightMode.frame   = NSMakeRect(16 + (pop5W + pop5Gap) * 2, likeY, pop5W, 25);
+    self.popCodecConstraint.frame = NSMakeRect(16 + (pop5W + pop5Gap) * 3, likeY, pop5W, 25);
+    self.popSatModel.frame        = NSMakeRect(16 + (pop5W + pop5Gap) * 4, likeY, pop5W, 25);
 
     self.page0.dividerLines = @[
         [NSValue valueWithRect:NSMakeRect(16, c2y + 168, pw - 32, 1)],
@@ -8353,8 +8666,8 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.trajCanvas.frame  = NSMakeRect(16, 10, plotW, plotH);
     self.radarCanvas.frame = NSMakeRect(16 + plotW + plotGap, 10, plotW, plotH);
 
-    self.btnRunOptics.frame      = NSMakeRect(16, topCardH - 88, 206, 26);
-    self.lblSiliconReadout.frame = NSMakeRect(228, topCardH - 84, pw - 242, 18);
+    self.btnRunOptics.frame      = NSMakeRect(16, topCardH - 88, 224, 26);
+    self.lblSiliconReadout.frame = NSMakeRect(248, topCardH - 84, pw - 262, 18);
     self.lblOisStatus.frame      = NSZeroRect;
 
     self.lblLcpItemsCap.frame    = NSMakeRect(16, topCardH - 57, 84, 18);
@@ -8378,10 +8691,12 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     {
         CGFloat fpGap = 4.0;
         CGFloat fpW = std::floor((halfW - 24.0 - fpGap * 3.0) / 4.0);
-        if (self.popFieldScale) self.popFieldScale.frame = NSMakeRect(12,                        botY + 55, fpW, 22);
-        if (self.popFieldFmt)   self.popFieldFmt.frame   = NSMakeRect(12 + (fpW + fpGap),        botY + 55, fpW, 22);
-        if (self.popFieldPrec)  self.popFieldPrec.frame  = NSMakeRect(12 + (fpW + fpGap) * 2.0,  botY + 55, fpW, 22);
-        if (self.popFieldComp)  self.popFieldComp.frame  = NSMakeRect(12 + (fpW + fpGap) * 3.0,  botY + 55, halfW - 24.0 - (fpW + fpGap) * 3.0, 22);
+        CGFloat w0 = fpW + 10.0, w1 = fpW - 4.0, w2 = fpW - 4.0;
+        CGFloat x1 = 12.0 + w0 + fpGap, x2 = x1 + w1 + fpGap, x3 = x2 + w2 + fpGap;
+        if (self.popFieldScale) self.popFieldScale.frame = NSMakeRect(12, botY + 55, w0, 22);
+        if (self.popFieldFmt)   self.popFieldFmt.frame   = NSMakeRect(x1, botY + 55, w1, 22);
+        if (self.popFieldPrec)  self.popFieldPrec.frame  = NSMakeRect(x2, botY + 55, w2, 22);
+        if (self.popFieldComp)  self.popFieldComp.frame  = NSMakeRect(x3, botY + 55, halfW - 12.0 - x3, 22);
     }
 
     self.lblDepthGateCap.frame  = NSMakeRect(12, botY + 81, 58, 18);
@@ -8454,13 +8769,17 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     CGFloat tileStep = (botH >= 390.0) ? 25.0 : 22.0;
     self.lblT3Card2Title.frame   = NSMakeRect(rx2 + 12, tileDivY + 5,  rw2 - 24, 19);
     self.chkExportTiles.frame    = NSMakeRect(rx2 + 12, tileDivY + 5 + tileStep * 0.9, rw2 - 24, 20);
-    self.lblTileSizeCap.frame    = NSMakeRect(rx2 + 12, tileDivY + 6 + tileStep * 1.9, 66, 18);
-    self.segTileSize.frame       = NSMakeRect(rx2 + 80, tileDivY + 3 + tileStep * 1.9, 152, 24);
+    self.lblTileSizeCap.frame    = NSMakeRect(rx2 + 12, tileDivY + 6 + tileStep * 1.9, 64, 18);
+    self.segTileSize.frame       = NSMakeRect(rx2 + 78, tileDivY + 3 + tileStep * 1.9, 132, 24);
+    if (self.popDatasetMode) {
+        self.popDatasetMode.frame = NSMakeRect(rx2 + 216, tileDivY + 3 + tileStep * 1.9, std::max(108.0, (double)rw2 - 228.0), 24);
+    }
     self.lblTileConfCap.frame    = NSMakeRect(rx2 + 12, tileDivY + 7 + tileStep * 2.95, 128, 18);
     self.sldTileConf.frame       = NSMakeRect(rx2 + 142, tileDivY + 7 + tileStep * 2.95, std::max(50.0, (double)rw2 - 206.0), 19);
     self.edtTileConf.frame       = NSMakeRect(rx2 + rw2 - 58, tileDivY + 5 + tileStep * 2.95, 46, 21);
 
     self.page2.dividerLines = @[
+        [NSValue valueWithRect:NSMakeRect(16, topCardH - 94, pw - 32, 1)],
         [NSValue valueWithRect:NSMakeRect(rx2 + 12, tileDivY, rw2 - 24, 1)]
     ];
     [self.page2 setNeedsDisplay:YES];
@@ -8536,6 +8855,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.lblR1Title.stringValue = heraw_i18n::tr_ns("r1.title");
     self.lblR2Title.stringValue = heraw_i18n::tr_ns("r2.title");
     self.lblR3Title.stringValue = heraw_i18n::tr_ns("r3.title");
+    if (self.lblReceiptHdr) self.lblReceiptHdr.stringValue = heraw_i18n::tr_ns("r3.receipt_hdr");
     self.edtBusIn.placeholderString = heraw_i18n::tr_ns("t3.bus_in_ph");
     self.btnBrowseBusIn.title       = heraw_i18n::tr_ns("t1.browse");
     self.chkBusExport.title         = heraw_i18n::tr_ns("t3.bus_exp");
@@ -8679,6 +8999,12 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         heraw_i18n::tr_ns("t1.tier_sinc"),
         heraw_i18n::tr_ns("t1.tier_fast"),
         heraw_i18n::tr_ns("t1.tier_joint")
+    ]);
+    setPopupTitles(self.popM5bMode, @[
+        heraw_i18n::tr_ns("t1.m5b_auto"),
+        heraw_i18n::tr_ns("t1.m5b_flux"),
+        heraw_i18n::tr_ns("t1.m5b_fft"),
+        heraw_i18n::tr_ns("t1.m5b_off")
     ]);
     setPopupTitles(self.popHighlightMode, @[
         heraw_i18n::tr_ns("t1.hl_legacy"),
@@ -8903,6 +9229,14 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.lblT3Card2Title.stringValue = heraw_i18n::tr_ns("t3.c2_title");
     self.chkExportTiles.title        = heraw_i18n::tr_ns("t3.export_tiles");
     self.lblTileSizeCap.stringValue  = heraw_i18n::tr_ns("t3.tile_size");
+    if (self.popDatasetMode) {
+        setPopupTitles(self.popDatasetMode, @[
+            heraw_i18n::tr_ns("t3.dsm_auto"),
+            heraw_i18n::tr_ns("t3.dsm_1x_rgb"),
+            heraw_i18n::tr_ns("t3.dsm_1x_cfa"),
+            heraw_i18n::tr_ns("t3.dsm_2x_rgb")
+        ]);
+    }
     self.lblTileConfCap.stringValue  = heraw_i18n::tr_ns("t3.tile_conf");
 
     // Bottom Bar
@@ -9188,14 +9522,17 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.svQueue.hidden = YES;
     [self.canvas addSubview:self.svQueue];
 
-    self.btnAddFiles    = makeButton(self.canvas, @"+文件",     @selector(onAddFiles:));
+    self.btnAddFiles    = makeButton(self.canvas, @"+ RAW/目录", @selector(onOpenMixedPanel:));
     self.btnAddFolder   = makeButton(self.canvas, @"+目录",     @selector(onAddFolder:));
+    self.btnAddFolder.hidden = YES;
     self.btnMergeGroups = makeButton(self.canvas, @"合并组",    @selector(onMergeSelectedGroups:));
     self.btnCleanStray  = makeButton(self.canvas, @"清散片",    @selector(onCleanStrayGroups:));
     self.btnExportTopK  = makeButton(self.canvas, @"Top-K选片", @selector(onExportTopK:));
+    self.btnExportTopK.hidden = YES;
     self.btnClearQueue  = makeButton(self.canvas, @"清空",      @selector(onClearQueue:));
     for (NSButton* b in @[self.btnAddFiles, self.btnAddFolder, self.btnMergeGroups, self.btnCleanStray, self.btnExportTopK, self.btnClearQueue]) {
-        b.font = [NSFont systemFontOfSize:11.0];
+        b.controlSize = NSControlSizeRegular;
+        b.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     }
 
     self.lblInspectorHeader = makeLabel(self.canvas, @"组内单帧检视", 13.0, YES, nil);
@@ -9236,9 +9573,13 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.lblR1Title        = makeLabel(self.rightDockView, heraw_i18n::tr_ns("r1.title"), 12.5, YES, nil);
     self.lblR1GroupSummary = makeLabel(self.rightDockView, heraw_i18n::tr_ns("r1.no_group"), 11.5, YES,
                                        [NSColor colorWithSRGBRed:0.17 green:0.35 blue:0.43 alpha:1.0]);
+    self.lblR1GroupSummary.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
     self.lblR1GateSr       = makeLabel(self.rightDockView, heraw_i18n::tr_ns("r1.sr_idle"), 11.0, NO, textMuted);
+    self.lblR1GateSr.font  = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
     self.lblR1GatePar      = makeLabel(self.rightDockView, heraw_i18n::tr_ns("r1.par_idle"), 11.0, NO, textMuted);
-    self.lblEngineStrip    = makeLabel(self.rightDockView, @"引擎: 内置 nijinWVDC + LibRaw 0.23-HE*", 10.5, NO, textMuted);
+    self.lblR1GatePar.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+    self.lblEngineStrip    = makeLabel(self.rightDockView, @"8P+2E · nijinLBS", 11.0, NO, textMuted);
+    self.lblEngineStrip.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
     self.btnEngineSheet    = makeButton(self.rightDockView, heraw_i18n::tr_ns("t1.engine_btn"), @selector(onOpenEngineSheet:));
     self.btnEngineSheet.controlSize = NSControlSizeSmall;
     self.btnEngineSheet.font = [NSFont systemFontOfSize:11.0];
@@ -9281,7 +9622,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
     self.chkEmitRgb   = makeCheck(self.rightDockView, heraw_i18n::tr_ns("t1.emit_rgb"), YES, @selector(onGenericOptionChanged:));
     self.chkEmitRgb.font = [NSFont systemFontOfSize:11.5];
-    self.segRgbScale  = [NSSegmentedControl segmentedControlWithLabels:@[
+    self.segRgbScale  = [NijiSegmentedControl segmentedControlWithLabels:@[
         heraw_i18n::tr_ns("t1.scale_2x"),
         heraw_i18n::tr_ns("t1.scale_1x"),
         heraw_i18n::tr_ns("t1.scale_both")
@@ -9292,15 +9633,15 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
     self.popRgbFmt = makePop(self.rightDockView, rgbFormatTitles(), 0);
 
-    self.segColorSpace = [NSSegmentedControl segmentedControlWithLabels:@[@"sRGB", @"Adobe RGB"]
+    self.segColorSpace = [NijiSegmentedControl segmentedControlWithLabels:@[@"sRGB", @"Adobe RGB"]
                                                            trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                  target:self action:@selector(onGenericOptionChanged:)];
     self.segColorSpace.selectedSegment = 0;
     [self.rightDockView addSubview:self.segColorSpace];
 
-    self.lblBppCap   = makeLabel(self.rightDockView, @"BPP", 11.0, NO, nil);
+    self.lblBppCap   = makeLabel(self.rightDockView, @"BPP", 11.0, NO, lakeCaptionColor());
     self.edtJxsBpp   = makeEdit(self.rightDockView, @"10.0", nil);
-    self.lblCodecParamCap = makeLabel(self.rightDockView, heraw_i18n::tr_ns("r3.jxl_dist_cap"), 11.0, NO, nil);
+    self.lblCodecParamCap = makeLabel(self.rightDockView, heraw_i18n::tr_ns("r3.jxl_dist_cap"), 11.0, NO, lakeCaptionColor());
     self.lblCodecParamCap.hidden = YES;
     self.edtJxlDist  = makeEdit(self.rightDockView, @"0.25", nil);
     self.edtJxlDist.hidden = YES;
@@ -9315,6 +9656,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         heraw_i18n::tr_ns("t1.exr_parts_b"), heraw_i18n::tr_ns("t1.exr_parts_bs"), heraw_i18n::tr_ns("t1.exr_parts_all")
     ], 0);
 
+    self.lblReceiptHdr = makeLabel(self.rightDockView, heraw_i18n::tr_ns("r3.receipt_hdr"), 11.0, YES, lakeBadgeTextColor());
     self.lblLiveReceipt = makeLabel(self.rightDockView, @"", 10.5, NO, textPrimary);
     self.lblLiveReceipt.maximumNumberOfLines = 4;
     self.lblLiveReceipt.lineBreakMode = NSLineBreakByWordWrapping;
@@ -9342,8 +9684,8 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.btnPortalQuad.action = @selector(onPortalToTab3:);
     [self.page0 addSubview:self.btnPortalQuad];
 
-    self.lblPresetCap = makeLabel(self.page0, @"预设模式", 12.0, NO, nil);
-    self.segPreset = [NSSegmentedControl segmentedControlWithLabels:@[@"照片", @"星空", @"科学", @"归档"]
+    self.lblPresetCap = makeLabel(self.page0, @"预设模式", 12.0, NO, lakeCaptionColor());
+    self.segPreset = [NijiSegmentedControl segmentedControlWithLabels:@[@"照片", @"星空", @"科学", @"归档"]
                                                        trackingMode:NSSegmentSwitchTrackingSelectOne
                                                              target:self action:@selector(onPresetSegChanged:)];
     self.segPreset.selectedSegment = 0;
@@ -9359,7 +9701,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.btnBrowseLens.controlSize = NSControlSizeSmall;
     self.btnBrowseLens.toolTip = heraw_i18n::tr_ns("dlg.pick_nlens");
 
-    self.lblOlpfCap = makeLabel(self.page0, @"光学匹配", 12.0, NO, nil);
+    self.lblOlpfCap = makeLabel(self.page0, @"光学匹配", 12.0, NO, lakeCaptionColor());
     self.popOlpf = makePop(self.page0, @[
         @"自动识别传感器低通",
         @"无低通椭圆核",
@@ -9367,7 +9709,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         @"16点高斯低通核"
     ], 0);
 
-    self.lblMotProfCap    = makeLabel(self.page0, heraw_i18n::tr_ns("t1.mot_prof_cap"), 12.0, NO, nil);
+    self.lblMotProfCap    = makeLabel(self.page0, heraw_i18n::tr_ns("t1.mot_prof_cap"), 12.0, NO, lakeCaptionColor());
     self.popMotionProfile = makePop(self.page0, @[
         heraw_i18n::tr_ns("t1.mprof_auto"), heraw_i18n::tr_ns("t1.mprof_std"),
         heraw_i18n::tr_ns("t1.mprof_conc"), heraw_i18n::tr_ns("t1.mprof_sport"),
@@ -9381,32 +9723,32 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.radT2Freeze.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     [self.page0 addSubview:self.radT2Freeze];
 
-    self.segT2FreezePose = [NSSegmentedControl segmentedControlWithLabels:@[@"自动最锐(AF)", @"首帧", @"中间帧", @"跟随左栏指定帧"]
+    self.segT2FreezePose = [NijiSegmentedControl segmentedControlWithLabels:@[@"自动最锐(AF)", @"首帧", @"中间帧", @"跟随左栏指定帧"]
                                                              trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                    target:self action:@selector(onTab2FreezePoseSeg:)];
     self.segT2FreezePose.selectedSegment = 0;
     [self.page0 addSubview:self.segT2FreezePose];
 
-    self.radT2Clean = [NSButton radioButtonWithTitle:@"零路人纯净空镜 (Clean Plate)" target:self action:@selector(onTab2MotionRadio:)];
+    self.radT2Clean = [NSButton radioButtonWithTitle:@"零路人纯净空镜" target:self action:@selector(onTab2MotionRadio:)];
     self.radT2Clean.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     [self.page0 addSubview:self.radT2Clean];
     self.lblCleanSens = makeLabel(self.page0, @"行人剔除灵敏度", 11.5, NO, textMuted);
     self.sldCleanSens = makeSlider(self.page0, 0.30, 2.50, 1.00);
     self.edtCleanSens = makeEdit(self.page0, @"1.00", nil);
 
-    self.radT2Vnd = [NSButton radioButtonWithTitle:@"手持虚拟慢门流水 (Virtual ND)" target:self action:@selector(onTab2MotionRadio:)];
+    self.radT2Vnd = [NSButton radioButtonWithTitle:@"手持虚拟慢门流水" target:self action:@selector(onTab2MotionRadio:)];
     self.radT2Vnd.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     [self.page0 addSubview:self.radT2Vnd];
     self.lblVndThresh = makeLabel(self.page0, @"流体识别阈值", 11.5, NO, textMuted);
     self.sldVndThresh = makeSlider(self.page0, 0.10, 1.00, 0.65);
     self.edtVndThresh = makeEdit(self.page0, @"0.65", nil);
 
-    self.radT2Strobe = [NSButton radioButtonWithTitle:@"运动频闪分身轨迹 (Strobe)" target:self action:@selector(onTab2MotionRadio:)];
+    self.radT2Strobe = [NSButton radioButtonWithTitle:@"运动频闪分身轨迹" target:self action:@selector(onTab2MotionRadio:)];
     self.radT2Strobe.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     [self.page0 addSubview:self.radT2Strobe];
     self.lblStrobeStep = makeLabel(self.page0, @"抽帧步长", 11.5, NO, textMuted);
     self.popStrobeStep = makePop(self.page0, @[@"每1帧", @"每2帧", @"每3帧", @"每4帧", @"每5帧", @"每6帧"], 1);
-    self.segStrobeFade = [NSSegmentedControl segmentedControlWithLabels:@[@"等权实影", @"渐隐残影"]
+    self.segStrobeFade = [NijiSegmentedControl segmentedControlWithLabels:@[@"等权实影", @"渐隐残影"]
                                                            trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                  target:self action:@selector(onGenericOptionChanged:)];
     self.segStrobeFade.selectedSegment = 0;
@@ -9416,12 +9758,12 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.radT2FocusStack.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     [self.page0 addSubview:self.radT2FocusStack];
 
-    self.lblShutCap     = makeLabel(self.page0, heraw_i18n::tr_ns("t2.shut_cap"), 11.5, NO, nil);
+    self.lblShutCap     = makeLabel(self.page0, heraw_i18n::tr_ns("t2.shut_cap"), 11.5, NO, lakeCaptionColor());
     self.popShutterMode = makePop(self.page0, @[
         heraw_i18n::tr_ns("t2.shut_anchor"), heraw_i18n::tr_ns("t2.shut_integ"),
         heraw_i18n::tr_ns("t2.shut_nnls"), heraw_i18n::tr_ns("t2.shut_deblur")
     ], 0);
-    self.lblKappaCap    = makeLabel(self.page0, heraw_i18n::tr_ns("t2.kappa_cap"), 11.5, NO, nil);
+    self.lblKappaCap    = makeLabel(self.page0, heraw_i18n::tr_ns("t2.kappa_cap"), 11.5, NO, lakeCaptionColor());
     self.edtFlowKappa   = makeEdit(self.page0, @"0.00", nil);
     self.popIntraDeblur = makePop(self.page0, @[
         heraw_i18n::tr_ns("t2.intra_auto"), heraw_i18n::tr_ns("t2.intra_on"), heraw_i18n::tr_ns("t2.intra_off")
@@ -9431,19 +9773,20 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.lblTransSigma        = makeLabel(self.page0, @"触发门限 (σ)", 11.5, NO, textMuted);
     self.sldTransSigma        = makeSlider(self.page0, 2.0, 8.0, 3.5);
     self.edtTransSigma        = makeEdit(self.page0, @"3.5", nil);
-    self.segTransColor = [NSSegmentedControl segmentedControlWithLabels:@[@"全彩层", @"灰度层"]
+    self.segTransColor = [NijiSegmentedControl segmentedControlWithLabels:@[@"全彩层", @"灰度层"]
                                                            trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                  target:self action:@selector(onGenericOptionChanged:)];
     self.segTransColor.selectedSegment = 0;
     [self.page0 addSubview:self.segTransColor];
 
     self.chkReflection = makeCheck(self.page0, heraw_i18n::tr_ns("t2.refl"), NO, @selector(onGenericOptionChanged:));
-    self.segReflectionMode = [NSSegmentedControl segmentedControlWithLabels:@[@"原地碎高光压制", @"宽基线双层消反光"]
+    self.segReflectionMode = [NijiSegmentedControl segmentedControlWithLabels:@[@"原地碎高光压制", @"宽基线双层消反光"]
                                                                trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                      target:self action:@selector(onGenericOptionChanged:)];
     self.segReflectionMode.selectedSegment = 0;
     [self.page0 addSubview:self.segReflectionMode];
     self.lblDriftReadout = makeLabel(self.page0, @"", 11.0, NO, textMuted);
+    self.lblDriftReadout.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
 
     // Card 3: SR Inversion, Spatio-Spectral Denoise & V3 Likelihood Models
     self.lblT1Card3Title = makeLabel(self.page0, heraw_i18n::tr_ns("w1.c3_title"), 13.0, YES, nil);
@@ -9451,31 +9794,31 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.btnResetPreset.controlSize = NSControlSizeSmall;
     self.btnResetPreset.font = [NSFont systemFontOfSize:11.5];
 
-    self.lblDenoise  = makeLabel(self.page0, @"亮度互谱降噪", 11.5, NO, nil);
+    self.lblDenoise  = makeLabel(self.page0, @"亮度互谱降噪", 11.5, NO, lakeCaptionColor());
     self.sldDenoise  = makeSlider(self.page0, 0.0, 2.5, 1.0);
     self.edtDenoise  = makeEdit(self.page0, @"1.00", nil);
 
-    self.lblChroma   = makeLabel(self.page0, @"色空KLT强度", 11.5, NO, nil);
+    self.lblChroma   = makeLabel(self.page0, @"色空KLT强度", 11.5, NO, lakeCaptionColor());
     self.sldChroma   = makeSlider(self.page0, 0.0, 2.5, 1.0);
     self.edtChroma   = makeEdit(self.page0, @"1.00", nil);
 
-    self.lblDeghost  = makeLabel(self.page0, @"去鬼影严格度", 11.5, NO, nil);
+    self.lblDeghost  = makeLabel(self.page0, @"去鬼影严格度", 11.5, NO, lakeCaptionColor());
     self.sldDeghost  = makeSlider(self.page0, 0.4, 3.0, 1.0);
     self.edtDeghost  = makeEdit(self.page0, @"1.00", nil);
 
-    self.lblPsfIters = makeLabel(self.page0, @"光学RL迭代", 11.5, NO, nil);
+    self.lblPsfIters = makeLabel(self.page0, @"光学RL迭代", 11.5, NO, lakeCaptionColor());
     self.sldPsfIters = makeSlider(self.page0, 0.0, 12.0, 4.0);
     self.edtPsfIters = makeEdit(self.page0, @"4", nil);
 
-    self.lblRgbPsfIters = makeLabel(self.page0, heraw_i18n::tr_ns("t1.rgb_psf_cap"), 11.5, NO, nil);
+    self.lblRgbPsfIters = makeLabel(self.page0, heraw_i18n::tr_ns("t1.rgb_psf_cap"), 11.5, NO, lakeCaptionColor());
     self.sldRgbPsfIters = makeSlider(self.page0, 0.0, 12.0, 4.0);
     self.edtRgbPsfIters = makeEdit(self.page0, @"4", nil);
 
-    self.lblPsfSigma = makeLabel(self.page0, @"PSF半径", 11.5, NO, nil);
+    self.lblPsfSigma = makeLabel(self.page0, @"PSF半径", 11.5, NO, lakeCaptionColor());
     self.sldPsfSigma = makeSlider(self.page0, 0.35, 3.0, 1.05);
     self.edtPsfSigma = makeEdit(self.page0, @"1.05", nil);
 
-    self.lblEv       = makeLabel(self.page0, @"手动曝光EV", 11.5, NO, nil);
+    self.lblEv       = makeLabel(self.page0, @"手动曝光EV", 11.5, NO, lakeCaptionColor());
     self.sldEv       = makeSlider(self.page0, -4.0, 4.0, 0.0);
     self.edtEv       = makeEdit(self.page0, @"0.0", nil);
 
@@ -9499,6 +9842,10 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.popRgb1xTier = makePop(self.page0, @[
         heraw_i18n::tr_ns("t1.tier_sinc"), heraw_i18n::tr_ns("t1.tier_fast"), heraw_i18n::tr_ns("t1.tier_joint")
     ], 0);
+    self.popM5bMode = makePop(self.page0, @[
+        heraw_i18n::tr_ns("t1.m5b_auto"), heraw_i18n::tr_ns("t1.m5b_flux"),
+        heraw_i18n::tr_ns("t1.m5b_fft"), heraw_i18n::tr_ns("t1.m5b_off")
+    ], 0);
     self.popHighlightMode = makePop(self.page0, @[
         heraw_i18n::tr_ns("t1.hl_legacy"), heraw_i18n::tr_ns("t1.hl_oklab"), heraw_i18n::tr_ns("t1.hl_clip")
     ], 0);
@@ -9508,6 +9855,10 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.popSatModel = makePop(self.page0, @[
         heraw_i18n::tr_ns("t1.sat_hard"), heraw_i18n::tr_ns("t1.sat_probit")
     ], 0);
+    for (NSPopUpButton* bp in @[self.popRgb1xTier, self.popM5bMode, self.popHighlightMode, self.popCodecConstraint, self.popSatModel]) {
+        bp.controlSize = NSControlSizeSmall;
+        bp.font = [NSFont systemFontOfSize:11.0];
+    }
 
     // Hidden backing controls synced with Top Header Perf Menu & Performance Sheet (⌘,)
     self.popBackend = makePop(self.page0, @[@"自动(GPU优先)", @"强制Metal GPU", @"纯CPU"], 0);
@@ -9654,6 +10005,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
     self.btnRunOptics = [[AquaButton alloc] initWithFrame:NSZeroRect];
     self.btnRunOptics.compactFont = YES;
+    self.btnRunOptics.secondaryTinted = YES;
     self.btnRunOptics.title = @"运行原始 RAW 8× 光学精测";
     self.btnRunOptics.bordered = NO;
     self.btnRunOptics.target = self;
@@ -9734,7 +10086,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.edtDepthMinSup  = makeEdit(self.page2, @"", @"auto");
     self.edtDepthMinSup.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
 
-    self.segFieldBank = [NSSegmentedControl segmentedControlWithLabels:@[
+    self.segFieldBank = [NijiSegmentedControl segmentedControlWithLabels:@[
         heraw_i18n::tr_ns("t3.tab_core11"),
         heraw_i18n::tr_ns("t3.tab_ext16")
     ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onGenericOptionChanged:)];
@@ -9799,13 +10151,19 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.lblT3Card2Title = makeLabel(self.page2, heraw_i18n::tr_ns("t3.c2_title"), 12.5, YES, nil);
     self.chkExportTiles  = makeCheck(self.page2, heraw_i18n::tr_ns("t3.export_tiles"), NO, @selector(onGenericOptionChanged:));
     self.chkExportTiles.font = [NSFont systemFontOfSize:11.5];
-    self.lblTileSizeCap  = makeLabel(self.page2, heraw_i18n::tr_ns("t3.tile_size"), 11.5, NO, nil);
-    self.segTileSize = [NSSegmentedControl segmentedControlWithLabels:@[@"256×256", @"512×512"]
+    self.lblTileSizeCap  = makeLabel(self.page2, heraw_i18n::tr_ns("t3.tile_size"), 11.5, NO, lakeCaptionColor());
+    self.segTileSize = [NijiSegmentedControl segmentedControlWithLabels:@[@"256×256", @"512×512"]
                                                          trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                target:self action:@selector(onGenericOptionChanged:)];
     self.segTileSize.selectedSegment = 0;
     [self.page2 addSubview:self.segTileSize];
-    self.lblTileConfCap = makeLabel(self.page2, heraw_i18n::tr_ns("t3.tile_conf"), 11.5, NO, nil);
+    self.popDatasetMode = makePop(self.page2, @[
+        heraw_i18n::tr_ns("t3.dsm_auto"),
+        heraw_i18n::tr_ns("t3.dsm_1x_rgb"),
+        heraw_i18n::tr_ns("t3.dsm_1x_cfa"),
+        heraw_i18n::tr_ns("t3.dsm_2x_rgb")
+    ], 0);
+    self.lblTileConfCap = makeLabel(self.page2, heraw_i18n::tr_ns("t3.tile_conf"), 11.5, NO, lakeCaptionColor());
     self.sldTileConf    = makeSlider(self.page2, 0.30, 0.99, 0.75);
     self.edtTileConf    = makeEdit(self.page2, @"0.75", nil);
 
@@ -9820,6 +10178,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
 
     self.lblStageStatus = makeLabel(self.canvas, @"就绪 · 拖入 RAW 连拍或文件夹即可静默分拣", 11.5, NO, textPrimary);
     self.lblPct = makeLabel(self.canvas, @"0%", 11.5, YES, lakeBadgeTextColor());
+    self.lblPct.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightBold];
     self.lblPct.alignment = NSTextAlignmentRight;
 
     self.progView = [[AquaProgressView alloc] initWithFrame:NSZeroRect];
@@ -9828,13 +10187,11 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.btnExportLog  = makeButton(self.canvas, heraw_i18n::tr_ns("bot.export_log"), @selector(onExportDiagLog:));
     self.btnOpenOutDir = makeButton(self.canvas, heraw_i18n::tr_ns("bot.open_dir"), @selector(onOpenOutDir:));
 
-    // Apply muted lake-blue tint across all checkboxes, radio buttons, sliders, and segmented controls
+    // Apply muted studio accent tint across checkboxes, radio buttons, and sliders (segmented controls self-render)
     std::function<void(NSView*)> tintSubtree = [&](NSView* rootV) {
         if (!rootV) return;
         for (NSView* sub in rootV.subviews) {
-            if ([sub isKindOfClass:[NSSegmentedControl class]]) {
-                ((NSSegmentedControl*)sub).selectedSegmentBezelColor = lakeAccentColor();
-            } else if ([sub isKindOfClass:[NSSlider class]]) {
+            if ([sub isKindOfClass:[NSSlider class]]) {
                 ((NSSlider*)sub).trackFillColor = lakeAccentColor();
             } else if ([sub isKindOfClass:[NSButton class]] &&
                        ![sub isKindOfClass:[AquaButton class]] &&
@@ -10084,6 +10441,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.motionMode = @"clean-plate";
     self.edtDenoise.stringValue = @"0.62";
     self.sldDenoise.doubleValue = 0.62;
+    [self.popM5bMode selectItemAtIndex:1]; // flux
     self.edtRefocusPos.stringValue = @"-0.25";
     self.edtBokehStr.stringValue = @"3.00";
     self.chkLcpLca.state = NSControlStateValueOff;
@@ -10137,6 +10495,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         (self.popFieldMode.indexOfSelectedItem == 1) &&
         ([self selectedFieldCount] == 5) &&
         ([self.motionMode isEqualToString:@"clean-plate"]) &&
+        (self.popM5bMode.indexOfSelectedItem == 1) &&
         ([self.edtDenoise.stringValue isEqualToString:@"0.62"]);
     bool perfMenuOk = (self.popBackend.indexOfSelectedItem == 2) &&
         (self.popCoreCount.indexOfSelectedItem == 1) &&
@@ -10195,11 +10554,24 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         [option(@"--threads") integerValue] == self.hostPerfCores &&
         [option(@"--rgb-format") isEqualToString:@"tiff-hq"] &&
         [option(@"--rgb-scale") isEqualToString:@"both"] &&
+        [option(@"--m5b-mode") isEqualToString:@"flux"] &&
         [option(@"--no-tool-exif") isEqualToString:@"on"] &&
         [argv containsObject:@"--single-group"] && [option(@"--strobe-fade") isEqualToString:@"1"] &&
         [option(@"--skip-frames") isEqualToString:@"2"] &&
         [option(@"--export-dataset-tiles") isEqualToString:@"/输出 空格/dataset_tiles/group_01"] &&
         [argv containsObject:@"--no-sort-time"] && [argv containsObject:@"/raw/相机😀.NEF"];
+    // Verify custom locked anchor is honored across special motion modes (focus-stack / strobe / clean-plate / virtual-nd)
+    {
+        sample.customAnchor1Based = 1;
+        self.motionMode = @"focus-stack";
+        NSArray<NSString*>* fsArgv = [self buildCliArgsForGroup:sample outDir:@"/output"];
+        NSUInteger ai = [fsArgv indexOfObject:@"--anchor-frame"];
+        NSUInteger mi = [fsArgv indexOfObject:@"--motion-mode"];
+        argsOk = argsOk && ai != NSNotFound && ai + 1 < fsArgv.count && [fsArgv[ai + 1] isEqualToString:@"1"] &&
+                 mi != NSNotFound && mi + 1 < fsArgv.count && [fsArgv[mi + 1] isEqualToString:@"focus-stack"];
+        sample.customAnchor1Based = 0;
+        self.motionMode = @"strobe";
+    }
     self.chkExportParallax.state = NSControlStateValueOn;
     self.chkExportRefocus.state = NSControlStateValueOn;
     NSArray* unknown = [self buildCliArgsForGroup:sample outDir:@"/output"];
@@ -10386,17 +10758,25 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         NSString* tmpMetDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"nijin_met_selftest_" stringByAppendingString:NSUUID.UUID.UUIDString]];
         [[NSFileManager defaultManager] createDirectoryAtPath:tmpMetDir withIntermediateDirectories:YES attributes:nil error:nil];
         NSString* metPath = [tmpMetDir stringByAppendingPathComponent:@"grp_metrics.json"];
-        NSString* metJson = @"{\"schema\":\"nijin.metrics.v2\",\"valid\":true,\"verdict\":\"STRONG_2X\","
+        NSString* metJson = @"{\"schema\":\"nijin.metrics.v2\",\"measurement_status\":\"measured_split_half_frc\",\"valid\":true,\"verdict\":\"STRONG_2X\","
                             @"\"snr_gain_db\":6.85,\"alias_schur\":{\"phi_l\":0.78},\"bandwidth\":{\"f_l_cy_1x\":0.62,\"mp_band\":92.4},"
                             @"\"post_render_esfr\":{\"mtf50_cy_1x\":0.44,\"residual_fringe_1x_px\":0.052}}";
         [metJson writeToFile:metPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         BurstGroupModel* mg = [[BurstGroupModel alloc] init];
         [self refreshGroupFromFieldsJsonInDir:tmpMetDir group:mg since:nil];
-        [[NSFileManager defaultManager] removeItemAtPath:tmpMetDir error:nil];
         v3Ok = v3Ok && mg.hasMeasuredMetrics && [mg.metricsVerdict isEqualToString:@"STRONG_2X"] &&
             std::fabs(mg.metricsPhi2d - 0.78) < 1e-6 && std::fabs(mg.metricsFlMax - 0.62) < 1e-6 &&
             std::fabs(mg.metricsMpBand - 92.4) < 1e-6 && std::fabs(mg.metricsSnrGainDb - 6.85) < 1e-6 &&
             std::fabs(mg.metricsMtf50 - 0.44) < 1e-6 && std::fabs(mg.metricsFringePx - 0.052) < 1e-6;
+        NSString* unmeasJson = @"{\"schema\":\"nijin.metrics.v2\",\"measurement_status\":\"unmeasured_non_reconstruction\","
+                               @"\"valid\":false,\"verdict\":\"RECOMMEND_1X\",\"bandwidth\":{\"f_l_cy_1x\":0.0,\"mp_band\":0.0}}";
+        [unmeasJson writeToFile:metPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BurstGroupModel* umg = [[BurstGroupModel alloc] init];
+        umg.hasPrelimSuit = YES;
+        umg.prelimVerdict = @"STRONG_2X";
+        [self refreshGroupFromFieldsJsonInDir:tmpMetDir group:umg since:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:tmpMetDir error:nil];
+        v3Ok = v3Ok && !umg.hasMeasuredMetrics && [umg.prelimVerdict isEqualToString:@"STRONG_2X"];
     }
     self.lensProfilePath = @"";
     [self refreshLensProfilePopupTitles];
@@ -10457,7 +10837,7 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         self.tblQueue.allowsMultipleSelection && self.tblFrames.allowsMultipleSelection;
     [self.burstGroups setArray:libParsed];
     [self.tblQueue reloadData];
-    // Switch to pure 1x RGB (!emitRaw && emitRgb && scale=1x) -> minReq=3 -> 3-frame group c1..c3 auto-checks!
+    // Switch to 1x (both pure RGB and general-user RAW+RGB) -> minReq=3 -> 3-frame group c1..c3 auto-checks!
     self.chkEmitRaw.state = NSControlStateValueOff;
     self.segRgbScale.selectedSegment = 1; // 1x
     [self reapplySuitabilityForCurrentThreshold];
@@ -10465,12 +10845,64 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     multiIntakeOk = multiIntakeOk && ([self minValidFramesRequired] == 3) &&
         self.burstGroups[0].checked && self.burstGroups[1].checked && !self.burstGroups[2].checked &&
         [argv1x containsObject:@"--emit-rgb-1x"] && ![argv1x containsObject:@"--emit-raw"];
+    self.chkEmitRaw.state = NSControlStateValueOn;
+    self.chkExportTiles.state = NSControlStateValueOn;
+    selectCodeInPop(self.popDatasetMode, @[@"auto", @"1x-rgb", @"1x-cfa", @"2x-rgb"], @"1x-cfa");
+    [self reapplySuitabilityForCurrentThreshold];
+    NSArray<NSString*>* argv1xRaw = [self buildCliArgsForGroup:self.burstGroups[1] outDir:@"/out1x"];
+    NSUInteger rsIdx = [argv1xRaw indexOfObject:@"--raw-scale"];
+    NSUInteger dmIdx = [argv1xRaw indexOfObject:@"--dataset-mode"];
+    multiIntakeOk = multiIntakeOk && ([self minValidFramesRequired] == 3) &&
+        self.burstGroups[1].checked &&
+        [argv1xRaw containsObject:@"--emit-raw"] && [argv1xRaw containsObject:@"--emit-rgb-1x"] &&
+        (rsIdx != NSNotFound && rsIdx + 1 < argv1xRaw.count && [argv1xRaw[rsIdx + 1] isEqualToString:@"1x"]) &&
+        (dmIdx != NSNotFound && dmIdx + 1 < argv1xRaw.count && [argv1xRaw[dmIdx + 1] isEqualToString:@"1x-cfa"]);
+    self.chkExportTiles.state = NSControlStateValueOff;
+    [self.popDatasetMode selectItemAtIndex:0];
     // Switch back to 2x -> minReq=5 -> 3-frame group unchecks
     self.chkEmitRaw.state = NSControlStateValueOn;
     self.segRgbScale.selectedSegment = 0; // 2x
     [self reapplySuitabilityForCurrentThreshold];
     multiIntakeOk = multiIntakeOk && ([self minValidFramesRequired] == 5) &&
         self.burstGroups[0].checked && !self.burstGroups[1].checked;
+    // R4-D4: standalone 1x observers/fields (wantCanvasConsumer=OFF) -> minReq=3 & omit --rgb-scale 2x;
+    // Tiles=1x-rgb + EvalSelf/BusExport=ON -> minReq=5 with --rgb-scale 2x when sc=2x, minReq=3 with --rgb-scale 1x when sc=1x
+    {
+        BOOL savedParallax = (self.chkExportParallax.state == NSControlStateValueOn);
+        BOOL savedRefocus = (self.chkExportRefocus.state == NSControlStateValueOn);
+        self.chkExportParallax.state = NSControlStateValueOff;
+        self.chkExportRefocus.state = NSControlStateValueOff;
+        self.chkEmitRaw.state = NSControlStateValueOff;
+        self.chkEmitRgb.state = NSControlStateValueOff;
+        self.chkWriteObsReport.state = NSControlStateValueOn;
+        self.segRgbScale.selectedSegment = 0; // 2x
+        NSArray<NSString*>* obsOnlyArgv = [self buildCliArgsForGroup:self.burstGroups[1] outDir:@"/out_obs"];
+        multiIntakeOk = multiIntakeOk && ([self minValidFramesRequired] == 3) &&
+            ![obsOnlyArgv containsObject:@"--rgb-scale"];
+        self.chkWriteObsReport.state = NSControlStateValueOff;
+        self.chkExportTiles.state = NSControlStateValueOn;
+        selectCodeInPop(self.popDatasetMode, @[@"auto", @"1x-rgb", @"1x-cfa", @"2x-rgb"], @"1x-rgb");
+        self.chkEvalSelf.state = NSControlStateValueOn;
+        self.chkBusExport.state = NSControlStateValueOn;
+        NSArray<NSString*>* can2xArgv = [self buildCliArgsForGroup:self.burstGroups[1] outDir:@"/out_can"];
+        NSUInteger c2Idx = [can2xArgv indexOfObject:@"--rgb-scale"];
+        multiIntakeOk = multiIntakeOk && ([self minValidFramesRequired] == 5) &&
+            (c2Idx != NSNotFound && c2Idx + 1 < can2xArgv.count && [can2xArgv[c2Idx + 1] isEqualToString:@"2x"]);
+        self.segRgbScale.selectedSegment = 1; // 1x
+        NSArray<NSString*>* can1xArgv = [self buildCliArgsForGroup:self.burstGroups[1] outDir:@"/out_can"];
+        NSUInteger c1Idx = [can1xArgv indexOfObject:@"--rgb-scale"];
+        multiIntakeOk = multiIntakeOk && ([self minValidFramesRequired] == 3) &&
+            (c1Idx != NSNotFound && c1Idx + 1 < can1xArgv.count && [can1xArgv[c1Idx + 1] isEqualToString:@"1x"]);
+        self.chkExportTiles.state = NSControlStateValueOff;
+        [self.popDatasetMode selectItemAtIndex:0];
+        self.chkEvalSelf.state = NSControlStateValueOff;
+        self.chkBusExport.state = NSControlStateValueOff;
+        self.chkEmitRaw.state = NSControlStateValueOn;
+        self.chkEmitRgb.state = NSControlStateValueOn;
+        self.segRgbScale.selectedSegment = 0;
+        self.chkExportParallax.state = savedParallax ? NSControlStateValueOn : NSControlStateValueOff;
+        self.chkExportRefocus.state = savedRefocus ? NSControlStateValueOn : NSControlStateValueOff;
+    }
 
     // Multi-select groups 0 and 1, merge -> 1 group of 8 frames + 1 stray archive of 3 frames
     NSIndexSet* pairSel = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 2)];
@@ -10499,9 +10931,13 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         ([self.btnOpenOutDir.title isEqualToString:@"Open Folder"]) &&
         ([self.popRawFmt.itemTitles.firstObject isEqualToString:@"DNG 16-bit Lossless"]) &&
         ([self.segRgbScale labelForSegment:1] && [[self.segRgbScale labelForSegment:1] isEqualToString:@"1×True"]) &&
+        [heraw_i18n::tr_ns("about.title") containsString:@NIJIN_VERSION] &&
+        ![heraw_i18n::tr_ns("about.title") containsString:@"3.0.0-preview2"] &&
         (!heraw_i18n::I18nManager::instance().active_source_path().empty());
     [self setLanguageCodeAndRefresh:@"zh-CN" persist:NO];
     i18nOk = i18nOk && ([self.btnExportLog.title isEqualToString:@"导出日志"]) &&
+        [heraw_i18n::tr_ns("about.title") containsString:@NIJIN_VERSION] &&
+        ![heraw_i18n::tr_ns("about.title") containsString:@"3.0.0-preview2"] &&
         ([self.popRawFmt.itemTitles.firstObject isEqualToString:@"DNG 16-bit 无损"]);
 
     NSString* tmpLog = [NSTemporaryDirectory() stringByAppendingPathComponent:

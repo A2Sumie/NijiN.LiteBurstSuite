@@ -77,19 +77,22 @@ void main() {
             float disc = sqrt(max(0.0, df * df + 4.0 * gxy * gxy));
             float sig2_sq = max(0.0, 0.5 * ((gxx + gyy) - disc));
             float mg_pos = max(0.0, mg);
-            float nv = max(1e-12, pc.rv_base + mg_pos * (pc.sh_base + pc.quad * mg_pos));
-            if (sig2_sq > 1e-12 || vg > 1e-12) {
-                float slp_r = crg / (vg + 0.5 * nv + 1e-12);
-                float slp_b = cbg / (vg + 0.5 * nv + 1e-12);
+            float nv = max(1e-18, pc.rv_base + mg_pos * (pc.sh_base + pc.quad * mg_pos));
+            if (sig2_sq > 1e-18 || vg > 1e-18) {
+                float slp_r = crg / (vg + 0.5 * nv + 1e-18);
+                float slp_b = cbg / (vg + 0.5 * nv + 1e-18);
                 float vr_perp = max(0.0, (vr_s - slp_r * crg) * (1.0 / 8.0));
                 float vb_perp = max(0.0, (vb_s - slp_b * cbg) * (1.0 / 8.0));
-                float w_nr = (3.0 * nv) / (vr_perp + 3.0 * nv + 1e-14);
-                float w_nb = (3.0 * nv) / (vb_perp + 3.0 * nv + 1e-14);
+                float iso_k = (vg <= 3.0 * nv) ? 1.5 : 3.0;
+                float w_nr = (iso_k * nv) / (vr_perp + iso_k * nv + 1e-20);
+                float w_nb = (iso_k * nv) / (vb_perp + iso_k * nv + 1e-20);
                 float dg0 = p0g - mg;
                 float res_r = p0r - (mr + slp_r * dg0);
                 float res_b = p0b - (mb + slp_b * dg0);
-                float ratio = sig2_sq / (sig2_sq + max(1e-10, 2.0 * nv));
-                float pull = fc * pc.strength * ratio;
+                float ratio = sig2_sq / (sig2_sq + max(1e-18, 2.0 * nv));
+                float t_fc = clamp((fc - 0.12) * (1.0 / 0.38), 0.0, 1.0);
+                float fc_eff = fc * t_fc * t_fc * (3.0 - 2.0 * t_fc);
+                float pull = fc_eff * pc.strength * ratio;
                 float dr = -(pull * w_nr) * res_r;
                 float db = -(pull * w_nb) * res_b;
                 out_r = p0r + dr;

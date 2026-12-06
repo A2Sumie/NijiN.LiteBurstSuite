@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1962,12 +1963,323 @@ struct StreamingSplitHalfFrc {
             }
         }
     }
+
+    template <typename EvalHalfSubFn>
+    void lock_odd_ref_flows_from_eval(int Hh, int Wh, EvalHalfSubFn&& eval_sub_half) {
+        if (n_patches <= 0 || Hh <= 0 || Wh <= 0) return;
+        const int crop_1x = PATCH_N / out_scale;
+        odd_ref_flows.assign((size_t)n_patches * 2u * (size_t)(FLOW_PATCH_SIDE * FLOW_PATCH_SIDE), 0.0f);
+        has_odd_ref_flows = true;
+        std::vector<float> tmp_fy, tmp_fx, tmp_mw;
+        for (int pi = 0; pi < n_patches; ++pi) {
+            auto& pm = patches[(size_t)pi];
+            float* dst_fy = odd_ref_flows.data() + ((size_t)pi * 2u + 0u) * (FLOW_PATCH_SIDE * FLOW_PATCH_SIDE);
+            float* dst_fx = odd_ref_flows.data() + ((size_t)pi * 2u + 1u) * (FLOW_PATCH_SIDE * FLOW_PATCH_SIDE);
+            const int hy_base = (pm.y0_1x / 2) - 2;
+            const int hx_base = (pm.x0_1x / 2) - 2;
+            const int vy0 = std::clamp(hy_base, 0, Hh - 1);
+            const int vx0 = std::clamp(hx_base, 0, Wh - 1);
+            const int vy1 = std::clamp(hy_base + FLOW_PATCH_SIDE - 1, 0, Hh - 1) + 1;
+            const int vx1 = std::clamp(hx_base + FLOW_PATCH_SIDE - 1, 0, Wh - 1) + 1;
+            const int vh = std::max(1, vy1 - vy0), vw = std::max(1, vx1 - vx0);
+            tmp_fy.resize((size_t)vh * (size_t)vw);
+            tmp_fx.resize((size_t)vh * (size_t)vw);
+            tmp_mw.resize((size_t)vh * (size_t)vw);
+            eval_sub_half(vy0, vx0, vh, vw, tmp_fy.data(), tmp_fx.data(), tmp_mw.data());
+            for (int lr = 0; lr < FLOW_PATCH_SIDE; ++lr) {
+                const int hr = std::clamp(hy_base + lr, vy0, vy1 - 1) - vy0;
+                for (int lc = 0; lc < FLOW_PATCH_SIDE; ++lc) {
+                    const int hc = std::clamp(hx_base + lc, vx0, vx1 - 1) - vx0;
+                    dst_fy[(size_t)lr * FLOW_PATCH_SIDE + lc] = tmp_fy[(size_t)hr * vw + hc];
+                    dst_fx[(size_t)lr * FLOW_PATCH_SIDE + lc] = tmp_fx[(size_t)hr * vw + hc];
+                }
+            }
+            std::vector<float> vys, vxs;
+            for (int r = pm.y0_1x / 2; r < (pm.y0_1x + crop_1x) / 2; r += 2) {
+                const int hr = std::clamp(r, vy0, vy1 - 1) - vy0;
+                for (int c = pm.x0_1x / 2; c < (pm.x0_1x + crop_1x) / 2; c += 2) {
+                    const int hc = std::clamp(c, vx0, vx1 - 1) - vx0;
+                    const size_t hi = (size_t)hr * vw + hc;
+                    if (tmp_mw[hi] >= 0.75f) {
+                        vys.push_back(2.0f * tmp_fy[hi]);
+                        vxs.push_back(2.0f * tmp_fx[hi]);
+                    }
+                }
+            }
+            if (!vys.empty()) {
+                std::nth_element(vys.begin(), vys.begin() + vys.size() / 2, vys.end());
+                std::nth_element(vxs.begin(), vxs.begin() + vxs.size() / 2, vxs.end());
+                pm.f1_dy_1x = vys[vys.size() / 2];
+                pm.f1_dx_1x = vxs[vxs.size() / 2];
+            }
+        }
+    }
+
+    void accumulate_single_patch_subrect(
+        int pi, int parity_in,
+        const float* sub_raw_lin, int sub_y0_1x, int sub_x0_1x, int sub_h1, int sub_w1,
+        const float* sub_fy_h, const float* sub_fx_h, const float* sub_mw_h,
+        int sub_hy0, int sub_hx0, int sub_hh, int sub_hw,
+        float frame_inv_var_weight, float sat_limit
+    ) {
+        if (pi < 0 || pi >= n_patches || !sub_raw_lin || sub_h1 <= 0 || sub_w1 <= 0) return;
+        const int parity = parity_in & 1;
+        const float sig_splat = (out_scale == 2) ? 0.27f : 0.38f;
+        const float r2_lim = (out_scale == 2) ? 1.44f : 1.96f;
+        const float inv_2s2 = 1.0f / (2.0f * sig_splat * sig_splat);
+        const float fw = std::max(1e-4f, frame_inv_var_weight);
+
+        auto eval_intra_frame_green = [&](int yy, int xx, float& out_g, float& out_site_w) -> bool {
+            const int ly = yy - sub_y0_1x, lx = xx - sub_x0_1x;
+            if (ly < 0 || ly >= sub_h1 || lx < 0 || lx >= sub_w1) return false;
+            const float v0 = sub_raw_lin[(size_t)ly * sub_w1 + lx];
+            if (!std::isfinite(v0) || v0 >= sat_limit) return false;
+            if (cfa6x6[(yy % 6) * 6 + (xx % 6)] == 1) {
+                out_g = v0;
+                out_site_w = 1.0f;
+                return true;
+            }
+            if (yy < 2 || yy + 2 >= H1 || xx < 2 || xx + 2 >= W1 ||
+                ly < 2 || ly + 2 >= sub_h1 || lx < 2 || lx + 2 >= sub_w1) return false;
+            if (cfa6x6[(yy % 6) * 6 + ((xx - 1) % 6)] != 1 ||
+                cfa6x6[(yy % 6) * 6 + ((xx + 1) % 6)] != 1 ||
+                cfa6x6[((yy - 1) % 6) * 6 + (xx % 6)] != 1 ||
+                cfa6x6[((yy + 1) % 6) * 6 + (xx % 6)] != 1) {
+                return false;
+            }
+            const float gl = sub_raw_lin[(size_t)ly * sub_w1 + (lx - 1)];
+            const float gr = sub_raw_lin[(size_t)ly * sub_w1 + (lx + 1)];
+            const float gu = sub_raw_lin[(size_t)(ly - 1) * sub_w1 + lx];
+            const float gd = sub_raw_lin[(size_t)(ly + 1) * sub_w1 + lx];
+            const float cl2 = sub_raw_lin[(size_t)ly * sub_w1 + (lx - 2)];
+            const float cr2 = sub_raw_lin[(size_t)ly * sub_w1 + (lx + 2)];
+            const float cu2 = sub_raw_lin[(size_t)(ly - 2) * sub_w1 + lx];
+            const float cd2 = sub_raw_lin[(size_t)(ly + 2) * sub_w1 + lx];
+            if (!std::isfinite(gl) || !std::isfinite(gr) || !std::isfinite(gu) || !std::isfinite(gd) ||
+                gl >= sat_limit || gr >= sat_limit || gu >= sat_limit || gd >= sat_limit) {
+                return false;
+            }
+            const float lap_h = 2.0f * v0 - cl2 - cr2;
+            const float lap_v = 2.0f * v0 - cu2 - cd2;
+            const float gh = 0.5f * (gl + gr) + 0.25f * lap_h;
+            const float gv = 0.5f * (gu + gd) + 0.25f * lap_v;
+            const float dh = std::fabs(gl - gr) + std::fabs(lap_h) + 1e-6f;
+            const float dv = std::fabs(gu - gd) + std::fabs(lap_v) + 1e-6f;
+            const float g_mn = std::min(std::min(gl, gr), std::min(gu, gd));
+            const float g_mx = std::max(std::max(gl, gr), std::max(gu, gd));
+            out_g = std::clamp((dv * gh + dh * gv) / (dh + dv), g_mn, g_mx);
+            out_site_w = 0.45f;
+            return true;
+        };
+
+        auto& pm = patches[(size_t)pi];
+        float* v_plane = planes.data() + ((size_t)pi * 4u + (parity == 0 ? 0u : 2u)) * (PATCH_N * PATCH_N);
+        float* w_plane = planes.data() + ((size_t)pi * 4u + (parity == 0 ? 1u : 3u)) * (PATCH_N * PATCH_N);
+        double mw_sum = 0.0;
+        int mw_cnt = 0;
+
+        for (int r_o = 0; r_o < PATCH_N; ++r_o) {
+            const float ay = (float)pm.y0_1x + (float)r_o / (float)out_scale;
+            for (int c_o = 0; c_o < PATCH_N; ++c_o) {
+                const float ax = (float)pm.x0_1x + (float)c_o / (float)out_scale;
+                float ref_ay = ay, ref_ax = ax;
+                if (parity == 1 && has_odd_ref_flows) {
+                    const float* pfy = odd_ref_flows.data() + ((size_t)pi * 2u + 0u) * (FLOW_PATCH_SIDE * FLOW_PATCH_SIDE);
+                    const float* pfx = odd_ref_flows.data() + ((size_t)pi * 2u + 1u) * (FLOW_PATCH_SIDE * FLOW_PATCH_SIDE);
+                    const float ly = 0.5f * ay - (float)((pm.y0_1x / 2) - 2);
+                    const float lx = 0.5f * ax - (float)((pm.x0_1x / 2) - 2);
+                    const float f1y = 2.0f * detail::sample_bilinear_clamped(pfy, FLOW_PATCH_SIDE, FLOW_PATCH_SIDE, 1, 0, ly, lx);
+                    const float f1x = 2.0f * detail::sample_bilinear_clamped(pfx, FLOW_PATCH_SIDE, FLOW_PATCH_SIDE, 1, 0, ly, lx);
+                    ref_ay = ay + (pm.f1_dy_1x - f1y);
+                    ref_ax = ax + (pm.f1_dx_1x - f1x);
+                }
+                const float hy_f = 0.5f * ref_ay - (float)sub_hy0;
+                const float hx_f = 0.5f * ref_ax - (float)sub_hx0;
+                const int hry = (sub_hh > 0) ? std::clamp((int)std::floor(0.5f * ref_ay) - sub_hy0, 0, sub_hh - 1) : 0;
+                const int hrx = (sub_hw > 0) ? std::clamp((int)std::floor(0.5f * ref_ax) - sub_hx0, 0, sub_hw - 1) : 0;
+                const float mwv = (sub_mw_h && sub_hh > 0 && sub_hw > 0) ? sub_mw_h[(size_t)hry * sub_hw + hrx] : 1.0f;
+                if (mwv < 0.25f) continue;
+                mw_sum += mwv;
+                ++mw_cnt;
+
+                const float dy_n = (sub_fy_h && sub_hh > 0 && sub_hw > 0)
+                    ? (2.0f * detail::sample_bilinear_clamped(sub_fy_h, sub_hh, sub_hw, 1, 0, hy_f, hx_f))
+                    : 0.0f;
+                const float dx_n = (sub_fx_h && sub_hh > 0 && sub_hw > 0)
+                    ? (2.0f * detail::sample_bilinear_clamped(sub_fx_h, sub_hh, sub_hw, 1, 0, hy_f, hx_f))
+                    : 0.0f;
+                const float ty = ref_ay + dy_n;
+                const float tx = ref_ax + dx_n;
+                const int ylo = std::max(0, (int)std::floor(ty) - 1);
+                const int yhi = std::min(H1 - 1, (int)std::floor(ty) + 2);
+                const int xlo = std::max(0, (int)std::floor(tx) - 1);
+                const int xhi = std::min(W1 - 1, (int)std::floor(tx) + 2);
+                float loc_w = 0.0f, loc_v = 0.0f;
+                for (int yy = ylo; yy <= yhi; ++yy) {
+                    for (int xx = xlo; xx <= xhi; ++xx) {
+                        const float d2 = (yy - ty) * (yy - ty) + (xx - tx) * (xx - tx);
+                        if (d2 > r2_lim) continue;
+                        float sv = 0.0f, site_w = 1.0f;
+                        if (!eval_intra_frame_green(yy, xx, sv, site_w)) continue;
+                        const float wk = fw * mwv * site_w * std::exp(-d2 * inv_2s2);
+                        loc_w += wk;
+                        loc_v += wk * sv;
+                    }
+                }
+                const size_t oidx = (size_t)r_o * PATCH_N + c_o;
+                v_plane[oidx] += loc_v;
+                w_plane[oidx] += loc_w;
+            }
+        }
+        if (mw_cnt > 0) {
+            const double mw_bar = mw_sum / (double)mw_cnt;
+            const double eff_fw = (double)fw * mw_bar;
+            const double w2_sig_k = (double)fw * mw_bar * mw_bar;
+            if (parity == 0) {
+                pm.w_even_frame_sum += eff_fw;
+                pm.w2_even_frame_sum += w2_sig_k;
+            } else {
+                pm.w_odd_frame_sum += eff_fw;
+                pm.w2_odd_frame_sum += w2_sig_k;
+            }
+        }
+    }
+};
+
+struct StreamingEsfrEdgeFinder {
+    int H_out = 0, W_out = 0, out_scale = 1, stp = 32;
+    int next_cand_y0 = 32;
+    int prev_y1 = 0;
+    double best_edge = -1.0;
+    std::vector<float> best_rgb;
+    std::vector<float> tail_rgb;
+    int tail_y0 = 0, tail_rows = 0;
+
+    void init(int h_out, int w_out, int scale) {
+        H_out = h_out;
+        W_out = w_out;
+        out_scale = std::max(1, scale);
+        stp = std::max(32, std::min(H_out, W_out) / 12);
+        next_cand_y0 = 32;
+        prev_y1 = 0;
+        best_edge = -1.0;
+        best_rgb.clear();
+        tail_rgb.clear();
+        tail_y0 = 0;
+        tail_rows = 0;
+    }
+
+    void feed_band(const float* src_rgb, int src_stride_w, int src_x0, int band_y0, int band_rows) {
+        if (!src_rgb || H_out < 128 || W_out < 128 || band_rows <= 0 || band_y0 != prev_y1) return;
+        const int band_y1 = band_y0 + band_rows;
+        auto get_px = [&](int gy, int gx) noexcept -> const float* {
+            if (gy >= band_y0) {
+                return src_rgb + ((size_t)(gy - band_y0) * (size_t)src_stride_w + (size_t)(src_x0 + gx)) * 3u;
+            }
+            return tail_rgb.data() + ((size_t)(gy - tail_y0) * (size_t)W_out + (size_t)gx) * 3u;
+        };
+        auto get_l = [&](int gy, int gx) noexcept -> float {
+            const float* p = get_px(gy, gx);
+            return 0.25f * p[0] + 0.50f * p[1] + 0.25f * p[2];
+        };
+        const int min_avail_y = (tail_rows > 0) ? tail_y0 : band_y0;
+        while (next_cand_y0 + 64 <= H_out - 32 && next_cand_y0 + 64 <= band_y1) {
+            const int y0 = next_cand_y0;
+            if (y0 >= min_avail_y) {
+                for (int x0 = 32; x0 + 64 <= W_out - 32; x0 += stp) {
+                    float mn = 1e9f, mx = -1e9f;
+                    double mgx = 0.0, mgy = 0.0;
+                    for (int r = 4; r < 60; r += 2) {
+                        for (int c = 4; c < 60; c += 2) {
+                            const float l0 = get_l(y0 + r, x0 + c);
+                            mn = std::min(mn, l0);
+                            mx = std::max(mx, l0);
+                            mgx = std::max(mgx, (double)std::abs(get_l(y0 + r, x0 + c + 1) - l0));
+                            mgy = std::max(mgy, (double)std::abs(get_l(y0 + r + 1, x0 + c) - l0));
+                        }
+                    }
+                    if (mx >= 0.85f || (mx - mn) < 0.08f) continue;
+                    auto chk = [&](bool horiz) -> double {
+                        double sa = 0, sa2 = 0, sb = 0, sb2 = 0;
+                        const double ns = 16.0 * 56.0;
+                        for (int u = 0; u < 16; ++u) {
+                            for (int v = 4; v < 60; ++v) {
+                                const double va = horiz ? get_l(y0 + u, x0 + v) : get_l(y0 + v, x0 + u);
+                                const double vb = horiz ? get_l(y0 + 48 + u, x0 + v) : get_l(y0 + v, x0 + 48 + u);
+                                sa += va; sa2 += va * va; sb += vb; sb2 += vb * vb;
+                            }
+                        }
+                        const double mua = sa / ns, mub = sb / ns;
+                        const double sda = std::sqrt(std::max(0.0, sa2 / ns - mua * mua));
+                        const double sdb = std::sqrt(std::max(0.0, sb2 / ns - mub * mub));
+                        const double amp = std::abs(mub - mua);
+                        if (amp < 0.06 || std::max(sda, sdb) > 0.14 * amp) return -1.0;
+                        return amp * (horiz ? mgy : mgx);
+                    };
+                    const double sc_e = std::max(chk(false), chk(true));
+                    if (sc_e > best_edge) {
+                        best_edge = sc_e;
+                        best_rgb.resize(64u * 64u * 3u);
+                        for (int r = 0; r < 64; ++r) {
+                            for (int c = 0; c < 64; ++c) {
+                                std::memcpy(&best_rgb[((size_t)r * 64u + (size_t)c) * 3u], get_px(y0 + r, x0 + c), 3 * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            }
+            next_cand_y0 += stp;
+        }
+        prev_y1 = band_y1;
+        if (next_cand_y0 + 64 <= H_out - 32 && next_cand_y0 < band_y1) {
+            const int keep_y0 = std::max(min_avail_y, next_cand_y0);
+            const int keep_rows = band_y1 - keep_y0;
+            std::vector<float> next_tail((size_t)keep_rows * (size_t)W_out * 3u);
+            for (int r = 0; r < keep_rows; ++r) {
+                const int gy = keep_y0 + r;
+                if (gy >= band_y0) {
+                    std::memcpy(
+                        next_tail.data() + (size_t)r * (size_t)W_out * 3u,
+                        src_rgb + ((size_t)(gy - band_y0) * (size_t)src_stride_w + (size_t)src_x0) * 3u,
+                        (size_t)W_out * 3u * sizeof(float));
+                } else {
+                    std::memcpy(
+                        next_tail.data() + (size_t)r * (size_t)W_out * 3u,
+                        tail_rgb.data() + (size_t)(gy - tail_y0) * (size_t)W_out * 3u,
+                        (size_t)W_out * 3u * sizeof(float));
+                }
+            }
+            tail_rgb.swap(next_tail);
+            tail_y0 = keep_y0;
+            tail_rows = keep_rows;
+        } else {
+            tail_rgb.clear();
+            tail_rgb.shrink_to_fit();
+            tail_rows = 0;
+        }
+    }
+
+    template <typename ScorecardT>
+    void apply_to_scorecard(ScorecardT& sc) const {
+        if (best_edge <= 0.0 || best_rgb.size() != 64u * 64u * 3u) return;
+        std::vector<float> edge_l(64u * 64u);
+        for (size_t i = 0; i < 64u * 64u; ++i) {
+            edge_l[i] = 0.25f * best_rgb[i * 3u + 0u] + 0.50f * best_rgb[i * 3u + 1u] + 0.25f * best_rgb[i * 3u + 2u];
+        }
+        const EsfrMtfReport es = measure_esfr_mtf50(edge_l.data(), 64, 64);
+        if (es.valid) {
+            sc.esfr_mtf50_cy_1x = es.mtf50_cy_px * (double)out_scale;
+            sc.esfr_overshoot_pct = es.overshoot_pct;
+        }
+        sc.residual_fringe_1x_px = measure_rgb_edge_fringe_1x_px(best_rgb.data(), 64, 64, out_scale);
+    }
 };
 
 struct BurstSuitabilityScorecard {
     bool valid = false;
     std::string verdict = "INSUFFICIENT_EVIDENCE"; // INSUFFICIENT_EVIDENCE | RECOMMEND_1X | MARGINAL_2X | STRONG_2X
     std::string bottleneck = "missing_evidence";   // none | missing_evidence | phase_coverage | motion_rejection | noise | diffraction | single_axis_only | anisotropic_weak_axis
+    std::string measurement_status = "measured_split_half_frc";
     std::string repeatability_kind = "shared_flow_stage4a_green_split_half_frc";
     int n_frames = 0;
     int n_even = 0;
@@ -1988,6 +2300,7 @@ struct BurstSuitabilityScorecard {
     double f_l_lp_mm = 0.0;      // 1000 * f_l / pitch_um (0 if pitch unknown)
     double f_l_lw_ph = 0.0;      // 2 * f_l * H1
     double mp_1x = 0.0;
+    double mp_canvas_nominal = 0.0;
     double mp_band = 0.0;        // Supported frequency-area effective megapixels (<= 4 * mp_1x)
     double supported_area_vs_1x = 0.0;
     double frc50_half_cy_1x = 0.0;
@@ -1999,8 +2312,27 @@ struct BurstSuitabilityScorecard {
     double residual_fringe_1x_px = 0.0;
     double snr_gain_db = 0.0;
     int unpacked_frames = 0;
+    int unique_exposures = 0;
     bool loo_chi2_measured = false;
     double loo_chi2_all = 0.0;
+    int gls_iters_actual = 0;
+    int raw_carrier_geometry = 0; // 0 generic, 1 ambiguous, 2/3 certified 2D, 4/5 one axis
+    bool child_area_samples = false;
+    float noise_row_rho = 0.0f;
+    int chroma_pyramid_levels = 5;
+    bool jac_prox_applied = false;
+    bool has_peak_device_alloc = false;
+    uint64_t peak_device_alloc_bytes = 0;
+    uint64_t roi_reads = 0;
+    uint64_t full_decode_calls = 0;
+    std::string c7_provenance = "NO_PIXEL_PROPOSAL";
+    int c7_tiles_matched = 0;
+    int c7_tiles_agree = 0;
+    int c7_quadrants = 0;
+    double c7_landmark_ev = 0.0;
+    double hdr_white = 1.0;
+    std::string photometry_domain = "full";
+    std::vector<int> stripe_boundaries_output_y;
     double ring_freq_cy_1x[StreamingSplitHalfFrc::NUM_BINS] = {};
     double ring_frc_half[StreamingSplitHalfFrc::NUM_BINS] = {};
     double ring_frc_se[StreamingSplitHalfFrc::NUM_BINS] = {};
@@ -2033,6 +2365,7 @@ inline BurstSuitabilityScorecard evaluate_streaming_suitability_scorecard(
     }
     sc.out_scale = acc.out_scale;
     sc.mp_1x = ((double)acc.H1 * (double)acc.W1) * 1e-6;
+    sc.mp_canvas_nominal = sc.mp_1x * (double)(sc.out_scale * sc.out_scale);
     sc.loo_chi2_measured = (sc.unpacked_frames >= 2 && loo_chi2 > 0.0 && std::isfinite(loo_chi2));
     sc.loo_chi2_all = sc.loo_chi2_measured ? loo_chi2 : 0.0;
 
@@ -2469,6 +2802,63 @@ inline BurstSuitabilityScorecard evaluate_streaming_suitability_scorecard(
     return sc;
 }
 
+inline void finalize_scorecard_verdict_and_gates(
+    BurstSuitabilityScorecard& sc,
+    bool reconstruct_any,
+    int unique_exposures,
+    int min_req_frames
+) {
+    sc.unique_exposures = std::max(1, unique_exposures);
+    sc.mp_canvas_nominal = sc.mp_1x * (double)(sc.out_scale * sc.out_scale);
+    if (!reconstruct_any || sc.unique_exposures <= 1 || sc.patches_used < 2) {
+        sc.valid = true;
+        sc.measurement_status = !reconstruct_any
+            ? "unmeasured_non_reconstruction"
+            : (sc.unique_exposures <= 1 ? "unmeasured_single_exposure" : "unmeasured_insufficient_patches");
+        sc.mp_band = 0.0;
+        sc.supported_area_vs_1x = 0.0;
+        sc.f_l_cy_1x = 0.0;
+        sc.f_min_cy_1x = 0.0;
+        sc.f_median_cy_1x = 0.0;
+        sc.f_max_cy_1x = 0.0;
+        sc.f_l_lp_mm = 0.0;
+        sc.f_l_lw_ph = 0.0;
+        for (int d = 0; d < 4; ++d) sc.f_dir_cy_1x[d] = 0.0;
+        sc.verdict = "INSUFFICIENT_EVIDENCE";
+        if (sc.unique_exposures <= 1) {
+            sc.bottleneck = (sc.unpacked_frames > 1) ? "duplicate_exposures" : "single_frame";
+            sc.n_eff_p15 = 1.0;
+            sc.n_eff_median = 1.0;
+            sc.snr_gain_db = 0.0;
+        } else {
+            sc.n_eff_p15 = std::clamp(sc.n_eff_p15, 1.0, (double)sc.unique_exposures);
+            sc.n_eff_median = std::clamp(sc.n_eff_median, 1.0, (double)sc.unique_exposures);
+            sc.snr_gain_db = (sc.n_eff_median > 1.0) ? (10.0 * std::log10(sc.n_eff_median)) : 0.0;
+            sc.bottleneck = !reconstruct_any
+                ? "non_reconstruction_mode"
+                : ((sc.unique_exposures < min_req_frames) ? "insufficient_unique_frames" : "missing_evidence");
+        }
+        return;
+    }
+    sc.measurement_status = "measured_split_half_frc";
+    sc.n_eff_p15 = std::clamp(sc.n_eff_p15, 1.0, (double)sc.unique_exposures);
+    sc.n_eff_median = std::clamp(sc.n_eff_median, 1.0, (double)sc.unique_exposures);
+    sc.snr_gain_db = (sc.n_eff_median > 1.0) ? (10.0 * std::log10(sc.n_eff_median)) : 0.0;
+    if (sc.unique_exposures < min_req_frames) {
+        if (sc.unique_exposures < 3) {
+            sc.verdict = "INSUFFICIENT_EVIDENCE";
+            sc.bottleneck = "insufficient_unique_frames";
+        } else {
+            if (sc.verdict == "STRONG_2X" || sc.verdict == "MARGINAL_2X") {
+                sc.verdict = "RECOMMEND_1X";
+            }
+            if (sc.verdict != "INSUFFICIENT_EVIDENCE") {
+                sc.bottleneck = "insufficient_unique_frames";
+            }
+        }
+    }
+}
+
 inline std::string format_suitability_cli_banner(const BurstSuitabilityScorecard& sc) {
     const std::string lp_str = (sc.f_l_lp_mm > 0.0)
         ? (", " + std::to_string((int)std::lround(sc.f_l_lp_mm)) + " lp/mm")
@@ -2490,6 +2880,30 @@ inline std::string format_suitability_cli_banner(const BurstSuitabilityScorecard
     return std::string(buf);
 }
 
+inline bool write_f32_hwc3_npy(const std::string& utf8_path, const float* data, int H, int W) {
+    if (utf8_path.empty() || !data || H <= 0 || W <= 0) return false;
+    const auto p_fs = heraw_fs::from_utf8(utf8_path);
+    std::ofstream f(p_fs, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
+                      std::to_string(H) + ", " + std::to_string(W) + ", 3), }";
+    const size_t total_unpadded = 10u + hdr.size() + 1u;
+    const size_t total_aligned = ((total_unpadded + 63u) / 64u) * 64u;
+    const uint16_t hlen = static_cast<uint16_t>(total_aligned - 10u);
+    hdr.append(total_aligned - total_unpadded, ' ');
+    hdr.push_back('\n');
+    const uint8_t pre[10] = {
+        0x93u, 'N', 'U', 'M', 'P', 'Y', 0x01u, 0x00u,
+        static_cast<uint8_t>(hlen & 0xFFu), static_cast<uint8_t>((hlen >> 8) & 0xFFu)
+    };
+    f.write(reinterpret_cast<const char*>(pre), 10);
+    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    const size_t n_floats = static_cast<size_t>(H) * static_cast<size_t>(W) * 3u;
+    f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n_floats * sizeof(float)));
+    f.flush();
+    return static_cast<bool>(f);
+}
+
 inline bool write_suitability_metrics_json(const std::string& utf8_path, const BurstSuitabilityScorecard& sc) {
     if (utf8_path.empty()) return false;
     std::error_code ec;
@@ -2506,9 +2920,11 @@ inline bool write_suitability_metrics_json(const std::string& utf8_path, const B
        << "  \"valid\": " << (sc.valid ? "true" : "false") << ",\n"
        << "  \"verdict\": \"" << sc.verdict << "\",\n"
        << "  \"bottleneck\": \"" << sc.bottleneck << "\",\n"
+       << "  \"measurement_status\": \"" << sc.measurement_status << "\",\n"
        << "  \"repeatability_kind\": \"" << sc.repeatability_kind << "\",\n"
        << "  \"n_frames\": " << sc.n_frames << ",\n"
        << "  \"unpacked_frames\": " << sc.unpacked_frames << ",\n"
+       << "  \"unique_exposures\": " << (sc.unique_exposures > 0 ? sc.unique_exposures : sc.n_frames) << ",\n"
        << "  \"n_even\": " << sc.n_even << ",\n"
        << "  \"n_odd\": " << sc.n_odd << ",\n"
        << "  \"out_scale\": " << sc.out_scale << ",\n"
@@ -2522,6 +2938,7 @@ inline bool write_suitability_metrics_json(const std::string& utf8_path, const B
        << "  \"f_min_cy_1x\": " << sc.f_min_cy_1x << ",\n"
        << "  \"f_median_cy_1x\": " << sc.f_median_cy_1x << ",\n"
        << "  \"f_max_cy_1x\": " << sc.f_max_cy_1x << ",\n"
+       << "  \"mp_canvas_nominal\": " << sc.mp_canvas_nominal << ",\n"
        << "  \"mp_band_est\": " << sc.mp_band << ",\n"
        << "  \"frc143_cy_1x\": " << sc.frc143_full_cy_1x << ",\n"
        << "  \"mtf50_1x\": " << sc.esfr_mtf50_cy_1x << ",\n"
@@ -2542,6 +2959,7 @@ inline bool write_suitability_metrics_json(const std::string& utf8_path, const B
        << "    \"f_l_lp_mm\": " << sc.f_l_lp_mm << ",\n"
        << "    \"f_l_lw_ph\": " << sc.f_l_lw_ph << ",\n"
        << "    \"mp_1x\": " << sc.mp_1x << ",\n"
+       << "    \"mp_canvas_nominal\": " << sc.mp_canvas_nominal << ",\n"
        << "    \"mp_band\": " << sc.mp_band << ",\n"
        << "    \"supported_area_vs_1x\": " << sc.supported_area_vs_1x << "\n"
        << "  },\n"
@@ -2557,7 +2975,29 @@ inline bool write_suitability_metrics_json(const std::string& utf8_path, const B
        << "    \"residual_fringe_1x_px\": " << sc.residual_fringe_1x_px << "\n"
        << "  },\n"
        << "  \"loo_chi2_measured\": " << (sc.loo_chi2_measured ? "true" : "false") << ",\n"
-       << "  \"loo_chi2_all\": " << (sc.loo_chi2_measured ? std::to_string(sc.loo_chi2_all) : "null") << "\n"
+       << "  \"loo_chi2_all\": " << (sc.loo_chi2_measured ? std::to_string(sc.loo_chi2_all) : "null") << ",\n"
+       << "  \"raw_carrier_geometry\": " << sc.raw_carrier_geometry << ",\n"
+       << "  \"noise_row_rho\": " << sc.noise_row_rho << ",\n"
+       << "  \"rgb_grid_2x\": \"" << (sc.child_area_samples ? "child_area_centres" : "native_points") << "\",\n"
+       << "  \"gls_iters_actual\": " << sc.gls_iters_actual << ",\n"
+       << "  \"chroma_pyramid_levels\": " << sc.chroma_pyramid_levels << ",\n"
+       << "  \"jac_prox_applied\": " << (sc.jac_prox_applied ? "true" : "false") << ",\n"
+       << "  \"peak_device_alloc_bytes\": " << (sc.has_peak_device_alloc ? std::to_string(sc.peak_device_alloc_bytes) : "null") << ",\n"
+       << "  \"roi_reads\": " << sc.roi_reads << ",\n"
+       << "  \"full_decode_calls\": " << sc.full_decode_calls << ",\n"
+       << "  \"c7_provenance\": \"" << sc.c7_provenance << "\",\n"
+       << "  \"c7_tiles_matched\": " << sc.c7_tiles_matched << ",\n"
+       << "  \"c7_tiles_agree\": " << sc.c7_tiles_agree << ",\n"
+       << "  \"c7_quadrants\": " << sc.c7_quadrants << ",\n"
+       << "  \"c7_landmark_ev\": " << sc.c7_landmark_ev << ",\n"
+       << "  \"hdr_white\": " << sc.hdr_white << ",\n"
+       << "  \"photometry_domain\": \"" << sc.photometry_domain << "\",\n"
+       << "  \"stripe_boundaries_output_y\": [";
+    for (size_t bi = 0; bi < sc.stripe_boundaries_output_y.size(); ++bi) {
+        if (bi > 0) ss << ", ";
+        ss << sc.stripe_boundaries_output_y[bi];
+    }
+    ss << "]\n"
        << "}\n";
     const std::string payload = ss.str();
     f.write(payload.data(), (std::streamsize)payload.size());

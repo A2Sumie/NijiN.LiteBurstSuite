@@ -6,7 +6,7 @@ float fast_exp_neg(float x) {
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer B0 { float rgb_band_in[]; };
 layout(set = 0, binding = 1) readonly buffer B1 { int gm_i32[]; };
-layout(set = 0, binding = 2) readonly buffer B2 { uint tile_stats[]; };
+layout(set = 0, binding = 2) buffer B2 { uint tile_stats[]; };
 layout(set = 0, binding = 3) writeonly buffer B3 { float rgb_band_out[]; };
 layout(set = 0, binding = 4) writeonly buffer B4 { float wg_stats[]; };
 
@@ -18,20 +18,72 @@ layout(push_constant) uniform PC {
     float tau_morozov, v_scale, rv_base, sh_base;
     float quad, k_pi_g, k_pi_c_coarse, k_pi_c;
     float sat0, wb_r, wb_b;
+    int mode;
+    float k_gls, t_shared, n_eff_mod;
 } pc;
 
 shared float s_crg[18][18], s_cbg[18][18];
 shared float s_crn[18][18], s_crm[18][18], s_cbn[18][18], s_cbm[18][18];
 shared float s_gv[20][20], s_g1[20][20], s_m1[20][20];
 shared float s_rms[256], s_chg[256];
+shared uint s_cnt[64];
 
 float noise_var(float v) {
     float s = max(0.0, v);
     return max(1e-10, pc.rv_base + s * (pc.sh_base + pc.quad * s));
 }
 
+float m5a_decode_u64_q16(uint lo, uint hi) {
+    if (hi == 0u) return float(lo >> 16) + float(lo & 0xFFFFu) * (1.0 / 65536.0);
+    return float(hi) * 65536.0 + float(lo >> 16) + float(lo & 0xFFFFu) * (1.0 / 65536.0);
+}
+
+float m5a_decode_i64_q16(uint lo, uint hi) {
+    int shi = int(hi);
+    if (shi == 0) return float(lo >> 16) + float(lo & 0xFFFFu) * (1.0 / 65536.0);
+    if (shi == -1 && (lo & 0x80000000u) != 0u) {
+        uint mag = (~lo) + 1u;
+        return -(float(mag >> 16) + float(mag & 0xFFFFu) * (1.0 / 65536.0));
+    }
+    return float(shi) * 65536.0 + float(lo >> 16) + float(lo & 0xFFFFu) * (1.0 / 65536.0);
+}
+
+void m5a_encode_u64_q16(float val, out uint out_lo, out uint out_hi) {
+    float c = clamp(val, 0.0, 4.0e13);
+    uint hi = uint(floor(c * (1.0 / 65536.0)));
+    float rem = max(0.0, c - float(hi) * 65536.0);
+    uint rem_i = min(65535u, uint(floor(rem)));
+    uint rem_f = uint(round(max(0.0, rem - float(rem_i)) * 65536.0));
+    if (rem_f >= 65536u) {
+        rem_f -= 65536u;
+        rem_i += 1u;
+        if (rem_i >= 65536u) { rem_i = 0u; hi += 1u; }
+    }
+    out_lo = (rem_i << 16) | (rem_f & 0xFFFFu);
+    out_hi = hi;
+}
+
+void m5a_encode_i64_q16(float val, out uint out_lo, out uint out_hi) {
+    if (val >= 0.0) {
+        m5a_encode_u64_q16(val, out_lo, out_hi);
+        return;
+    }
+    uint mlo = 0u, mhi = 0u;
+    m5a_encode_u64_q16(-val, mlo, mhi);
+    if (mlo == 0u && mhi == 0u) { out_lo = 0u; out_hi = 0u; return; }
+    out_lo = (~mlo) + 1u;
+    out_hi = (~mhi) + ((out_lo == 0u) ? 1u : 0u);
+}
+
+float m5a_eval_gls_alpha(float b, float a, float k_gate) {
+    if (!(a > 1e-12)) return 0.0;
+    float se_b = sqrt(max(0.0, a));
+    float num = b - k_gate * se_b;
+    return (num > 0.0) ? clamp(num / a, 0.0, 1.0) : 0.0;
+}
+
 float eval_tile_chi2(int tr_i, int tc_i) {
-    int tb = (tr_i * pc.nc + tc_i) * 136;
+    int tb = (tr_i * pc.nc + tc_i) * 144;
     uint t_cnt = tile_stats[tb + 2];
     float t_chi2 = 0.0;
     if (t_cnt > 0u) {
@@ -48,10 +100,70 @@ float eval_tile_chi2(int tr_i, int tc_i) {
     return max(t_chi2, 0.80 * max_sub);
 }
 
+float eval_tile_alpha(int tr_i, int tc_i) {
+    int tb = (tr_i * pc.nc + tc_i) * 144;
+    float b_q = m5a_decode_i64_q16(tile_stats[tb + 136], tile_stats[tb + 137]);
+    float a_q = m5a_decode_u64_q16(tile_stats[tb + 138], tile_stats[tb + 139]);
+    return m5a_eval_gls_alpha(b_q, a_q, pc.k_gls);
+}
+
 void main() {
     int tid = int(gl_LocalInvocationIndex);
     int wgx = int(gl_WorkGroupID.x);
     int wgy = int(gl_WorkGroupID.y);
+    if (pc.mode == 2) {
+        int tile_idx = wgx;
+        if (tile_idx >= pc.nr_band * pc.nc) return;
+        float a_sb = 0.0, b_sb = 0.0;
+        uint cnt = 0u;
+        if (tid < 64) {
+            int sub_off = pc.nr_band * pc.nc * 144 + (tile_idx * 64 + tid) * 9;
+            cnt = tile_stats[sub_off + 8];
+            if (cnt > 0u) {
+                float s_vv = m5a_decode_u64_q16(tile_stats[sub_off + 0], tile_stats[sub_off + 1]);
+                float s_vr = m5a_decode_i64_q16(tile_stats[sub_off + 2], tile_stats[sub_off + 3]);
+                float s_uv = m5a_decode_i64_q16(tile_stats[sub_off + 4], tile_stats[sub_off + 5]);
+                float s_ur = m5a_decode_i64_q16(tile_stats[sub_off + 6], tile_stats[sub_off + 7]);
+                float t_pos = max(0.0, pc.t_shared);
+                float coeff = t_pos / (1.0 + t_pos * float(cnt));
+                a_sb = max(0.0, s_vv - coeff * s_uv * s_uv);
+                b_sb = s_vr - coeff * s_uv * s_ur;
+            }
+            s_rms[tid] = a_sb;
+            s_chg[tid] = b_sb;
+            s_cnt[tid] = cnt;
+        }
+        barrier();
+        for (int stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                s_rms[tid] += s_rms[tid + stride];
+                s_chg[tid] += s_chg[tid + stride];
+                s_cnt[tid] += s_cnt[tid + stride];
+            }
+            barrier();
+        }
+        if (tid == 0) {
+            int tb = tile_idx * 144;
+            float a_tot = max(0.0, s_rms[0]);
+            float b_tot = s_chg[0];
+            uint b_lo = 0u, b_hi = 0u, a_lo = 0u, a_hi = 0u;
+            m5a_encode_i64_q16(b_tot, b_lo, b_hi);
+            m5a_encode_u64_q16(a_tot, a_lo, a_hi);
+            tile_stats[tb + 136] = b_lo;
+            tile_stats[tb + 137] = b_hi;
+            tile_stats[tb + 138] = a_lo;
+            tile_stats[tb + 139] = a_hi;
+            tile_stats[tb + 140] = s_cnt[0];
+            float b_dec = m5a_decode_i64_q16(b_lo, b_hi);
+            float a_dec = m5a_decode_u64_q16(a_lo, a_hi);
+            float alpha_g = m5a_eval_gls_alpha(b_dec, a_dec, pc.k_gls);
+            tile_stats[tb + 141] = uint(round(alpha_g * 65536.0));
+            tile_stats[tb + 142] = 0u;
+            tile_stats[tb + 143] = 0u;
+        }
+        return;
+    }
+
     int gx = wgx * 16 + int(gl_LocalInvocationID.x);
     int gy = wgy * 16 + int(gl_LocalInvocationID.y);
 
@@ -94,18 +206,8 @@ void main() {
 
     float pix_rms = 0.0, pix_chg = 0.0;
     if (gx < pc.W_out && gy < pc.band_h) {
-        int nr_loc = max(1, (pc.band_h + pc.tile - 1) / pc.tile);
-        float tfy = (float(gy) + 0.5) / float(pc.tile) - 0.5;
-        float tfx = (float(gx) + 0.5) / float(pc.tile) - 0.5;
-        int tr0 = clamp(int(floor(tfy)), 0, nr_loc - 1), tr1 = clamp(tr0 + 1, 0, nr_loc - 1);
-        int tc0 = clamp(int(floor(tfx)), 0, pc.nc - 1), tc1 = clamp(tc0 + 1, 0, pc.nc - 1);
-        float wy_t = clamp(tfy - float(tr0), 0.0, 1.0), wx_t = clamp(tfx - float(tc0), 0.0, 1.0);
-        float c00 = eval_tile_chi2(tr0, tc0);
-        float c01 = (tc1 == tc0) ? c00 : eval_tile_chi2(tr0, tc1);
-        float c10 = (tr1 == tr0) ? c00 : eval_tile_chi2(tr1, tc0);
-        float c11 = (tr1 == tr0) ? c01 : ((tc1 == tc0) ? c10 : eval_tile_chi2(tr1, tc1));
-        float eff_chi2 = mix(mix(c00, c01, wx_t), mix(c10, c11, wx_t), wy_t);
-
+        int tr_loc = gy / pc.tile;
+        int tc = gx / pc.tile;
         int in_off = ((gy + pc.band_y0 - pc.rgb_in_y0) * pc.W_out + gx) * 3;
         int out_off = (gy * pc.W_out + gx) * 3;
         float cur_r = rgb_band_in[in_off + 0];
@@ -120,12 +222,44 @@ void main() {
         float m1 = float(gm_i32[p6 + 4]) * inv_m;
         float m2 = float(gm_i32[p6 + 5]) * inv_m * inv_wbb2;
 
-        if (eff_chi2 <= pc.tau_morozov || (m0 + m1 + m2) <= 0.0) {
-            rgb_band_out[out_off + 0] = cur_r;
-            rgb_band_out[out_off + 1] = cur_g;
-            rgb_band_out[out_off + 2] = cur_b;
+        float tile_gain = 1.0;
+        if (pc.mode == 0) {
+            int nr_loc = max(1, (pc.band_h + pc.tile - 1) / pc.tile);
+            float tfy = (float(gy) + 0.5) / float(pc.tile) - 0.5;
+            float tfx = (float(gx) + 0.5) / float(pc.tile) - 0.5;
+            int tr0 = clamp(int(floor(tfy)), 0, nr_loc - 1), tr1 = clamp(tr0 + 1, 0, nr_loc - 1);
+            int tc0 = clamp(int(floor(tfx)), 0, pc.nc - 1), tc1 = clamp(tc0 + 1, 0, pc.nc - 1);
+            float wy_t = clamp(tfy - float(tr0), 0.0, 1.0), wx_t = clamp(tfx - float(tc0), 0.0, 1.0);
+            float c_ref = eval_tile_chi2(clamp(tr_loc, 0, nr_loc - 1), clamp(tc, 0, pc.nc - 1));
+            int trs[4] = int[4](tr0, tr0, tr1, tr1);
+            int tcs[4] = int[4](tc0, tc1, tc0, tc1);
+            float wbs[4] = float[4]((1.0 - wy_t) * (1.0 - wx_t), (1.0 - wy_t) * wx_t,
+                                    wy_t * (1.0 - wx_t), wy_t * wx_t);
+            float num_a = 0.0, den_a = 0.0;
+            for (int q = 0; q < 4; ++q) {
+                if (wbs[q] <= 0.0) continue;
+                float c_q = eval_tile_chi2(trs[q], tcs[q]);
+                float dc_q = c_q - c_ref;
+                float w_compat = 1.0 / (1.0 + (dc_q * dc_q) / max(1.0, c_ref * c_ref));
+                float a_q = (c_q > 0.5 * pc.tau_morozov) ? eval_tile_alpha(trs[q], tcs[q]) : 0.0;
+                num_a += wbs[q] * w_compat * a_q;
+                den_a += wbs[q] * w_compat;
+            }
+            float alpha_interp = (den_a > 1e-12) ? (num_a / den_a) : 0.0;
+            tile_gain = clamp(pc.n_eff_mod * alpha_interp, 0.0, 1.0);
+        }
+
+        if (tile_gain <= 0.0 || (m0 + m1 + m2) <= 0.0) {
+            if (pc.mode == 1) {
+                rgb_band_out[out_off + 0] = 0.0;
+                rgb_band_out[out_off + 1] = 0.0;
+                rgb_band_out[out_off + 2] = 0.0;
+            } else {
+                rgb_band_out[out_off + 0] = cur_r;
+                rgb_band_out[out_off + 1] = cur_g;
+                rgb_band_out[out_off + 2] = cur_b;
+            }
         } else {
-            float tile_gain = clamp(0.88 * (eff_chi2 - pc.tau_morozov) / max(0.25, eff_chi2), 0.0, 0.88);
             int lly = int(gl_LocalInvocationID.y) + 1;
             int llx = int(gl_LocalInvocationID.x) + 1;
             float wy3[3] = float[3](1.0, 2.0, 1.0);
@@ -153,10 +287,21 @@ void main() {
             }
             var_g3 *= (1.0 / 9.0); cov_rg *= (1.0 / 9.0); cov_bg *= (1.0 / 9.0);
             float vg_sig = max(0.0, var_g3 - 0.5 * nv);
+            float vg_gate = max(6.0 * nv, 1.5e-4);
             float beta_r = 1.0, beta_b = 1.0;
-            if (vg_sig > max(6.0 * nv, 1.5e-4)) {
-                if (cov_rg < 0.45 * vg_sig) beta_r = clamp(cov_rg / vg_sig, 0.0, 1.0);
-                if (cov_bg < 0.45 * vg_sig) beta_b = clamp(cov_bg / vg_sig, 0.0, 1.0);
+            if (vg_sig > vg_gate) {
+                float t_g = clamp((vg_sig - vg_gate) / vg_gate, 0.0, 1.0);
+                float g_s = t_g * t_g * (3.0 - 2.0 * t_g);
+                if (cov_rg < 0.45 * vg_sig) {
+                    float raw_r = clamp(max(0.0, cov_rg) / vg_sig, 0.0, 1.0);
+                    float t_c = clamp((0.45 * vg_sig - cov_rg) / (0.30 * vg_sig), 0.0, 1.0);
+                    beta_r = 1.0 - (g_s * t_c * t_c * (3.0 - 2.0 * t_c)) * (1.0 - raw_r);
+                }
+                if (cov_bg < 0.45 * vg_sig) {
+                    float raw_b = clamp(max(0.0, cov_bg) / vg_sig, 0.0, 1.0);
+                    float t_c = clamp((0.45 * vg_sig - cov_bg) / (0.30 * vg_sig), 0.0, 1.0);
+                    beta_b = 1.0 - (g_s * t_c * t_c * (3.0 - 2.0 * t_c)) * (1.0 - raw_b);
+                }
             }
 
             float c_rg = wbr * cur_r - beta_r * cur_g, c_bg = wbb * cur_b - beta_b * cur_g;
@@ -300,15 +445,22 @@ void main() {
             float dr = (beta_r * dg_tot + tile_gain * dCr) * inv_wbr;
             float dg = dg_tot;
             float db = (beta_b * dg_tot + tile_gain * dCb) * inv_wbb;
-            rgb_band_out[out_off + 0] = cur_r + dr;
-            rgb_band_out[out_off + 1] = cur_g + dg;
-            rgb_band_out[out_off + 2] = cur_b + db;
-            pix_rms = dr * dr + dg * dg + db * db;
-            if (dr != 0.0) pix_chg += 1.0;
-            if (dg != 0.0) pix_chg += 1.0;
-            if (db != 0.0) pix_chg += 1.0;
+            if (pc.mode == 1) {
+                rgb_band_out[out_off + 0] = dr;
+                rgb_band_out[out_off + 1] = dg;
+                rgb_band_out[out_off + 2] = db;
+            } else {
+                rgb_band_out[out_off + 0] = cur_r + dr;
+                rgb_band_out[out_off + 1] = cur_g + dg;
+                rgb_band_out[out_off + 2] = cur_b + db;
+                pix_rms = dr * dr + dg * dg + db * db;
+                if (dr != 0.0) pix_chg += 1.0;
+                if (dg != 0.0) pix_chg += 1.0;
+                if (db != 0.0) pix_chg += 1.0;
+            }
         }
     }
+    if (pc.mode == 1) return;
     s_rms[tid] = pix_rms;
     s_chg[tid] = pix_chg;
     barrier();

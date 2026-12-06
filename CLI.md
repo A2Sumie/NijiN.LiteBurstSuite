@@ -18,9 +18,9 @@
 ./nijinLBS --motion-mode strobe --strobe-step 2 --strobe-fade 0.5 \
   --emit-transient --transient-sigma 3.5 --out-dir output burst/
 
-# Native 1× 16-bit True-Sampled RGB (>=3 frames) + visually-lossless tiff-hq + diagnostic log file
-./nijinLBS --rgb-scale 1x --rgb-format tiff-hq --log-file output/diag.log \
-  --out-rgb-1x output/true1x.tif burst/
+# Native 1× General-User RAW DNG + 16-bit True-Sampled RGB (>=3 frames) + diagnostic log file
+./nijinLBS --raw-scale 1x --rgb-scale 1x --rgb-format tiff-hq --log-file output/diag.log \
+  --out-raw-1x output/master1x.dng --out-rgb-1x output/true1x.tif burst/
 
 # Self-evaluation metrology (`--eval-self` JSON + stderr telemetry)
 ./nijinLBS --backend cpu --rgb-scale 2x --eval-self output/eval.json --out-rgb output/sr2x.tif burst/
@@ -34,8 +34,8 @@
 |---|---|
 | `--decoder` | `auto` (default: routes `.NEV`, `.jxs`, Nikon HE/HE\*, Sony ARW6 via `nijinWVDC`), `wvdc`, `libraw` |
 | `--nev-frames` | Nikon `.NEV` frame range selector: `0-7` (default), `2,5-9`, or `all` |
-| `--rgb-scale` | `2x` (default, gate `≥5` frames), `1x` (native `1×` 16-bit true-sampled RGB + P-G KLT noise refinement, gate `≥3` frames), `both` (emit `2×` and `1×` in one pass) |
-| `--out-rgb-1x` / `--emit-rgb-1x` | Explicit `1×` RGB output path / auto `_1x.<ext>` emission under `--out-dir` |
+| `--rgb-scale` / `--raw-scale` | `2x` (default, gate `≥5` frames), `1x` (general-user native `1×` multi-frame RAW DNG + 16-bit true-sampled RGB + P-G KLT noise refinement, gate `≥3` frames), `both` (emit `2×` and `1×` in one pass) |
+| `--out-raw-1x` / `--out-rgb-1x` / `--emit-rgb-1x` | Explicit `1×` RAW DNG / `1×` RGB output paths (or `--out-dir` + `--emit-raw` / `--emit-rgb-1x` auto `*_nijinLBS_1x.dng` / `*_nijinLBS_1x.<ext>` emission) |
 | `--rgb-format` | `tiff-deflate` (default 16-bit lossless), `tiff-hq` (visually-lossless 16-bit shot-noise adaptive quantization TIFF, `~0.48×` lossless size), `tiff-lzw`, `tiff-8`, `tiff-raw`, `psd` (16-bit PSD, auto-upgrading `>30,000 px` or `>2 GB` to `.psb`), `jxl` (`--jxl-distance`), `jxl-lossless`, `jp2` (`--jp2-rate`), `jp2-lossless`, `png`, `png-8`, `jpg` (`4:4:4`, `--jpg-quality`), `webp` (`VP8L` lossless), `exr`, `jxs`, `jxs-lossless` |
 | `--lens-profile` | `auto` (default: matches `~/.config/nijin/lenses/`, `<exe_dir>/lenses/*.nlens`, or `./lenses/*.nlens` by EXIF Lens/Body), `off`, or explicit `<path.nlens>` |
 | `--metrics-json` | Write `nijin.metrics.v2` suitability & metrology report (`<suite_prefix>_metrics.json` is also emitted automatically with outputs) |
@@ -57,14 +57,14 @@
 | `--relay-raw on\|off` | Bypass spatial denoise/sharpening on RAW master output while keeping rendered RGB processed |
 | `--no-tool-exif [on\|off]` | Default `off`; when `on`, omits `Tag 11 ProcessingSoftware` and all tool branding across DNG/TIFF/PNG/JXS while retaining camera firmware (`Tag 305` when non-empty) and full `ExifIFD` |
 | `--silicon-clean on\|off` / `--auto-lca on\|off` | Sensor-coordinate warm-pixel/banding cleanup / blind lateral CA compensation |
-| `--ibp-iters 0..2` / `--olpf-mode` | Morozov-gated forward GLS residual refinement (`M5-A`) + `3×3` Color-Jacobian $\sigma_2$ pull / `auto\|none\|weak4\|gauss16` (`M5-B` 3ch+OLPF FFT deconv) |
+| `--ibp-iters 0..2` / `--olpf-mode` / `--m5b-mode` | Morozov-gated forward GLS residual refinement (`M5-A`) + `3×3` Color-Jacobian $\sigma_2$ pull / `auto\|none\|weak4\|gauss16` / `--m5b-mode auto\|flux\|fft\|off` (`auto`: constant-area mass-transport step/ridge restoration + 3-channel normal-CDF vector colour path on `photo` with `N_unique >= 5`, falling back to `fft` otherwise; pure `1×` `--relay-raw` linear DNG remains untouched) |
 | `--eval-self [file.json]` | Run inverse-crime-free burst self-evaluation (`LOO chi2`, half-burst `FRC`, phase diversity, Brillouin Welch `SFM`, aliasing ratio, slanted-edge `eSFR`); outputs JSON when path ends with `.json` |
 | `--optics-only` / `--optics-report PREFIX` | Emit `PREFIX_telemetry.json` and `PREFIX_passport.png` |
 | `--export-lcp FILE` / `--lcp-fields CSV` | Export Adobe `.lcp` lens profile (`lca,vignette,distortion`) |
-| `--export-dataset-tiles DIR` | Paired training tiles (`1×` RAW ↔ `2×` GT + `σ_map`) & manifest; `--tile-size 256\|512`, `--tile-min-conf <0.0..1.0>` (default `0.75`) |
+| `--export-dataset-tiles DIR` | Paired training tiles under `org.nijin.paired_raw.v3` (`G2`-only `0.0`-bit anchor-leak registration seal + orthonormal DCT-II square-Nyquist passband lock `\|\|P_L(gt2x - U(X_1))\|\|_rms < 1e-8`): emits `raw1x` ↔ `target1x_rgb`/`target1x_cfa`/`gt2x` plus `valid_rgb`, `anchor_uncensored_1x`, `obs_source_rgb`, `sigma1x_rgb`, `n_eff_min_fold_rgb`, `double_fold_support`, `fold_diff_rgb`, `local_motion_weight_rgb`, `target_baseband`, `superband_obs_weight_rgb`, `fold_diff_outer_rgb`, `fold_alias_diff_rgb`, and `superband_loss_mask`; `--tile-size 256\|512`, `--tile-raw-size <16..1024>`, `--tile-min-conf <0.0..1.0>` (default `0.75`), `--dataset-formats auto\|npz\|npy\|tiff\|png\|all` |
 | `--inspect-af` / `--export-topk K` | AF sharpness ranking / copy top-`K` original RAWs with selection JSON (`.NEV` virtual frames export as calibrated true-bit-depth `14-bit` Linear DNG) |
 | `--from-picks [auto\|dop\|xmp]` | Harvest burst clusters anchored at `.dop` or positive-rated `.xmp` hero sidecars (camera-serial isolated across multi-card same-stem shoots; negative `.xmp` vetoes positive `.dop`) |
-| `--crop-box <x,y,w,h>` | Reconstruct only the display-oriented `1×` ROI `(x, y, w, h)` with internal alignment/PSF halo and exact margin-free output across DNG, TIFF, and OpenEXR |
+| `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | Reconstruct only the display-oriented `1×` ROI `(x, y, w, h)` with internal alignment/PSF halo and exact margin-free output across DNG, TIFF, and OpenEXR; `--crop-photometry full` (default) calibrates frame exposure and sensor photometry over the full frame before ROI slicing (`local` calibrates inside the ROI only) |
 | `--skip-frames CSV` | 1-based time-ordered exclusion list; anchor indices remap automatically |
 | `--threads 0` | Automatic CPU worker count from cache/core topology |
 | `--cpu-cores` | `auto` (excludes Intel LP-E & protects Strix Point Zen5c 8 MB L3), `perf`, `physical` (default on battery), `eff`, `all` |
@@ -141,7 +141,7 @@ Convergence curves and reference container sizes below retain `v1.6.4` fixed Nik
 ## 3. EXIF / GPS Metadata Preservation & Privacy Switch
 
 Extracts original-endian `IFD0`, `ExifIFD` (`34665`), and `GPSInfo` (`34853`) from each group's Anchor RAW and writes them across DNG, PNG (`eXIf`), JPEG XS (`Exif`), and TIFF:
-- **Full retention**: Shutter, aperture, ISO, exposure bias, metering/flash, `DateTimeOriginal` + `SubSecTimeOriginal` + `OffsetTime*`, focal length & 35mm equiv, body/lens make/model/serial, `Artist`, `Copyright`, and full GPS tags.
+- **Full retention & 32-bit high-ISO roundtrip (`ISO > 65535`)**: Shutter, aperture, exposure bias, metering/flash, `DateTimeOriginal` + `SubSecTimeOriginal` + `OffsetTime*`, focal length & 35mm equiv, body/lens make/model/serial, `Artist`, `Copyright`, and full GPS tags; resolves and preserves full 32-bit `ISO > 65535` values (`72000`, `80000`, `102400`, etc.) across `ExifIFD` and `nijinWVDC` via `SensitivityType` (`Tag 34864`), `RecommendedExposureIndex` (`Tag 34866`), and `ISOSpeed` (`Tag 34867`) alongside `65535`-capped 16-bit `PhotographicSensitivity` (`Tag 34855`).
 - **Firmware & processing stamp**: Default writes `"<Camera Firmware> | NijiN.LiteBurstSuite (nijinLBS) 3.0.0 (...)"` plus standard `Tag 11 ProcessingSoftware`. Passing `--no-tool-exif on` omits `Tag 11` completely and writes `Tag 305 Software` only when the source RAW provides an original camera firmware string (otherwise omits `Tag 305`).
 - **`2×` geometry update**: Strips 1× byte-offset-bound `MakerNote` / thumbnail offsets and scales `PixelX/YDimension` + `FocalPlaneX/YResolution` accurately (`2×` or `1×` matching emitted scale).
 
@@ -160,7 +160,7 @@ Extracts original-endian `IFD0`, `ExifIFD` (`34665`), and `GPSInfo` (`34853`) fr
 
 ### 4.2 Field Maps & Cross-Platform GPU Acceleration
 - **Physical Field Maps**: Default `--field-mode split` exports `*_field_motion.png` (`*_field_sky.png` in Astro), `*_field_phase.png`, and `*_field_focus.png`; extendable up to 11+ fields in `split`, `rgb`, or `tiff-alpha` modes.
-- **Zero-Dependency GPUs (`--backend auto|gpu|cpu`)**: Windows/Linux **Vulkan 1.0** embeds 49 SPIR-V shaders (using driver `vulkan-1.dll` / `libvulkan.so.1`); macOS **Metal** uses 49 native MSL kernels over `MTLResourceStorageModeShared` zero-copy buffers. Both `1×` and `2×` modes execute the full Unified V3 Stage 4/5 + `C13` + `M5-A`/`M5-B` pipeline natively on GPU (`8.45s` `1×` / `13.30s` `2×` end-to-end on 45.7 MP Z8 5-frame bursts, `PSNR = 71.02 dB`) with automatic CPU NEON/AVX2 fallback.
+- **Zero-Dependency GPUs (`--backend auto|gpu|metal|vulkan|cpu`)**: Windows/Linux **Vulkan 1.0** embeds 49 SPIR-V shaders (using driver `vulkan-1.dll` / `libvulkan.so.1`); macOS **Metal** uses native MSL kernels over `MTLResourceStorageModeShared` zero-copy buffers. Explicit `--backend metal`, `--backend vulkan`, or `--backend gpu` fails closed (exit `2` on unsupported OS or exit `1` if the requested GPU backend is unavailable) rather than silently falling back to CPU, whereas `--backend auto` falls back cleanly to CPU `NEON`/`AVX2`.
 
 ---
 
@@ -221,10 +221,11 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | **Presets & Compute** | `--preset <name>` | `photo` | `photo`, `sci`, `arc`, `astro` |
 | | `--wizard` | `off` | Terminal 5D scene diagnosis & interactive preset wizard |
 | | `--anchor-frame <sel>` | `auto` | `auto`, `first`, `middle`, or `1..N` |
-| | `--backend <mode>` | `auto` | `auto`, `gpu` (Metal/Vulkan), `cpu` (NEON/AVX2) |
+| | `--backend <mode>` | `auto` | `auto` (GPU preferred, automatic CPU fallback), `gpu`, `metal` (macOS only, fail-closed), `vulkan` (Windows/Linux only, fail-closed), `cpu` (NEON/AVX2) |
 | | `--denoise-strength <0..2.5>` | Preset | Unified V3 `64×64` COLA 2D FFT 4-Octave SURE strength (or `8×8` GAT-DCT parity; `0` bypasses luma denoise) |
 | | `--chroma-denoise <0..2.5>` | Preset | Unified V3 chroma Wiener / 6-level À-Trous chroma multiplier |
 | | `--psf-iters <0..12>` / `--rgb-psf-iters <0..8>` | Preset | Linear RAW / rendered RGB optical PSF deconvolution iterations |
+| | `--m5b-mode <auto\|flux\|fft\|off>` | `auto` | Stage 5 M5-B sharpening (`auto`: photo edge-normal flux-conserving + joint 3ch colour path with FFT fallback; `flux`; `fft`; `off`) |
 | | `--psf-sigma <0.35..3.0>` | `1.05` (`0.95` `astro`) | Optical PSF radius on `2×` grid |
 | | `--deghost-strength <0.4..3.0>` | Preset | Motion/parallax deghosting strictness |
 | | `--auto-exposure` / `--highlight-rolloff` / `--edge-polish` / `--dither` | Preset (`dither=on`) | Toggle adaptive exposure, highlight rolloff, flat edge polish, 16-bit TPDF dither |
@@ -244,7 +245,7 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | | `--decode-jxs <in> <out>` | - | Decode `.jxs`/`.jxc` back to 16-bit `.png` or `.tif` |
 | | `--threads <N>` | Auto topology | Worker thread count |
 | | `--rgb-format exr` / `--exr-precision` / `--exr-parts` | `half` / `beauty,...` | Multi-Part ZIP OpenEXR 2.0 (`half\|float`; `beauty,fg,bg,scatter,depth,bound_only`) preserving negative linear shadow noise |
-| | `--crop-box <x,y,w,h>` | - | Upright `1×` display ROI crop (`2×` DNG & `1×/2×` RGB sliced to exact requested core with DNG `ActiveArea` / `DefaultCropSize`) |
+| | `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | - / `full` | Upright `1×` display ROI crop (`2×` DNG & `1×/2×` RGB sliced to exact requested core with DNG `ActiveArea` / `DefaultCropSize`); `--crop-photometry full` uses full-frame landmarks/photometry (`local` uses ROI-only) |
 | | `--from-picks <auto\|dop\|xmp>` | - | Harvest burst groups around rated/picked hero sidecars (`.dop` / XMP `Rating>=1`), isolated by camera body serial (`CameraSerialNumber` / `BodySerialNumber`) |
 | | `--rgb-1x-tier <tier>` | `sinc` | `1×` True-RGB continuous solver (`fast\|sinc\|joint`) |
 | | `--streaming` / `--mem-budget-gb <G>` | `auto` / `4` | Zero-temp-disk two-pass Stage 4/5 stripe working-set target (`auto\|on\|off`; warns without aborting when whole-frame canvas + `zstore` exceed `<G>` GiB) |
@@ -327,14 +328,14 @@ Launch **`NijiN.LiteBurstSuite.app`** on macOS or **`nijinLBS_gui.exe`** on Wind
 | `--relay-raw on\|off` | RAW 接力输出旁路空间降噪/锐化；RGB 单独使用成片处理 |
 | `--no-tool-exif [on\|off]` | 默认 `off`；开启后仅保留源相机 EXIF，不写入 `Tag 11 ProcessingSoftware` 与本工具印记 |
 | `--silicon-clean on\|off` / `--auto-lca on\|off` | 传感器坐标温点/条带估计 / 图像拟合色差补偿 |
-| `--ibp-iters 0..2` / `--olpf-mode` | 分块自由度 Morozov 门控前向 GLS（`M5-A`）+ `3×3` 色雅可比 $\sigma_2$ 收缩 / `auto\|none\|weak4\|gauss16`（`M5-B` 三通道+OLPF FFT 反卷积） |
+| `--ibp-iters 0..2` / `--olpf-mode` / `--m5b-mode` | 分块自由度 Morozov 门控前向 GLS（`M5-A`）+ `3×3` 色雅可比 $\sigma_2$ 收缩 / `auto\|none\|weak4\|gauss16` / `--m5b-mode auto\|flux\|fft\|off`（`auto`：`photo` 模式不少于五帧独立曝光时启用恒面积质量传输阶跃恢复 + 三通道正态 CDF 色彩路径，纯 `1×` `--relay-raw` 线性 DNG 严格旁路零改写） |
 | `--eval-self [file.json]` | 输出闭环自评估计量结果（分层 LOO `chi2`、半组 `FRC`、相位行列式、布里渊 Welch `SFM`、色度混叠比、`eSFR`）；参数以 `.json` 结尾时写出报告文件 |
 | `--optics-only` / `--optics-report PREFIX` | 输出 `PREFIX_telemetry.json`、`PREFIX_passport.png` |
 | `--export-lcp FILE` / `--lcp-fields CSV` | 导出有效光学校正模型；选择 `lca,vignette,distortion` |
-| `--export-dataset-tiles DIR` | 配对数据块与 manifest；`--tile-size 256\|512` 为 2× 目标边长，`--tile-min-conf <0.0..1.0>` 默认 `0.75` |
+| `--export-dataset-tiles DIR` | 导出 `org.nijin.paired_raw.v3` 配对数据块与 manifest（纯 `G2` 零泄漏配准封条 + 正交归一 DCT-II 方块奈奎斯特基带锁 `\|\|P_L(gt2x - U(X_1))\|\|_rms < 1e-8`）：除主目标与掩膜外完整输出 `n_eff_min_fold_rgb`、`double_fold_support`、`fold_diff_rgb`、`local_motion_weight_rgb`、`target_baseband`、`superband_obs_weight_rgb`、`fold_diff_outer_rgb`、`fold_alias_diff_rgb` 与 `superband_loss_mask`；`--tile-size 256\|512`、`--tile-raw-size <16..1024>`、`--tile-min-conf <0.0..1.0>` 默认 `0.75` |
 | `--inspect-af` / `--export-topk K` | AF 排序检查 / 拷贝 K 份原片及选片 JSON（`.NEV` 虚拟帧导出为标定真实传感器 `14-bit` 位深的线性 DNG） |
 | `--from-picks [auto\|dop\|xmp]` | 以 `.dop` 或正向星标 `.xmp` 选片侧车为锚点自动聚合连拍簇（支持多卡同名无冲突落盘、同型异机序列号隔离，且负向 `.xmp` 自动否决正向 `.dop`） |
-| `--crop-box <x,y,w,h>` | 仅对 EXIF 摆正显示坐标下的 `1×` 局部区域 `(x, y, w, h)`（自动携带内部配准与反卷积保护边）执行重建，DNG / TIFF / OpenEXR 均零冗余像素输出 |
+| `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | 仅对 EXIF 摆正显示坐标下的 `1×` 局部区域 `(x, y, w, h)`（自动携带内部配准与反卷积保护边）执行重建，DNG / TIFF / OpenEXR 均零冗余像素输出；`--crop-photometry full`（默认）在全画幅上执行曝光与辐射度互标定后再裁切（`local` 仅用裁切框内像素标定） |
 | `--skip-frames CSV` | 时间排序后 1-based 排除列表；指定锚点随排除列表重新映射 |
 | `--threads 0` | 自动按异构拓扑选择 CPU 线程数 |
 | `--cpu-cores` | `auto`（桌面默认异构推荐：排除 Intel LP-E 并保护 Strix Point Zen5c 8MB L3）、`perf`、`physical`（电池设备默认关超线程）、`eff`、`all` |
@@ -415,7 +416,7 @@ Launch **`NijiN.LiteBurstSuite.app`** on macOS or **`nijinLBS_gui.exe`** on Wind
 ## 3. EXIF / GPS 元数据保护策略
 
 从每组参考帧（Anchor RAW）按原字节序提取 `IFD0`、`ExifIFD`（`34665`）与 `GPSInfo`（`34853`），写入 DNG、PNG（`eXIf` 块）、JPEG XS（`Exif` 盒）与 TIFF：
-- **完整保留**：快门、光圈、ISO/感光度类型、曝光补偿、测光/闪光模式、拍摄时间与毫秒级 `SubSecTimeOriginal`、时区偏移 `OffsetTime*`、焦距与等效 35mm 焦距、机身与镜头型号/序列号、作者 `Artist`、版权 `Copyright`、全部 GPS 坐标与时间戳。
+- **完整保留与 32-bit 超高感读写闭环（`ISO > 65535`）**：快门、光圈、曝光补偿、测光/闪光模式、拍摄时间与毫秒级 `SubSecTimeOriginal`、时区偏移 `OffsetTime*`、焦距与等效 35mm 焦距、机身与镜头型号/序列号、作者 `Artist`、版权 `Copyright`、全部 GPS 坐标与时间戳；针对 `ISO > 65535`（如 `72000`、`80000`、`102400`），通过 `SensitivityType`（`Tag 34864`）、`RecommendedExposureIndex`（`Tag 34866`）与 `ISOSpeed`（`Tag 34867`）配合 `65535` 封顶的 16-bit `PhotographicSensitivity`（`Tag 34855`），在 `ExifIFD` 与 `nijinWVDC` 间实现无截断 32-bit 保真往返。
 - **保留原始固件并追加处理记录**：默认组合为 `"<原相机固件> | NijiN.LiteBurstSuite (nijinLBS) 3.0.0 (...)"`，同步写入标准 `Tag 11 ProcessingSoftware`；若指定 `--no-tool-exif`（`on`），则完全省略 `Tag 11` 且不在 `Tag 305 Software` 追加任何本工具标识（仅在原片含 `Software` 时原样保留相机固件，否则省略 `Tag 305`）。
 - **更新 2× 几何标签**：清理绑定 1× 原始字节偏移的 `MakerNote` 与 1× 缩略图偏移；将 `PixelXDimension` / `PixelYDimension` 与焦平面分辨率 `FocalPlaneX/YResolution` 精确更新至 `2×`。
 
@@ -443,10 +444,10 @@ Launch **`NijiN.LiteBurstSuite.app`** on macOS or **`nijinLBS_gui.exe`** on Wind
    - **可选导出模式（`--field-mode` / GUI 下拉框）**：`split`（默认三张灰度）、`rgb`（合并为单张 R/G/B 场图）、`tiff-alpha`（主 TIFF 命名通道）、`motion`、`phase`、`focus`。完整公式与 PyTorch/PS 用法见 [`ALGORITHM.md`](ALGORITHM.md)。
 4. **五维智能向导（`--wizard` / GUI「智能向导」）**：毫秒级识别「手持星野 / 纯星空 / AEB 包围曝光 / 三脚架稳态 / 局部动体 / 高感弱光」，给出超分潜力分、皇冠最锐帧、首帧快门微震提示与整套推荐参数处方，支持任选第 `1..N` 张作为姿态定格帧。
 
-### 4.3 零依赖跨平台 GPU 计算加速（`--backend auto|gpu|cpu`）
+### 4.3 零依赖跨平台 GPU 计算加速（`--backend auto|gpu|metal|vulkan|cpu`）
 - **Windows / Linux（`Vulkan`）**：内嵌 49 个预编译 Vulkan 1.0 `SPIR-V` 计算着色器，运行时动态加载显卡驱动自带 `vulkan-1.dll` / `libvulkan.so.1`（NVIDIA / AMD / Intel 独显与核显通用，零外部 SDK/DLL 依赖），完整覆盖 Unified V3（`1×` 与 `2×`）全部 `C13` / Stage 4-5 / `M5-A` / `M5-B` 数学算子与传统兼容算子。
-- **macOS（`Metal`）**：原生调用 49 个 Metal 计算核与 Apple Silicon `MTLResourceStorageModeShared` 统一内存零拷贝缓冲，原生加速 `1×` 与 `2×` Unified V3（M1 Max 实测 Nikon Z8 5 帧 `1×` 端到端 **`8.45 s`**、`2×` 端到端 **`13.30 s`**，与 CPU V3 16-bit 成品图一致性 **`71.02 dB` / `66.03 dB`**）。
-- **自动回退**：默认 `--backend auto` 优先使用独显 GPU，APU / Xe2 以下核显与无 GPU 环境自动切换至纯 CPU NEON / AVX2 SIMD 管线。
+- **macOS（`Metal`）**：原生调用 Metal 计算核与 Apple Silicon `MTLResourceStorageModeShared` 统一内存零拷贝缓冲，原生加速 `1×` 与 `2×` Unified V3（18 组跨后端基准 `CPU vs Metal` 实测 `18/18 PASS`，最低 `102.74 dB`、均值 `120.31 dB`）。
+- **显式后端失败即停（Fail-Closed）与自动回退**：显式指定 `--backend metal`（仅 macOS）、`--backend vulkan`（仅 Windows/Linux）或 `--backend gpu` 时，若平台不匹配（退出码 `2`）或请求硬件不可用（退出码 `1`）将直接报错退出，绝不静默降级至 CPU；默认 `--backend auto` 则优先使用可用独显/Metal GPU，并在 APU / Xe2 以下核显或无 GPU 环境自动切换至纯 CPU `NEON` / `AVX2` 管线。
 
 ---
 
@@ -515,11 +516,12 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | **预设、定格与后端** | `--preset <name>` | `photo` | `photo`（Photo 照片）、`sci`（Sci 科学）、`arc`（Arc 归档）、`astro`（Astro 星空 / 手持星野） |
 | | `--wizard` | `off` | 启动终端五维场景诊断与智能参数处方向导（支持一键采纳或任选定格帧） |
 | | `--anchor-frame <sel>` | `auto` | 运动主体/天际线定格帧：`auto`（自动最锐帧）、`first`（首帧）、`middle`（中间帧）或 `1..N` 序号 |
-| | `--backend <mode>` | `auto` | `auto`（GPU 优先，无 GPU 自动退回 CPU）、`gpu`（强制 Metal / Vulkan GPU）、`cpu`（纯 CPU SIMD） |
+| | `--backend <mode>` | `auto` | `auto`（GPU 优先，无 GPU 自动退回 CPU）、`gpu`、`metal`（仅 macOS，失败即停）、`vulkan`（仅 Windows/Linux，失败即停）、`cpu`（纯 CPU SIMD） |
 | | `--denoise-strength <0..2.5>` | 随预设 | Unified V3 `64×64` COLA 2D FFT 四倍频程 SURE 强度（或兼容 `8×8` GAT-DCT；`0` = 旁路空间亮度降噪） |
 | | `--chroma-denoise <0..2.5>` | 随预设 | Unified V3 色度 Wiener / 亮度引导 6 层 À-Trous 色度降噪倍率 |
 | | `--psf-iters <0..12>` | 随预设 | 线性 RAW 阶段光学 PSF 反卷积迭代次数（`0` = 关闭） |
 | | `--rgb-psf-iters <0..8>` | 随预设 | RGB 导出阶段微反差迭代次数（`0` = 关闭） |
+| | `--m5b-mode <auto\|flux\|fft\|off>` | `auto` | Stage 5 M5-B 锐化路由（`auto`：照片模式在不少于五帧独立曝光时默认启用守恒边缘法向通量传输 + 三通道联合彩边修正，不足五帧或星空自动退回 `fft`；可选 `flux` / `fft` / `off`） |
 | | `--psf-sigma <0.35..3.0>` | `1.05` (`astro` `0.95`) | 2× 网格上的光学 PSF 高斯半径 |
 | | `--deghost-strength <0.4..3.0>` | 随预设 | 局部运动/视差去鬼影严格度（越大越严格） |
 | | `--auto-exposure` / `--highlight-rolloff` / `--edge-polish` / `--dither` | 随预设 (`dither=on`) | 自适应曝光、高光滚降、平坦区抛光与 16-bit TPDF 抖动开关 |
@@ -542,7 +544,7 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | | `--decode-jxs <in> <out>` | - | 独立工具模式：将 `.jxs`/`.jxc` 解码为 16-bit `.png` 或 `.tif` |
 | | `--threads <N>` | 自动拓扑 | 并行 CPU 工作线程数 |
 | | `--rgb-format exr` / `--exr-precision` / `--exr-parts` | `half` / `beauty,...` | 基于 `zlib` 的多部件分块 OpenEXR 2.0（`half\|float`；`beauty,fg,bg,scatter,depth,bound_only`），保留线性负噪声 |
-| | `--crop-box <x,y,w,h>` | - | 摆正显示方向 `1×` 半开区间裁剪（`2×` DNG 与 `1×/2×` RGB 均输出精确目标尺寸并写入 DNG `ActiveArea` / `DefaultCropSize`） |
+| | `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | - / `full` | 摆正显示方向 `1×` 半开区间裁剪（`2×` DNG 与 `1×/2×` RGB 均输出精确目标尺寸并写入 DNG `ActiveArea` / `DefaultCropSize`）；`--crop-photometry full` 采用全幅测光地标互标定（`local` 仅用裁剪框内像素） |
 | | `--from-picks <auto\|dop\|xmp>` | - | 基于 `.dop` 或 XMP 星级选片自动反查同机身（优先读取 `CameraSerialNumber` / `BodySerialNumber` 机身序号，目录作无序号后备）相邻连拍帧 |
 | | `--rgb-1x-tier <tier>` | `sinc` | `1×` 真彩连续求解档（`fast\|sinc\|joint`） |
 | | `--streaming` / `--mem-budget-gb <G>` | `auto` / `4` | 零临时磁盘双遍条带工作集目标（`auto\|on\|off`；常驻底线高于 `<G>` GiB 时打印 `[MemBudget]` 提示并不中断输出） |

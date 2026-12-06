@@ -27,12 +27,17 @@
 #include <immintrin.h>
 #endif
 #include "heraw_cpu_cache.hpp"
+#include "heraw_types.hpp"
 
 namespace heraw_core {
 
 using Frames = std::vector<std::vector<float>>;
 using RangeTask = std::function<void(int, int)>;
 // The callback must execute each index exactly once and join before returning.
+struct AdcDomain {
+    int begin = 0;
+    int end = 0;
+};
 struct Noise;
 struct Execution {
     int tile = 64;
@@ -40,6 +45,9 @@ struct Execution {
     int diagnostic_stride = 1; // Forward-error telemetry only; updates use all samples.
     std::function<bool(const float*,Frames&)> sensor_residual;
     std::function<bool(Frames&, int, int, const uint8_t*, const Frames&, const Frames&, const Frames&, const Noise&, struct StageStats&)> silicon_cleanup;
+    std::vector<AdcDomain> row_adc_domains;
+    std::vector<AdcDomain> col_adc_domains;
+    const std::vector<std::array<int, 2>>* crop_shifts_yx = nullptr;
 };
 struct Noise {
     float read_variance = 1e-6f;
@@ -76,6 +84,8 @@ struct alignas(64) StageStats {
     std::size_t peak_scratch_bytes = 0; // Per worker, excludes caller buffers.
     int iterations = 0;
     std::size_t candidate_samples = 0, index_bytes = 0;
+    std::size_t gls_active_tiles = 0, gls_total_tiles = 0;
+    std::vector<uint32_t> m5a_tile_stats_it0;
     // C6: fill/transform/filter worker sums. C1: index/diagnostics/update wall time.
     std::array<double,3> worker_seconds{};
 };
@@ -136,7 +146,8 @@ StageStats silicon_residual_cleanup(Frames& raw, int H1, int W1,
 StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int H1, int W1,
                                               const uint8_t* cfa6x6, const Frames& fy,
                                               const Frames& fx, const Frames& mw, const Noise& noise,
-                                              const Execution& execution = {});
+                                              const Execution& execution = {},
+                                              const std::vector<std::array<int, 2>>* crop_shifts_yx = nullptr);
 StageStats isoplanatic_lucky_weights(const Frames& g_halfs, int Hh, int Wh,
                                      const Frames& fy, const Frames& fx,
                                      const Noise& noise, Frames& mw_half,
@@ -686,12 +697,26 @@ inline ExposureStats exposure_normalize(Frames& raw, Frames& g, int h, int w,
     }
     std::vector<PairEdge> edges(pairs.size());
     detail::run(int(pairs.size()), execution, [&](int begin, int end) {
-        std::vector<float> logs, s_a, s_b, s_w;
+        std::vector<float> logs, s_a, s_b;
         for (int pid = begin; pid < end; ++pid) {
             const int fi = pairs[pid].first, fj = pairs[pid].second;
             edges[pid] = {fi, fj, 0.0, 0.0, 0};
+            auto cell_uncensored_1x = [&](int fn, float yh, float xh, float lim) -> bool {
+                if (raw[std::size_t(fn)].size() != std::size_t(h) * std::size_t(w)) return true;
+                const int r0_1x = std::clamp(2 * int(std::floor(yh)), 0, std::max(0, h - 4));
+                const int c0_1x = std::clamp(2 * int(std::floor(xh)), 0, std::max(0, w - 4));
+                const float* p = raw[std::size_t(fn)].data();
+                for (int dy = 0; dy < 4 && r0_1x + dy < h; ++dy) {
+                    const float* row = p + std::size_t(r0_1x + dy) * std::size_t(w) + c0_1x;
+                    for (int dx = 0; dx < 4 && c0_1x + dx < w; ++dx) {
+                        if (row[dx] >= lim) return false;
+                    }
+                }
+                return true;
+            };
             auto measure_with_sat = [&](float sat_lim) -> bool {
-                logs.clear(); s_a.clear(); s_b.clear(); s_w.clear();
+                logs.clear(); s_a.clear(); s_b.clear();
+                const float raw_lim = std::min(0.92f, sat_lim + 0.10f);
                 for (int r = 0; r < hh; r += step) {
                     for (int c = 0; c < wh; c += step) {
                         const float yi = fi ? (r + detail::field(fy, fi, hh, wh, float(r), float(c))) : float(r);
@@ -702,14 +727,12 @@ inline ExposureStats exposure_normalize(Frames& raw, Frames& g, int h, int w,
                         const float xj = c + detail::field(fx, fj, hh, wh, float(r), float(c));
                         if (!detail::inside(yj, xj, hh, wh) ||
                             detail::field(mw, fj, hh, wh, float(r), float(c), 1) < .5f) continue;
+                        if (!cell_uncensored_1x(fi, yi, xi, raw_lim) || !cell_uncensored_1x(fj, yj, xj, raw_lim)) continue;
                         const float a = fi ? detail::sample(g[fi].data(), hh, wh, yi, xi) : g[0][std::size_t(r) * wh + c];
                         const float b = detail::sample(g[fj].data(), hh, wh, yj, xj);
                         if (a > low && b > low && a < sat_lim && b < sat_lim && std::isfinite(a + b)) {
-                            const float va = rv_base + sh_base * std::max(0.0f, a);
-                            const float vb = rv_base + sh_base * std::max(0.0f, b);
-                            const float w = 1.0f / std::max(1e-12f, va + vb);
                             logs.push_back(std::log(a / b));
-                            s_a.push_back(a); s_b.push_back(b); s_w.push_back(w);
+                            s_a.push_back(a); s_b.push_back(b);
                         }
                     }
                 }
@@ -720,16 +743,37 @@ inline ExposureStats exposure_normalize(Frames& raw, Frames& g, int h, int w,
             }
             const auto logs_tmp = logs;
             const float center = detail::median(logs);
-            std::vector<float> dev(logs_tmp.size());
-            for (std::size_t k = 0; k < logs_tmp.size(); ++k) dev[k] = std::fabs(logs_tmp[k] - center);
+            // Symmetric common-radiance ceiling eliminates unaligned truncation bias across +/-EV brackets
+            const float r0 = std::clamp(std::exp(center), 1.0f / 64.0f, 64.0f);
+            const float eff_sat_hi = (logs_tmp.size() >= 8) ? 0.78f : 0.88f;
+            const float sat_a = std::min(eff_sat_hi, eff_sat_hi * r0);
+            const float sat_b = std::min(eff_sat_hi, eff_sat_hi / r0);
+            std::vector<float> sym_logs, sym_a, sym_b;
+            sym_logs.reserve(logs_tmp.size());
+            for (std::size_t k = 0; k < logs_tmp.size(); ++k) {
+                if (s_a[k] < sat_a && s_b[k] < sat_b) {
+                    sym_logs.push_back(logs_tmp[k]);
+                    sym_a.push_back(s_a[k]);
+                    sym_b.push_back(s_b[k]);
+                }
+            }
+            const auto& use_logs = (sym_logs.size() >= 16) ? sym_logs : logs_tmp;
+            const auto& use_a    = (sym_logs.size() >= 16) ? sym_a    : s_a;
+            const auto& use_b    = (sym_logs.size() >= 16) ? sym_b    : s_b;
+            auto logs_mut = use_logs;
+            const float sym_center = detail::median(logs_mut);
+            std::vector<float> dev(use_logs.size());
+            for (std::size_t k = 0; k < use_logs.size(); ++k) dev[k] = std::fabs(use_logs[k] - sym_center);
             const float tolerance = std::max(.015f, 3.0f * 1.4826f * detail::median(dev));
             double sum_wa = 0.0, sum_wb = 0.0, sum_w = 0.0;
             std::size_t inl = 0;
-            for (std::size_t k = 0; k < logs_tmp.size(); ++k) {
-                if (std::fabs(logs_tmp[k] - center) <= tolerance) {
-                    const double wk = s_w[k];
-                    sum_wa += wk * s_a[k];
-                    sum_wb += wk * s_b[k];
+            for (std::size_t k = 0; k < use_logs.size(); ++k) {
+                if (std::fabs(use_logs[k] - sym_center) <= tolerance) {
+                    const float va_k = rv_base + sh_base * std::max(0.0f, use_a[k]);
+                    const float vb_k = rv_base + sh_base * std::max(0.0f, use_b[k]);
+                    const double wk = 1.0 / std::max(1e-12, double(va_k) + double(r0) * double(r0) * double(vb_k));
+                    sum_wa += wk * use_a[k];
+                    sum_wb += wk * use_b[k];
                     sum_w += wk;
                     ++inl;
                 }
@@ -790,7 +834,7 @@ inline ExposureStats exposure_normalize(Frames& raw, Frames& g, int h, int w,
     }
     for (int n = 1; n < n_frames; ++n) {
         const float gain = std::isfinite(sol[n - 1]) ? std::exp(float(sol[n - 1])) : 1.0f;
-        result.gains[n] = std::max(1.0f / 64.0f, std::min(64.0f, gain));
+        result.gains[n] = std::max(1.0f / 256.0f, std::min(256.0f, gain));
         result.variance_scales[n] = result.gains[n] * result.gains[n];
         const float read = noise.frame_read_variances ? noise.frame_read_variances[n] : noise.read_variance;
         const float shot = noise.frame_shot_coefficients ? noise.frame_shot_coefficients[n] : noise.shot;
@@ -1369,6 +1413,259 @@ inline IbpSourceIndex index_ibp_sources(const Frames& raw, std::size_t n, int h,
 }
 } // namespace detail
 
+namespace c13_cross {
+
+inline constexpr int kRegions = 4;
+inline constexpr int kColStrip = 128;
+
+inline std::vector<AdcDomain> normalize_domains(std::span<const AdcDomain> doms, int span) {
+    std::vector<AdcDomain> out;
+    for (const auto& d : doms) {
+        const int b = std::clamp(d.begin, 0, span);
+        const int e = std::clamp(d.end, b, span);
+        if (e > b) out.push_back({b, e});
+    }
+    if (out.empty()) out.push_back({0, std::max(0, span)});
+    return out;
+}
+
+inline std::array<int, kRegions + 1> region_cutoffs(AdcDomain d) noexcept {
+    const int span = std::max(0, d.end - d.begin);
+    std::array<int, kRegions + 1> cuts{};
+    for (int r = 0; r <= kRegions; ++r) {
+        cuts[std::size_t(r)] = (span > 0)
+            ? (d.begin + int((std::int64_t(r) * span + (kRegions - 1)) / kRegions))
+            : d.begin;
+    }
+    return cuts;
+}
+
+struct AxisWorkspace {
+    std::vector<std::vector<float>> row_est, col_est;
+    std::vector<std::vector<unsigned char>> row_pres, col_pres;
+
+    void prepare_rows(std::size_t n_tracks, int h) {
+        if (row_est.size() < n_tracks) row_est.resize(n_tracks);
+        if (row_pres.size() < n_tracks) row_pres.resize(n_tracks);
+        for (std::size_t t = 0; t < n_tracks; ++t) {
+            row_est[t].assign(std::size_t(h), 0.0f);
+            row_pres[t].assign(std::size_t(h), 0);
+        }
+    }
+
+    void prepare_cols(std::size_t n_tracks, int w) {
+        if (col_est.size() < n_tracks) col_est.resize(n_tracks);
+        if (col_pres.size() < n_tracks) col_pres.resize(n_tracks);
+        for (std::size_t t = 0; t < n_tracks; ++t) {
+            col_est[t].assign(std::size_t(w), 0.0f);
+            col_pres[t].assign(std::size_t(w), 0);
+        }
+    }
+};
+
+template <class Highpass>
+inline void estimate_rows_batch(
+    std::span<const float* const> res_ptrs, int h, int w, bool banks4,
+    std::span<const std::array<int, kRegions + 1>> c_cuts, int max_dom_span,
+    std::span<float* const> row4_ptrs,
+    const Highpass& highpass, const Execution& execution,
+    AxisWorkspace& ws
+) {
+    const int n_batch = int(res_ptrs.size());
+    const int n_doms = int(c_cuts.size());
+    if (n_batch <= 0 || n_doms <= 0 || h <= 0 || w <= 0) return;
+    const int phases = banks4 ? 4 : 1;
+    const int tracks_per_dom = phases * kRegions;
+    const int total_tracks = n_batch * n_doms * tracks_per_dom;
+    ws.prepare_rows(std::size_t(total_tracks), h);
+
+    detail::run(n_batch * h, execution, [&](int first, int last) {
+        std::array<std::vector<float>, 4> bkts;
+        const std::size_t cap = std::size_t(max_dom_span / (kRegions * phases) + 4);
+        for (int ph = 0; ph < phases; ++ph) bkts[std::size_t(ph)].reserve(cap);
+        for (int idx = first; idx < last; ++idx) {
+            const int n = idx / h, r = idx % h;
+            const float* rptr = res_ptrs[std::size_t(n)] + std::size_t(r) * w;
+            for (int d = 0; d < n_doms; ++d) {
+                const auto& cuts = c_cuts[std::size_t(d)];
+                const int dom_base = (n * n_doms + d) * tracks_per_dom;
+                for (int reg = 0; reg < kRegions; ++reg) {
+                    const int c_beg = banks4 ? cuts[std::size_t(reg)] : ((cuts[std::size_t(reg)] + 1) & ~1);
+                    const int c_end = cuts[std::size_t(reg + 1)];
+                    if (banks4) {
+                        for (int ph = 0; ph < 4; ++ph) bkts[std::size_t(ph)].clear();
+                        for (int c = c_beg; c < c_end; ++c) {
+                            const float v = rptr[c];
+                            if (std::isfinite(v)) bkts[std::size_t(c & 3)].push_back(v);
+                        }
+                        for (int ph = 0; ph < 4; ++ph) {
+                            if (bkts[std::size_t(ph)].size() >= 4u) {
+                                const std::size_t tr = std::size_t(dom_base + ph * kRegions + reg);
+                                ws.row_est[tr][std::size_t(r)] = detail::median(bkts[std::size_t(ph)]);
+                                ws.row_pres[tr][std::size_t(r)] = 1;
+                            }
+                        }
+                    } else {
+                        bkts[0].clear();
+                        for (int c = c_beg; c < c_end; c += 2) {
+                            const float v = rptr[c];
+                            if (std::isfinite(v)) bkts[0].push_back(v);
+                        }
+                        if (bkts[0].size() >= 4u) {
+                            const std::size_t tr = std::size_t(dom_base + reg);
+                            ws.row_est[tr][std::size_t(r)] = detail::median(bkts[0]);
+                            ws.row_pres[tr][std::size_t(r)] = 1;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    detail::run(total_tracks, execution, [&](int t0, int t1) {
+        for (int tr = t0; tr < t1; ++tr) {
+            highpass(ws.row_est[std::size_t(tr)], ws.row_pres[std::size_t(tr)]);
+        }
+    });
+
+    for (int n = 0; n < n_batch; ++n) {
+        float* dst_n = row4_ptrs[std::size_t(n)];
+        for (int d = 0; d < n_doms; ++d) {
+            const int dom_base = (n * n_doms + d) * tracks_per_dom;
+            for (int r = 0; r < h; ++r) {
+                for (int ph = 0; ph < 4; ++ph) {
+                    const int k = dom_base + (banks4 ? ph : 0) * kRegions;
+                    std::array<float, kRegions> v{};
+                    for (int reg = 0; reg < kRegions; ++reg) {
+                        if (ws.row_pres[std::size_t(k + reg)][std::size_t(r)]) {
+                            v[std::size_t(reg)] = ws.row_est[std::size_t(k + reg)][std::size_t(r)];
+                        }
+                    }
+                    std::sort(v.begin(), v.end());
+                    dst_n[(std::size_t(d) * h + std::size_t(r)) * 4 + std::size_t(ph)] = std::clamp(0.0f, v[1], v[2]);
+                }
+            }
+        }
+    }
+}
+
+template <class Highpass>
+inline void estimate_cols_batch(
+    std::span<const float* const> res_ptrs, int h, int w, bool banks4,
+    bool single_full_rdom, std::span<const int> col_to_rdom,
+    std::span<const std::array<int, kRegions + 1>> r_cuts, int max_dom_span,
+    std::span<const float* const> row4_ptrs,
+    std::span<float* const> col4_ptrs,
+    const Highpass& highpass, const Execution& execution,
+    AxisWorkspace& ws
+) {
+    const int n_batch = int(res_ptrs.size());
+    const int n_cdoms = int(r_cuts.size());
+    if (n_batch <= 0 || n_cdoms <= 0 || h <= 0 || w <= 0) return;
+    const int phases = banks4 ? 4 : 1;
+    const int tracks_per_dom = phases * kRegions;
+    const int total_tracks = n_batch * n_cdoms * tracks_per_dom;
+    const int n_strips = (w + kColStrip - 1) / kColStrip;
+    ws.prepare_cols(std::size_t(total_tracks), w);
+
+    detail::run(n_batch * n_strips, execution, [&](int first, int last) {
+        std::array<std::array<std::vector<float>, kColStrip>, 4> bkts;
+        const std::size_t cap = std::size_t(max_dom_span / (kRegions * phases) + 4);
+        for (int pr = 0; pr < phases; ++pr) {
+            for (auto& b : bkts[std::size_t(pr)]) b.reserve(cap);
+        }
+        const int r_step = banks4 ? 1 : 2;
+        for (int idx = first; idx < last; ++idx) {
+            const int n = idx / n_strips, s = idx % n_strips;
+            const int c0 = s * kColStrip, c1 = std::min(w, c0 + kColStrip), cw = c1 - c0;
+            const float* res_n = res_ptrs[std::size_t(n)];
+            const float* row_n = row4_ptrs[std::size_t(n)];
+            for (int d = 0; d < n_cdoms; ++d) {
+                const auto& cuts = r_cuts[std::size_t(d)];
+                const int dom_base = (n * n_cdoms + d) * tracks_per_dom;
+                for (int reg = 0; reg < kRegions; ++reg) {
+                    for (int pr = 0; pr < phases; ++pr) {
+                        for (int dc = 0; dc < cw; ++dc) bkts[std::size_t(pr)][std::size_t(dc)].clear();
+                    }
+                    const int r_beg = banks4 ? cuts[std::size_t(reg)] : ((cuts[std::size_t(reg)] + 1) & ~1);
+                    const int r_end = cuts[std::size_t(reg + 1)];
+                    if (single_full_rdom) {
+                        for (int r = r_beg; r < r_end; r += r_step) {
+                            const float* rv4 = row_n + std::size_t(r) * 4;
+                            const float* rptr = res_n + std::size_t(r) * w + c0;
+                            const int pr = banks4 ? (r & 3) : 0;
+                            auto& bkt_pr = bkts[std::size_t(pr)];
+                            for (int dc = 0; dc < cw; ++dc) {
+                                const float v = rptr[dc];
+                                if (std::isfinite(v)) {
+                                    bkt_pr[std::size_t(dc)].push_back(v - rv4[(c0 + dc) & 3]);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int r = r_beg; r < r_end; r += r_step) {
+                            const float* rptr = res_n + std::size_t(r) * w + c0;
+                            const int pr = banks4 ? (r & 3) : 0;
+                            auto& bkt_pr = bkts[std::size_t(pr)];
+                            for (int dc = 0; dc < cw; ++dc) {
+                                const float v = rptr[dc];
+                                if (std::isfinite(v)) {
+                                    const int c = c0 + dc;
+                                    const int rd = col_to_rdom[std::size_t(c)];
+                                    const float rf = (rd >= 0)
+                                        ? row_n[(std::size_t(rd) * h + std::size_t(r)) * 4 + std::size_t(c & 3)]
+                                        : 0.0f;
+                                    bkt_pr[std::size_t(dc)].push_back(v - rf);
+                                }
+                            }
+                        }
+                    }
+                    for (int pr = 0; pr < phases; ++pr) {
+                        const std::size_t tr = std::size_t(dom_base + pr * kRegions + reg);
+                        auto& est_tr = ws.col_est[tr];
+                        auto& pres_tr = ws.col_pres[tr];
+                        auto& bkt_pr = bkts[std::size_t(pr)];
+                        for (int dc = 0; dc < cw; ++dc) {
+                            if (bkt_pr[std::size_t(dc)].size() >= 4u) {
+                                est_tr[std::size_t(c0 + dc)] = detail::median(bkt_pr[std::size_t(dc)]);
+                                pres_tr[std::size_t(c0 + dc)] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    detail::run(total_tracks, execution, [&](int t0, int t1) {
+        for (int tr = t0; tr < t1; ++tr) {
+            highpass(ws.col_est[std::size_t(tr)], ws.col_pres[std::size_t(tr)]);
+        }
+    });
+
+    for (int n = 0; n < n_batch; ++n) {
+        float* dst_n = col4_ptrs[std::size_t(n)];
+        for (int d = 0; d < n_cdoms; ++d) {
+            const int dom_base = (n * n_cdoms + d) * tracks_per_dom;
+            for (int c = 0; c < w; ++c) {
+                for (int pr = 0; pr < 4; ++pr) {
+                    const int k = dom_base + (banks4 ? pr : 0) * kRegions;
+                    std::array<float, kRegions> v{};
+                    for (int reg = 0; reg < kRegions; ++reg) {
+                        if (ws.col_pres[std::size_t(k + reg)][std::size_t(c)]) {
+                            v[std::size_t(reg)] = ws.col_est[std::size_t(k + reg)][std::size_t(c)];
+                        }
+                    }
+                    std::sort(v.begin(), v.end());
+                    dst_n[(std::size_t(d) * 4 + std::size_t(pr)) * w + std::size_t(c)] = std::clamp(0.0f, v[1], v[2]);
+                }
+            }
+        }
+    }
+}
+
+} // namespace c13_cross
+
 inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
                                           const uint8_t* cfa, const Frames& fy,
                                           const Frames& fx, const Frames& mw,
@@ -1378,17 +1675,50 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
     if (!cfa) throw std::invalid_argument("CFA required");
     StageStats out;
     if (raw.size() < 4 || fy.empty()) return out;
+    auto shift_yx_at = [&](std::size_t n) noexcept -> std::array<int, 2> {
+        if (execution.crop_shifts_yx && n < execution.crop_shifts_yx->size()) {
+            return (*execution.crop_shifts_yx)[n];
+        }
+        return {0, 0};
+    };
+    bool has_crop_shifts = false;
+    for (std::size_t n = 1; n < raw.size(); ++n) {
+        const auto sh = shift_yx_at(n);
+        if (sh[0] != 0 || sh[1] != 0) { has_crop_shifts = true; break; }
+    }
     float dither = 0.0f;
     {
         std::vector<float> f_disp, f_fy, f_fx;
         f_disp.reserve(4100); f_fy.reserve(4100); f_fx.reserve(4100);
+        const int hh_d = h / 2, wh_d = w / 2;
+        auto box4_same_cfa = [&](int r_even, int c_even) noexcept -> float {
+            float s = 0.0f;
+            for (int dr = -2; dr <= 4; dr += 2) {
+                const std::size_t ro = static_cast<std::size_t>(r_even + dr) * static_cast<std::size_t>(w);
+                for (int dc = -2; dc <= 4; dc += 2) s += raw[0][ro + static_cast<std::size_t>(c_even + dc)];
+            }
+            return 0.0625f * s;
+        };
         for (std::size_t n = 1; n < raw.size(); ++n) {
             f_disp.clear(); f_fy.clear(); f_fx.clear();
+            const auto sh_n = shift_yx_at(n);
+            const bool shifted_n = (sh_n[0] != 0 || sh_n[1] != 0);
+            const float sh_y = static_cast<float>(sh_n[0]), sh_x = static_cast<float>(sh_n[1]);
             const std::size_t step_i = std::max<std::size_t>(1, fy[n].size() / 4096);
             const float* mwp = (!mw.empty() && n < mw.size() && mw[n].size() == fy[n].size()) ? mw[n].data() : nullptr;
             for (std::size_t i = 0; i < fy[n].size(); i += step_i) {
                 if (mwp && mwp[i] < 0.7f) continue;
-                const float dy = 2.0f * fy[n][i], dx = 2.0f * fx[n][i];
+                if (shifted_n && wh_d >= 12 && hh_d >= 12) {
+                    const int rh = static_cast<int>(i / static_cast<std::size_t>(wh_d));
+                    const int ch_x = static_cast<int>(i % static_cast<std::size_t>(wh_d));
+                    if (rh < 4 || rh >= hh_d - 5 || ch_x < 4 || ch_x >= wh_d - 5) continue;
+                    const int r0 = 2 * rh, c0 = 2 * ch_x;
+                    const float v0 = box4_same_cfa(r0, c0);
+                    const float gy = box4_same_cfa(r0 + 4, c0) - box4_same_cfa(r0 - 4, c0);
+                    const float gx = box4_same_cfa(r0, c0 + 4) - box4_same_cfa(r0, c0 - 4);
+                    if (!(gx * gx + gy * gy > 2.5f * noise.variance(std::max(0.0f, v0)))) continue;
+                }
+                const float dy = 2.0f * fy[n][i] + sh_y, dx = 2.0f * fx[n][i] + sh_x;
                 const float d = std::hypot(dy, dx);
                 if (std::isfinite(d)) {
                     f_disp.push_back(d);
@@ -1409,7 +1739,7 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
         }
     }
     if (dither < 4.0f) return out;
-    if (!scene_rgb && w >= 64 && h >= 64 && execution.silicon_cleanup &&
+    if (!has_crop_shifts && !scene_rgb && w >= 64 && h >= 64 && execution.silicon_cleanup &&
         execution.silicon_cleanup(raw, h, w, cfa, fy, fx, mw, noise, out)) {
         return out;
     }
@@ -1559,10 +1889,47 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
         }
     };
 
-    // 4-phase row (r, c%4) and column (c, r%4) ADC-bank FPN separation (falls back to 1-phase on w,h < 64)
+    // 4-phase, 4-region cross-axis consensus for row (r, c%4) and column (c, r%4) ADC-bank FPN
     const bool use_4phase = (w >= 64 && h >= 64);
-    std::vector<std::vector<float>> row4(n_frames_all, std::vector<float>(std::size_t(h) * 4, 0.0f)),
-                                    col4(n_frames_all, std::vector<float>(std::size_t(4) * w, 0.0f));
+    const auto rdoms = c13_cross::normalize_domains(execution.row_adc_domains, w);
+    const auto cdoms = c13_cross::normalize_domains(execution.col_adc_domains, h);
+    const int n_rdoms = int(rdoms.size());
+    const int n_cdoms = int(cdoms.size());
+    const bool single_full_rdom = (n_rdoms == 1 && rdoms[0].begin == 0 && rdoms[0].end == w);
+    const bool single_full_cdom = (n_cdoms == 1 && cdoms[0].begin == 0 && cdoms[0].end == h);
+
+    std::vector<std::array<int, c13_cross::kRegions + 1>> c_cuts(static_cast<std::size_t>(n_rdoms));
+    std::vector<std::array<int, c13_cross::kRegions + 1>> r_cuts(static_cast<std::size_t>(n_cdoms));
+    int max_rdom_span = 0, max_cdom_span = 0;
+    std::vector<int> col_to_rdom;
+    if (!single_full_rdom) col_to_rdom.assign(std::size_t(w), -1);
+    for (int d = 0; d < n_rdoms; ++d) {
+        c_cuts[std::size_t(d)] = c13_cross::region_cutoffs(rdoms[std::size_t(d)]);
+        max_rdom_span = std::max(max_rdom_span, rdoms[std::size_t(d)].end - rdoms[std::size_t(d)].begin);
+        if (!single_full_rdom) {
+            for (int c = rdoms[std::size_t(d)].begin; c < rdoms[std::size_t(d)].end; ++c) {
+                col_to_rdom[std::size_t(c)] = d;
+            }
+        }
+    }
+    std::vector<int> row_to_cdom;
+    std::vector<float> zero_col;
+    if (!single_full_cdom) {
+        row_to_cdom.assign(std::size_t(h), -1);
+        zero_col.assign(std::size_t(w), 0.0f);
+    }
+    for (int d = 0; d < n_cdoms; ++d) {
+        r_cuts[std::size_t(d)] = c13_cross::region_cutoffs(cdoms[std::size_t(d)]);
+        max_cdom_span = std::max(max_cdom_span, cdoms[std::size_t(d)].end - cdoms[std::size_t(d)].begin);
+        if (!single_full_cdom) {
+            for (int r = cdoms[std::size_t(d)].begin; r < cdoms[std::size_t(d)].end; ++r) {
+                row_to_cdom[std::size_t(r)] = d;
+            }
+        }
+    }
+
+    std::vector<std::vector<float>> row4(n_frames_all, std::vector<float>(std::size_t(n_rdoms) * h * 4, 0.0f)),
+                                    col4(n_frames_all, std::vector<float>(std::size_t(n_cdoms) * 4 * w, 0.0f));
     static constexpr std::array<double, 97> kSiliconHpWeights = []() consteval {
         auto cexp = [](double x) constexpr noexcept -> double {
             constexpr double kLn2Hi = 0.693147180369123816490;
@@ -1605,165 +1972,113 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
     };
     const float hot_sigma = std::sqrt(noise.variance(.075f));
     const float hot_thr = 4 * hot_sigma;
-    if (n_frames_all > 16) {
+    if (n_frames_all > 16 || has_crop_shifts) {
         const std::size_t np = std::size_t(h) * w;
-        const int n_phases = use_4phase ? 4 : 1;
-        constexpr int kColStrip = 128;
-        const int n_strips = (w + kColStrip - 1) / kColStrip;
         std::vector<float> res_buf(np, 0.0f);
-        std::vector<uint16_t> valid_cnt(np, 0), above_cnt(np, 0);
-        std::array<std::vector<float>, 4> row_ph, col_ph;
-        std::array<std::vector<unsigned char>, 4> row_v, col_v;
-        for (int ph = 0; ph < 4; ++ph) {
-            row_ph[ph].resize(h); row_v[ph].resize(h);
-            col_ph[ph].resize(w); col_v[ph].resize(w);
-        }
+        std::vector<uint16_t> cov_cnt(np, 0), valid_cnt(np, 0), above_cnt(np, 0);
         std::vector<double> acc_before(h, 0.0), acc_after(h, 0.0), acc_rms(h, 0.0);
         std::vector<std::size_t> acc_samples(h, 0), acc_changed(h, 0);
-        for (std::size_t n = 0; n < n_frames_all; ++n) {
-            detail::run(h, execution, [&](int r0, int r1) {
-                for (int r = r0; r < r1; ++r) fill_res_row(n, r, res_buf.data() + std::size_t(r) * w);
-            });
-            for (int ph = 0; ph < 4; ++ph) {
-                std::fill(row_ph[ph].begin(), row_ph[ph].end(), 0.0f);
-                std::fill(row_v[ph].begin(), row_v[ph].end(), 0);
-                std::fill(col_ph[ph].begin(), col_ph[ph].end(), 0.0f);
-                std::fill(col_v[ph].begin(), col_v[ph].end(), 0);
-            }
-            detail::run(h, execution, [&](int r0, int r1) {
-                std::array<std::vector<float>, 4> bkts;
-                std::vector<float> pooled;
-                for (int ph = 0; ph < 4; ++ph) bkts[ph].reserve(w / 4 + 4);
-                pooled.reserve(w / 2 + 4);
-                for (int r = r0; r < r1; ++r) {
-                    const float* rptr = res_buf.data() + std::size_t(r) * w;
-                    if (use_4phase) {
-                        for (int ph = 0; ph < 4; ++ph) bkts[ph].clear();
-                        pooled.clear();
+        {
+            c13_cross::AxisWorkspace ws;
+            for (std::size_t n = 0; n < n_frames_all; ++n) {
+                const auto sh_n = shift_yx_at(n);
+                const int sh_y = sh_n[0], sh_x = sh_n[1];
+                detail::run(h, execution, [&](int r0, int r1) {
+                    for (int r = r0; r < r1; ++r) fill_res_row(n, r, res_buf.data() + std::size_t(r) * w);
+                });
+                const float* res_one[1] = {res_buf.data()};
+                float* row4_mut[1] = {row4[n].data()};
+                const float* row4_const[1] = {row4[n].data()};
+                float* col4_mut[1] = {col4[n].data()};
+                c13_cross::estimate_rows_batch(
+                    res_one, h, w, use_4phase, c_cuts, max_rdom_span, row4_mut, highpass, execution, ws);
+                c13_cross::estimate_cols_batch(
+                    res_one, h, w, use_4phase, single_full_rdom, col_to_rdom,
+                    r_cuts, max_cdom_span, row4_const, col4_mut, highpass, execution, ws);
+
+                float* raw_n = raw[n].data();
+                const float* res_n = res_buf.data();
+                const float* row_n = row4[n].data();
+                const float* col_n = col4[n].data();
+                detail::run(h, execution, [&](int r0, int r1) {
+                    for (int r = r0; r < r1; ++r) {
+                        const int sr = r + sh_y;
+                        const bool sr_ok = (unsigned(sr) < unsigned(h));
+                        const int cd = single_full_cdom ? 0 : row_to_cdom[std::size_t(r)];
+                        const float* col_r = (cd >= 0)
+                            ? (col_n + (std::size_t(cd) * 4 + std::size_t(r & 3)) * w)
+                            : zero_col.data();
+                        const float* rv4_full = row_n + std::size_t(r) * 4;
+                        const std::size_t row_off = std::size_t(r) * w;
+                        const std::size_t srow_off = sr_ok ? (std::size_t(sr) * w) : 0u;
+                        double rb_bef = 0.0, rb_aft = 0.0, rb_rms = 0.0;
+                        std::size_t rb_samp = 0, rb_chg = 0;
                         for (int c = 0; c < w; ++c) {
-                            const float v = rptr[c];
-                            if (std::isfinite(v)) {
-                                bkts[c & 3].push_back(v);
-                                if ((c & 1) == 0) pooled.push_back(v);
+                            const std::size_t pix = row_off + c;
+                            float rf = 0.0f;
+                            if (single_full_rdom) {
+                                rf = rv4_full[c & 3];
+                            } else {
+                                const int rd = col_to_rdom[std::size_t(c)];
+                                if (rd >= 0) rf = row_n[(std::size_t(rd) * h + std::size_t(r)) * 4 + std::size_t(c & 3)];
                             }
-                        }
-                        const bool have_pool = pooled.size() >= 8;
-                        const float pool_med = have_pool ? detail::median(pooled) : 0.0f;
-                        for (int ph = 0; ph < 4; ++ph) {
-                            if (bkts[ph].size() >= 8) { row_ph[ph][r] = detail::median(bkts[ph]); row_v[ph][r] = 1; }
-                            else if (have_pool) { row_ph[ph][r] = pool_med; row_v[ph][r] = 1; }
-                        }
-                    } else {
-                        pooled.clear();
-                        for (int c = 0; c < w; c += 2)
-                            if (std::isfinite(rptr[c])) pooled.push_back(rptr[c]);
-                        if (pooled.size() >= 8) { row_ph[0][r] = detail::median(pooled); row_v[0][r] = 1; }
-                    }
-                }
-            });
-            for (int ph = 0; ph < n_phases; ++ph) highpass(row_ph[ph], row_v[ph]);
-            for (int r = 0; r < h; ++r)
-                for (int ph = 0; ph < 4; ++ph) row4[n][std::size_t(r) * 4 + ph] = row_ph[use_4phase ? ph : 0][r];
-
-            detail::run(n_strips, execution, [&](int s0, int s1) {
-                std::array<std::array<std::vector<float>, kColStrip>, 4> bkts;
-                for (int pr = 0; pr < n_phases; ++pr)
-                    for (auto& b : bkts[pr]) b.reserve(h / n_phases + 4);
-                std::array<std::vector<float>, kColStrip> pooled;
-                if (use_4phase) for (auto& b : pooled) b.reserve(h / 2 + 4);
-                const int r_step = use_4phase ? 1 : 2;
-                for (int s = s0; s < s1; ++s) {
-                    const int c0 = s * kColStrip, c1 = std::min(w, c0 + kColStrip), cw = c1 - c0;
-                    for (int pr = 0; pr < n_phases; ++pr) for (int dc = 0; dc < cw; ++dc) bkts[pr][dc].clear();
-                    if (use_4phase) for (int dc = 0; dc < cw; ++dc) pooled[dc].clear();
-                    for (int r = 0; r < h; r += r_step) {
-                        const float* rv4 = &row4[n][std::size_t(r) * 4];
-                        const float* rptr = res_buf.data() + std::size_t(r) * w + c0;
-                        const int pr = use_4phase ? (r & 3) : 0;
-                        for (int dc = 0; dc < cw; ++dc) {
-                            const float v = rptr[dc];
-                            if (std::isfinite(v)) {
-                                const float dv = v - rv4[(c0 + dc) & 3];
-                                bkts[pr][dc].push_back(dv);
-                                if (use_4phase && (r & 1) == 0) pooled[dc].push_back(dv);
-                            }
-                        }
-                    }
-                    for (int dc = 0; dc < cw; ++dc) {
-                        if (use_4phase) {
-                            const bool have_pool = pooled[dc].size() >= 8;
-                            const float pool_med = have_pool ? detail::median(pooled[dc]) : 0.0f;
-                            for (int pr = 0; pr < 4; ++pr) {
-                                if (bkts[pr][dc].size() >= 8) {
-                                    col_ph[pr][c0 + dc] = detail::median(bkts[pr][dc]);
-                                    col_v[pr][c0 + dc] = 1;
-                                } else if (have_pool) {
-                                    col_ph[pr][c0 + dc] = pool_med;
-                                    col_v[pr][c0 + dc] = 1;
+                            const float corr0 = rf + col_r[c];
+                            raw_n[pix] -= corr0;
+                            rb_rms += double(corr0) * corr0;
+                            if (corr0 != 0.0f) ++rb_chg;
+                            const int sc = c + sh_x;
+                            const bool spix_ok = sr_ok && (unsigned(sc) < unsigned(w));
+                            const std::size_t spix = spix_ok ? (srow_off + std::size_t(sc)) : 0u;
+                            if (spix_ok && cov_cnt[spix] < 65535u) ++cov_cnt[spix];
+                            const float cv = res_n[pix];
+                            if (std::isfinite(cv)) {
+                                const float d0 = cv - corr0;
+                                if (spix_ok) {
+                                    if (valid_cnt[spix] < 65535u) ++valid_cnt[spix];
+                                    if (std::fabs(d0) > hot_thr && above_cnt[spix] < 65535u) ++above_cnt[spix];
                                 }
+                                rb_bef += double(cv) * cv;
+                                rb_aft += double(d0) * d0;
+                                ++rb_samp;
                             }
-                        } else if (bkts[0][dc].size() >= 8) {
-                            col_ph[0][c0 + dc] = detail::median(bkts[0][dc]);
-                            col_v[0][c0 + dc] = 1;
                         }
+                        acc_before[r] += rb_bef;
+                        acc_after[r] += rb_aft;
+                        acc_rms[r] += rb_rms;
+                        acc_samples[r] += rb_samp;
+                        acc_changed[r] += rb_chg;
                     }
-                }
-            });
-            for (int pr = 0; pr < n_phases; ++pr) highpass(col_ph[pr], col_v[pr]);
-            for (int pr = 0; pr < 4; ++pr)
-                std::copy_n(col_ph[use_4phase ? pr : 0].data(), w, col4[n].data() + std::size_t(pr) * w);
-
-            float* raw_n = raw[n].data();
-            const float* res_n = res_buf.data();
-            const float* row_n = row4[n].data();
-            const float* col_n = col4[n].data();
-            detail::run(h, execution, [&](int r0, int r1) {
-                for (int r = r0; r < r1; ++r) {
-                    const float* rv4 = row_n + std::size_t(r) * 4;
-                    const float* col_r = col_n + std::size_t(r & 3) * w;
-                    const std::size_t row_off = std::size_t(r) * w;
-                    double rb_bef = 0.0, rb_aft = 0.0, rb_rms = 0.0;
-                    std::size_t rb_samp = 0, rb_chg = 0;
-                    for (int c = 0; c < w; ++c) {
-                        const std::size_t pix = row_off + c;
-                        const float corr0 = rv4[c & 3] + col_r[c];
-                        raw_n[pix] -= corr0;
-                        rb_rms += double(corr0) * corr0;
-                        if (corr0 != 0.0f) ++rb_chg;
-                        const float cv = res_n[pix];
-                        if (std::isfinite(cv)) {
-                            const float d0 = cv - corr0;
-                            if (valid_cnt[pix] < 65535u) ++valid_cnt[pix];
-                            if (std::fabs(d0) > hot_thr && above_cnt[pix] < 65535u) ++above_cnt[pix];
-                            rb_bef += double(cv) * cv;
-                            rb_aft += double(d0) * d0;
-                            ++rb_samp;
-                        }
-                    }
-                    acc_before[r] += rb_bef;
-                    acc_after[r] += rb_aft;
-                    acc_rms[r] += rb_rms;
-                    acc_samples[r] += rb_samp;
-                    acc_changed[r] += rb_chg;
-                }
-            });
+                });
+            }
         }
         std::vector<float>().swap(res_buf);
-        for (int ph = 0; ph < 4; ++ph) {
-            std::vector<float>().swap(row_ph[ph]);
-            std::vector<unsigned char>().swap(row_v[ph]);
-            std::vector<float>().swap(col_ph[ph]);
-            std::vector<unsigned char>().swap(col_v[ph]);
-        }
         std::vector<std::size_t> hot_cands;
-        const std::size_t frame_cap = std::min<std::size_t>(n_frames_all, 65535u);
-        for (std::size_t pix = 0; pix < np; ++pix) {
-            const std::size_t vc = valid_cnt[pix];
-            if (vc * 4 >= frame_cap * 3 && vc >= 3 && above_cnt[pix] >= vc / 2)
-                hot_cands.push_back(pix);
+        for (std::size_t spix = 0; spix < np; ++spix) {
+            const std::size_t fc = cov_cnt[spix];
+            const std::size_t vc = valid_cnt[spix];
+            if (fc >= 3 && vc * 4 >= fc * 3 && vc >= 3 && above_cnt[spix] >= vc / 2)
+                hot_cands.push_back(spix);
         }
+        std::vector<uint16_t>().swap(cov_cnt);
         std::vector<uint16_t>().swap(valid_cnt);
         std::vector<uint16_t>().swap(above_cnt);
+        auto corr0_at = [&](std::size_t n, int r, int c) noexcept -> float {
+            float rf = 0.0f;
+            if (single_full_rdom) {
+                rf = row4[n][std::size_t(r) * 4 + std::size_t(c & 3)];
+            } else {
+                const int rd = col_to_rdom[std::size_t(c)];
+                if (rd >= 0) rf = row4[n][(std::size_t(rd) * h + std::size_t(r)) * 4 + std::size_t(c & 3)];
+            }
+            float cf = 0.0f;
+            if (single_full_cdom) {
+                cf = col4[n][std::size_t(r & 3) * w + std::size_t(c)];
+            } else {
+                const int cd = row_to_cdom[std::size_t(r)];
+                if (cd >= 0) cf = col4[n][(std::size_t(cd) * 4 + std::size_t(r & 3)) * w + std::size_t(c)];
+            }
+            return rf + cf;
+        };
         double hot_daft = 0.0, hot_drms = 0.0;
         std::ptrdiff_t hot_dchg = 0;
         if (!hot_cands.empty()) {
@@ -1781,22 +2096,27 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
                     double l_aft = 0.0, l_rms = 0.0;
                     std::ptrdiff_t l_chg = 0;
                     for (std::size_t hi = i0; hi < i1; ++hi) {
-                        const std::size_t pix = hot_cands[hi];
-                        const int r = int(pix / w), c = int(pix % w);
-                        const int k = cfa[(r % 6) * 6 + (c % 6)];
+                        const std::size_t spix = hot_cands[hi];
+                        const int sr = int(spix / w), sc = int(spix % w);
                         vals.clear();
+                        std::size_t samp_cov = 0;
                         for (std::size_t n = 0; n < n_frames_all; n += step_n) {
+                            const auto sh_n = shift_yx_at(n);
+                            const int rn = sr - sh_n[0], cn = sc - sh_n[1];
+                            if (unsigned(rn) >= unsigned(h) || unsigned(cn) >= unsigned(w)) continue;
+                            ++samp_cov;
+                            const int k = cfa[(rn % 6) * 6 + (cn % 6)];
+                            const std::size_t pix = std::size_t(rn) * w + std::size_t(cn);
                             const bool zf = zero_flow[n] != 0;
                             const bool hmw = high_mw[n] != 0;
                             const float* mw_n = (!hmw && !mw.empty()) ? mw[n].data() : nullptr;
-                            float ry = float(r), rx = float(c);
-                            if (!zf) detail::inverse_flow(fy, fx, n, hh, wh, float(r), float(c), ry, rx);
-                            const float corr0 = row4[n][std::size_t(r) * 4 + (c & 3)] +
-                                                col4[n][std::size_t(r & 3) * w + c];
+                            float ry = float(rn), rx = float(cn);
+                            if (!zf) detail::inverse_flow(fy, fx, n, hh, wh, float(rn), float(cn), ry, rx);
+                            const float corr0 = corr0_at(n, rn, cn);
                             const float res_orig = eval_pixel_val(k, ry, rx, raw[n][pix] + corr0, zf, mw_n);
                             if (std::isfinite(res_orig)) vals.push_back(res_orig - corr0);
                         }
-                        if (vals.empty()) continue;
+                        if (vals.size() < 3 || vals.size() * 4 < samp_cov * 3) continue;
                         const float center = detail::median(vals);
                         const float tol = std::max(3 * hot_sigma, .35f * std::fabs(center));
                         int agree = 0;
@@ -1806,9 +2126,12 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
                         const float hot = center;
                         for (float dv0 : vals)
                             l_aft += double(hot) * (double(hot) - 2.0 * double(dv0)) * double(step_n);
-                        for (std::size_t n = 0; n < n_frames_all; ++n) {
-                            const float corr0 = row4[n][std::size_t(r) * 4 + (c & 3)] +
-                                                col4[n][std::size_t(r & 3) * w + c];
+                        for (std::size_t n = 0; n_frames_all > n; ++n) {
+                            const auto sh_n = shift_yx_at(n);
+                            const int rn = sr - sh_n[0], cn = sc - sh_n[1];
+                            if (unsigned(rn) >= unsigned(h) || unsigned(cn) >= unsigned(w)) continue;
+                            const std::size_t pix = std::size_t(rn) * w + std::size_t(cn);
+                            const float corr0 = corr0_at(n, rn, cn);
                             const float corr1 = corr0 + hot;
                             raw[n][pix] -= hot;
                             l_rms += double(corr1) * corr1 - double(corr0) * corr0;
@@ -1836,7 +2159,7 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
         out.rms_update = std::max(0.0, out.rms_update + hot_drms);
         out.changed = std::size_t(std::max<std::ptrdiff_t>(0, std::ptrdiff_t(out.changed) + hot_dchg));
         out.rms_update = std::sqrt(out.rms_update / std::max<std::size_t>(1, np * n_frames_all));
-        out.peak_scratch_bytes = (scene.size() + np + n_frames_all * (std::size_t(4) * h + std::size_t(4) * w)) * sizeof(float)
+        out.peak_scratch_bytes = (scene.size() + np + n_frames_all * (std::size_t(4) * n_rdoms * h + std::size_t(4) * n_cdoms * w)) * sizeof(float)
                                + 2 * np * sizeof(uint16_t);
         return out;
     }
@@ -1853,128 +2176,24 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
             }
         });
     }
-    {
-        const int n_frames = int(raw.size());
-        const int n_phases = use_4phase ? 4 : 1;
-        std::vector<std::array<std::vector<float>, 4>> row_ph(n_frames);
-        std::vector<std::array<std::vector<unsigned char>, 4>> row_v(n_frames);
-        for (int n = 0; n < n_frames; ++n) {
-            for (int ph = 0; ph < 4; ++ph) {
-                row_ph[n][ph].assign(h, 0.0f);
-                row_v[n][ph].assign(h, 0);
-            }
-        }
-        detail::run(n_frames * h, execution, [&](int first, int last) {
-            std::array<std::vector<float>, 4> bkts;
-            std::vector<float> pooled;
-            for (int ph = 0; ph < 4; ++ph) bkts[ph].reserve(w / 4 + 4);
-            pooled.reserve(w / 2 + 4);
-            for (int idx = first; idx < last; ++idx) {
-                const int n = idx / h, r = idx % h;
-                const float* rptr = residual_cache[n].data() + std::size_t(r) * w;
-                if (use_4phase) {
-                    for (int ph = 0; ph < 4; ++ph) bkts[ph].clear();
-                    pooled.clear();
-                    for (int c = 0; c < w; ++c) {
-                        const float v = rptr[c];
-                        if (std::isfinite(v)) {
-                            bkts[c & 3].push_back(v);
-                            if ((c & 1) == 0) pooled.push_back(v);
-                        }
-                    }
-                    const bool have_pool = pooled.size() >= 8;
-                    const float pool_med = have_pool ? detail::median(pooled) : 0.0f;
-                    for (int ph = 0; ph < 4; ++ph) {
-                        if (bkts[ph].size() >= 8) { row_ph[n][ph][r] = detail::median(bkts[ph]); row_v[n][ph][r] = 1; }
-                        else if (have_pool) { row_ph[n][ph][r] = pool_med; row_v[n][ph][r] = 1; }
-                    }
-                } else {
-                    pooled.clear();
-                    for (int c = 0; c < w; c += 2) {
-                        const float v = rptr[c];
-                        if (std::isfinite(v)) pooled.push_back(v);
-                    }
-                    if (pooled.size() >= 8) { row_ph[n][0][r] = detail::median(pooled); row_v[n][0][r] = 1; }
-                }
-            }
-        });
-        for (int n = 0; n < n_frames; ++n) {
-            for (int ph = 0; ph < n_phases; ++ph) highpass(row_ph[n][ph], row_v[n][ph]);
-            for (int r = 0; r < h; ++r) {
-                for (int ph = 0; ph < 4; ++ph) row4[n][std::size_t(r) * 4 + ph] = row_ph[n][use_4phase ? ph : 0][r];
-            }
-        }
-
-        constexpr int kColStrip = 128;
-        const int n_strips = (w + kColStrip - 1) / kColStrip;
-        std::vector<std::array<std::vector<float>, 4>> col_ph(n_frames);
-        std::vector<std::array<std::vector<unsigned char>, 4>> col_v(n_frames);
-        for (int n = 0; n < n_frames; ++n) {
-            for (int pr = 0; pr < 4; ++pr) {
-                col_ph[n][pr].assign(w, 0.0f);
-                col_v[n][pr].assign(w, 0);
-            }
-        }
-        detail::run(n_frames * n_strips, execution, [&](int first, int last) {
-            std::array<std::array<std::vector<float>, kColStrip>, 4> bkts;
-            for (int pr = 0; pr < n_phases; ++pr)
-                for (auto& b : bkts[pr]) b.reserve(h / n_phases + 4);
-            std::array<std::vector<float>, kColStrip> pooled;
-            if (use_4phase) for (auto& b : pooled) b.reserve(h / 2 + 4);
-            for (int idx = first; idx < last; ++idx) {
-                const int n = idx / n_strips, s = idx % n_strips;
-                const int c0 = s * kColStrip, c1 = std::min(w, c0 + kColStrip), cw = c1 - c0;
-                for (int pr = 0; pr < n_phases; ++pr) for (int dc = 0; dc < cw; ++dc) bkts[pr][dc].clear();
-                if (use_4phase) for (int dc = 0; dc < cw; ++dc) pooled[dc].clear();
-                const int r_step = use_4phase ? 1 : 2;
-                for (int r = 0; r < h; r += r_step) {
-                    const float* rv4 = &row4[n][std::size_t(r) * 4];
-                    const float* rptr = residual_cache[n].data() + std::size_t(r) * w + c0;
-                    const int pr = use_4phase ? (r & 3) : 0;
-                    for (int dc = 0; dc < cw; ++dc) {
-                        const float v = rptr[dc];
-                        if (std::isfinite(v)) {
-                            const float dv = v - rv4[(c0 + dc) & 3];
-                            bkts[pr][dc].push_back(dv);
-                            if (use_4phase && (r & 1) == 0) pooled[dc].push_back(dv);
-                        }
-                    }
-                }
-                for (int dc = 0; dc < cw; ++dc) {
-                    if (use_4phase) {
-                        const bool have_pool = pooled[dc].size() >= 8;
-                        const float pool_med = have_pool ? detail::median(pooled[dc]) : 0.0f;
-                        for (int pr = 0; pr < 4; ++pr) {
-                            if (bkts[pr][dc].size() >= 8) {
-                                col_ph[n][pr][c0 + dc] = detail::median(bkts[pr][dc]);
-                                col_v[n][pr][c0 + dc] = 1;
-                            } else if (have_pool) {
-                                col_ph[n][pr][c0 + dc] = pool_med;
-                                col_v[n][pr][c0 + dc] = 1;
-                            }
-                        }
-                    } else if (bkts[0][dc].size() >= 8) {
-                        col_ph[n][0][c0 + dc] = detail::median(bkts[0][dc]);
-                        col_v[n][0][c0 + dc] = 1;
-                    }
-                }
-            }
-        });
-        for (int n = 0; n < n_frames; ++n) {
-            for (int pr = 0; pr < n_phases; ++pr) highpass(col_ph[n][pr], col_v[n][pr]);
-            for (int pr = 0; pr < 4; ++pr) {
-                std::copy_n(col_ph[n][use_4phase ? pr : 0].data(), w, col4[n].data() + std::size_t(pr) * w);
-            }
-        }
-    }
     const std::size_t n_frames = raw.size();
     std::vector<const float*> res_ptrs(n_frames), col_ptrs(n_frames), row4_ptrs(n_frames);
-    std::vector<float*> raw_ptrs(n_frames);
+    std::vector<float*> row4_mut(n_frames), col4_mut(n_frames), raw_ptrs(n_frames);
     for (std::size_t n = 0; n < n_frames; ++n) {
         res_ptrs[n] = residual_cache[n].data();
         col_ptrs[n] = col4[n].data();
         row4_ptrs[n] = row4[n].data();
+        row4_mut[n] = row4[n].data();
+        col4_mut[n] = col4[n].data();
         raw_ptrs[n] = raw[n].data();
+    }
+    {
+        c13_cross::AxisWorkspace ws;
+        c13_cross::estimate_rows_batch(
+            res_ptrs, h, w, use_4phase, c_cuts, max_rdom_span, row4_mut, highpass, execution, ws);
+        c13_cross::estimate_cols_batch(
+            res_ptrs, h, w, use_4phase, single_full_rdom, col_to_rdom,
+            r_cuts, max_cdom_span, row4_ptrs, col4_mut, highpass, execution, ws);
     }
     std::vector<StageStats> row_stats(h);
     detail::run(h, execution, [&](int first, int last) {
@@ -1991,14 +2210,20 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
         float* cached_p = (n_frames <= 16) ? cached_s : cached_vec.data();
         unsigned char* valid_p = (n_frames <= 16) ? valid_s : valid_vec.data();
         for (int r = first; r < last; ++r) {
-            const std::size_t c_phase_off = std::size_t(r & 3) * w;
+            const int cd = single_full_cdom ? 0 : row_to_cdom[std::size_t(r)];
+            const std::size_t c_phase_off = (std::size_t(std::max(0, cd)) * 4 + std::size_t(r & 3)) * w;
             const std::size_t r_off4 = std::size_t(r) * 4;
             for (std::size_t n = 0; n < n_frames; ++n) {
                 row_r_vec[n] = row4_ptrs[n] + r_off4;
-                col_r_vec[n] = col_ptrs[n] + c_phase_off;
+                col_r_vec[n] = (cd >= 0) ? (col_ptrs[n] + c_phase_off) : zero_col.data();
             }
             const float* const* row_r4 = row_r_vec.data();
             const float* const* col_rp = col_r_vec.data();
+            auto row_val_n = [&](std::size_t n, int c, int c_ph) noexcept -> float {
+                if (single_full_rdom) return row_r4[n][c_ph];
+                const int rd = col_to_rdom[std::size_t(c)];
+                return (rd >= 0) ? row4_ptrs[n][(std::size_t(rd) * h + std::size_t(r)) * 4 + std::size_t(c_ph)] : 0.0f;
+            };
             double r_before = 0, r_after = 0, r_rms = 0;
             std::size_t r_samples = 0, r_changed = 0;
             const std::size_t row_off = std::size_t(r) * w;
@@ -2012,7 +2237,7 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
                     if (std::isfinite(cv)) {
                         valid_p[n] = 1;
                         ++valid_cnt;
-                        const float dv = cv - row_r4[n][c_ph] - col_rp[n][c];
+                        const float dv = cv - row_val_n(n, c, c_ph) - col_rp[n][c];
                         if (std::fabs(dv) > hot_thr) ++above_thr;
                     } else {
                         valid_p[n] = 0;
@@ -2024,7 +2249,7 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
                     if (n_frames <= 16) {
                         int k = 0;
                         for (std::size_t n = 0; n < n_frames; ++n)
-                            if (valid_p[n]) values_s[k++] = cached_p[n] - row_r4[n][c_ph] - col_rp[n][c];
+                            if (valid_p[n]) values_s[k++] = cached_p[n] - row_val_n(n, c, c_ph) - col_rp[n][c];
                         float tmp_m[16];
                         std::copy_n(values_s, valid_cnt, tmp_m);
                         const float center = detail::median_small(tmp_m, valid_cnt);
@@ -2036,7 +2261,7 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
                     } else {
                         values_vec.clear();
                         for (std::size_t n = 0; n < n_frames; ++n)
-                            if (valid_p[n]) values_vec.push_back(cached_p[n] - row_r4[n][c_ph] - col_rp[n][c]);
+                            if (valid_p[n]) values_vec.push_back(cached_p[n] - row_val_n(n, c, c_ph) - col_rp[n][c]);
                         const float center = detail::median(values_vec);
                         const float tol = std::max(3 * hot_sigma, .35f * std::fabs(center));
                         int agree = 0;
@@ -2046,7 +2271,7 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
                     }
                 }
                 for (std::size_t n = 0; n < n_frames; ++n) {
-                    const float correction = row_r4[n][c_ph] + col_rp[n][c] + hot;
+                    const float correction = row_val_n(n, c, c_ph) + col_rp[n][c] + hot;
                     if (valid_p[n]) {
                         const float v = cached_p[n];
                         r_before += double(v) * v;
@@ -2061,80 +2286,84 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
             };
             int c = 0;
 #if defined(__aarch64__)
-            const float32x4_t thr_v = vdupq_n_f32(hot_thr);
-            const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
-            for (; c + 4 <= w; c += 4) {
-                const std::size_t pix = row_off + c;
-                uint32x4_t any_hot = vdupq_n_u32(0);
-                for (std::size_t n = 0; n < n_frames; ++n) {
-                    const float32x4_t cv = vld1q_f32(res_ptrs[n] + pix);
-                    const float32x4_t corr = vaddq_f32(vld1q_f32(row_r4[n]), vld1q_f32(col_rp[n] + c));
-                    any_hot = vorrq_u32(any_hot, vcgtq_f32(vabdq_f32(cv, corr), thr_v));
-                }
-                if (vmaxvq_u32(any_hot) != 0) [[unlikely]] {
-                    for (int l = 0; l < 4; ++l) scalar_col(c + l);
-                    continue;
-                }
-                for (std::size_t n = 0; n < n_frames; ++n) {
-                    const float32x4_t cv = vld1q_f32(res_ptrs[n] + pix);
-                    const float32x4_t corr = vaddq_f32(vld1q_f32(row_r4[n]), vld1q_f32(col_rp[n] + c));
-                    const float32x4_t rw = vld1q_f32(raw_ptrs[n] + pix);
-                    vst1q_f32(raw_ptrs[n] + pix, vsubq_f32(rw, corr));
-                    const uint32x4_t fin = vmvnq_u32(vceqq_u32(vandq_u32(vreinterpretq_u32_f32(cv), exp_mask), exp_mask));
-                    float cv_a[4], cr_a[4];
-                    uint32_t fn_a[4];
-                    vst1q_f32(cv_a, cv); vst1q_f32(cr_a, corr); vst1q_u32(fn_a, fin);
-                    for (int l = 0; l < 4; ++l) {
-                        const float cor = cr_a[l];
-                        if (fn_a[l]) {
-                            const float v = cv_a[l];
-                            const float d = v - cor;
-                            r_before += double(v) * v;
-                            r_after += double(d) * d;
-                            ++r_samples;
+            if (single_full_rdom) {
+                const float32x4_t thr_v = vdupq_n_f32(hot_thr);
+                const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+                for (; c + 4 <= w; c += 4) {
+                    const std::size_t pix = row_off + c;
+                    uint32x4_t any_hot = vdupq_n_u32(0);
+                    for (std::size_t n = 0; n < n_frames; ++n) {
+                        const float32x4_t cv = vld1q_f32(res_ptrs[n] + pix);
+                        const float32x4_t corr = vaddq_f32(vld1q_f32(row_r4[n]), vld1q_f32(col_rp[n] + c));
+                        any_hot = vorrq_u32(any_hot, vcgtq_f32(vabdq_f32(cv, corr), thr_v));
+                    }
+                    if (vmaxvq_u32(any_hot) != 0) [[unlikely]] {
+                        for (int l = 0; l < 4; ++l) scalar_col(c + l);
+                        continue;
+                    }
+                    for (std::size_t n = 0; n < n_frames; ++n) {
+                        const float32x4_t cv = vld1q_f32(res_ptrs[n] + pix);
+                        const float32x4_t corr = vaddq_f32(vld1q_f32(row_r4[n]), vld1q_f32(col_rp[n] + c));
+                        const float32x4_t rw = vld1q_f32(raw_ptrs[n] + pix);
+                        vst1q_f32(raw_ptrs[n] + pix, vsubq_f32(rw, corr));
+                        const uint32x4_t fin = vmvnq_u32(vceqq_u32(vandq_u32(vreinterpretq_u32_f32(cv), exp_mask), exp_mask));
+                        float cv_a[4], cr_a[4];
+                        uint32_t fn_a[4];
+                        vst1q_f32(cv_a, cv); vst1q_f32(cr_a, corr); vst1q_u32(fn_a, fin);
+                        for (int l = 0; l < 4; ++l) {
+                            const float cor = cr_a[l];
+                            if (fn_a[l]) {
+                                const float v = cv_a[l];
+                                const float d = v - cor;
+                                r_before += double(v) * v;
+                                r_after += double(d) * d;
+                                ++r_samples;
+                            }
+                            r_rms += double(cor) * cor;
+                            if (cor != 0.0f) ++r_changed;
                         }
-                        r_rms += double(cor) * cor;
-                        if (cor != 0.0f) ++r_changed;
                     }
                 }
             }
 #elif defined(__AVX2__)
-            const __m128 thr_v = _mm_set1_ps(hot_thr);
-            const __m128 abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
-            const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
-            for (; c + 4 <= w; c += 4) {
-                const std::size_t pix = row_off + c;
-                __m128 any_hot = _mm_setzero_ps();
-                for (std::size_t n = 0; n < n_frames; ++n) {
-                    const __m128 cv = _mm_loadu_ps(res_ptrs[n] + pix);
-                    const __m128 corr = _mm_add_ps(_mm_loadu_ps(row_r4[n]), _mm_loadu_ps(col_rp[n] + c));
-                    const __m128 ad = _mm_and_ps(_mm_sub_ps(cv, corr), abs_mask);
-                    any_hot = _mm_or_ps(any_hot, _mm_cmp_ps(ad, thr_v, _CMP_GT_OQ));
-                }
-                if (_mm_movemask_ps(any_hot) != 0) [[unlikely]] {
-                    for (int l = 0; l < 4; ++l) scalar_col(c + l);
-                    continue;
-                }
-                for (std::size_t n = 0; n < n_frames; ++n) {
-                    const __m128 cv = _mm_loadu_ps(res_ptrs[n] + pix);
-                    const __m128 corr = _mm_add_ps(_mm_loadu_ps(row_r4[n]), _mm_loadu_ps(col_rp[n] + c));
-                    const __m128 rw = _mm_loadu_ps(raw_ptrs[n] + pix);
-                    _mm_storeu_ps(raw_ptrs[n] + pix, _mm_sub_ps(rw, corr));
-                    const int fin_mask = _mm_movemask_ps(_mm_castsi128_ps(
-                        _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(cv), exp_mask), exp_mask))) ^ 0xF;
-                    float cv_a[4], cr_a[4];
-                    _mm_storeu_ps(cv_a, cv); _mm_storeu_ps(cr_a, corr);
-                    for (int l = 0; l < 4; ++l) {
-                        const float cor = cr_a[l];
-                        if ((fin_mask >> l) & 1) {
-                            const float v = cv_a[l];
-                            const float d = v - cor;
-                            r_before += double(v) * v;
-                            r_after += double(d) * d;
-                            ++r_samples;
+            if (single_full_rdom) {
+                const __m128 thr_v = _mm_set1_ps(hot_thr);
+                const __m128 abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+                const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
+                for (; c + 4 <= w; c += 4) {
+                    const std::size_t pix = row_off + c;
+                    __m128 any_hot = _mm_setzero_ps();
+                    for (std::size_t n = 0; n < n_frames; ++n) {
+                        const __m128 cv = _mm_loadu_ps(res_ptrs[n] + pix);
+                        const __m128 corr = _mm_add_ps(_mm_loadu_ps(row_r4[n]), _mm_loadu_ps(col_rp[n] + c));
+                        const __m128 ad = _mm_and_ps(_mm_sub_ps(cv, corr), abs_mask);
+                        any_hot = _mm_or_ps(any_hot, _mm_cmp_ps(ad, thr_v, _CMP_GT_OQ));
+                    }
+                    if (_mm_movemask_ps(any_hot) != 0) [[unlikely]] {
+                        for (int l = 0; l < 4; ++l) scalar_col(c + l);
+                        continue;
+                    }
+                    for (std::size_t n = 0; n < n_frames; ++n) {
+                        const __m128 cv = _mm_loadu_ps(res_ptrs[n] + pix);
+                        const __m128 corr = _mm_add_ps(_mm_loadu_ps(row_r4[n]), _mm_loadu_ps(col_rp[n] + c));
+                        const __m128 rw = _mm_loadu_ps(raw_ptrs[n] + pix);
+                        _mm_storeu_ps(raw_ptrs[n] + pix, _mm_sub_ps(rw, corr));
+                        const int fin_mask = _mm_movemask_ps(_mm_castsi128_ps(
+                            _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(cv), exp_mask), exp_mask))) ^ 0xF;
+                        float cv_a[4], cr_a[4];
+                        _mm_storeu_ps(cv_a, cv); _mm_storeu_ps(cr_a, corr);
+                        for (int l = 0; l < 4; ++l) {
+                            const float cor = cr_a[l];
+                            if ((fin_mask >> l) & 1) {
+                                const float v = cv_a[l];
+                                const float d = v - cor;
+                                r_before += double(v) * v;
+                                r_after += double(d) * d;
+                                ++r_samples;
+                            }
+                            r_rms += double(cor) * cor;
+                            if (cor != 0.0f) ++r_changed;
                         }
-                        r_rms += double(cor) * cor;
-                        if (cor != 0.0f) ++r_changed;
                     }
                 }
             }
@@ -2149,113 +2378,916 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
     });
     for (auto& s : row_stats) detail::add_stats(out, s);
     out.rms_update = std::sqrt(out.rms_update / std::max<std::size_t>(1, std::size_t(h) * w * raw.size()));
-    out.peak_scratch_bytes = (scene.size() + raw.size() * (std::size_t(h)*w + 4*h + 4*w + 1)) * sizeof(float);
+    out.peak_scratch_bytes = (scene.size() + raw.size() * (std::size_t(h) * w + 4 * std::size_t(n_rdoms) * h + 4 * std::size_t(n_cdoms) * w + 1)) * sizeof(float);
     return out;
 }
 
 inline StageStats demodulate_rolling_shutter_flicker(
     Frames& raw, const Frames& g_halfs, const Frames& fy, const Frames& fx, const Frames& mw,
+    int h, int w, const Noise& noise, const Execution& execution,
+    const std::vector<std::array<int, 2>>* crop_shifts_yx = nullptr
+);
+
+struct MultiframeRowPwmPlan {
+    bool active = false;
+    int n_frames = 0;
+    int h = 0;
+    std::vector<float> inv_gain; // [n * h * 3 + r * 3 + ch]
+    std::vector<float> row_bias; // [n * h * 3 + r * 3 + ch]
+
+    inline void apply_rect(
+        int n, int oy_1x, int ox_1x, int sub_h, int sub_w,
+        const uint8_t cfa6x6[6][6], float* dst_lin, float sat_cut
+    ) const noexcept {
+        if (!active || n < 0 || n >= n_frames) return;
+        const size_t f_base = static_cast<size_t>(n) * static_cast<size_t>(h) * 3u;
+        for (int r = 0; r < sub_h; ++r) {
+            const int gr = oy_1x + r;
+            if (gr < 0 || gr >= h) continue;
+            const size_t r_base = f_base + static_cast<size_t>(gr) * 3u;
+            const float g0 = inv_gain[r_base + 0u], g1 = inv_gain[r_base + 1u], g2 = inv_gain[r_base + 2u];
+            const float b0 = row_bias[r_base + 0u], b1 = row_bias[r_base + 1u], b2 = row_bias[r_base + 2u];
+            if (std::fabs(g0 - 1.0f) < 1e-6f && std::fabs(g1 - 1.0f) < 1e-6f && std::fabs(g2 - 1.0f) < 1e-6f &&
+                std::fabs(b0) < 1e-7f && std::fabs(b1) < 1e-7f && std::fabs(b2) < 1e-7f) {
+                continue;
+            }
+            const float gs[3] = {g0, g1, g2};
+            const float bs[3] = {b0, b1, b2};
+            const uint8_t* rcfa = cfa6x6[gr % 6];
+            float* drow = dst_lin + static_cast<size_t>(r) * static_cast<size_t>(sub_w);
+            for (int c = 0; c < sub_w; ++c) {
+                const float v = drow[c];
+                if (v >= sat_cut) continue;
+                const uint8_t ch = rcfa[(ox_1x + c) % 6];
+                if (ch < 3u) drow[c] = (v - bs[ch]) * gs[ch];
+            }
+        }
+    }
+};
+
+inline double demean_rows_2d(const float* src, float* dst, int h, int w) noexcept {
+    if (h <= 0 || w <= 0) return 0.0;
+    double sq_tot = 0.0;
+    const double inv_w = 1.0 / double(w);
+    for (int r = 0; r < h; ++r) {
+        const float* sr = src + static_cast<size_t>(r) * static_cast<size_t>(w);
+        float* dr = dst + static_cast<size_t>(r) * static_cast<size_t>(w);
+        double s = 0.0;
+        for (int c = 0; c < w; ++c) s += double(sr[c]);
+        const float m = float(s * inv_w);
+        for (int c = 0; c < w; ++c) {
+            const float d = sr[c] - m;
+            dr[c] = d;
+            sq_tot += double(d) * double(d);
+        }
+    }
+    return std::sqrt(sq_tot / double(static_cast<size_t>(h) * static_cast<size_t>(w)));
+}
+
+inline double eval_warped_zncc_half(
+    const float* ref_p, const float* cur_p, int hh, int wh,
+    const float* fy, const float* fx
+) noexcept {
+    if (hh < 12 || wh < 12 || !ref_p || !cur_p || !fy || !fx) return -1.0;
+    const int sr = std::max(1, hh / 48), sc = std::max(1, wh / 48);
+    double s0 = 0.0, s1 = 0.0, s00 = 0.0, s11 = 0.0, s01 = 0.0;
+    size_t cnt = 0;
+    const int pad = std::min(6, std::min(hh, wh) / 6);
+    for (int r = pad; r + pad < hh; r += sr) {
+        for (int c = pad; c + pad < wh; c += sc) {
+            const size_t i = static_cast<size_t>(r) * static_cast<size_t>(wh) + static_cast<size_t>(c);
+            const float yw = float(r) + fy[i], xw = float(c) + fx[i];
+            if (yw < 0.0f || yw > float(hh - 1) || xw < 0.0f || xw > float(wh - 1)) continue;
+            const double a = double(ref_p[i]);
+            const double b = double(detail::sample(cur_p, hh, wh, yw, xw));
+            s0 += a; s1 += b; s00 += a * a; s11 += b * b; s01 += a * b;
+            ++cnt;
+        }
+    }
+    if (cnt < 24u) return -1.0;
+    const double inv = 1.0 / double(cnt);
+    const double va = std::max(1e-14, s00 - s0 * s0 * inv);
+    const double vb = std::max(1e-14, s11 - s1 * s1 * inv);
+    return (s01 - s0 * s1 * inv) / std::sqrt(va * vb);
+}
+
+template <typename FetchSampleFn, typename FlowEvalFn>
+inline MultiframeRowPwmPlan estimate_multiframe_row_pwm_plan(
+    int n_frames, int h, int w, const uint8_t cfa6x6[6][6],
+    const Noise& noise, FetchSampleFn&& fetch_sample, FlowEvalFn&& eval_flow_mw
+) {
+    MultiframeRowPwmPlan plan;
+    if (n_frames < 3 || h < 48 || w < 32) return plan;
+    bool is_bayer = true;
+    for (int r = 0; r < 6 && is_bayer; ++r)
+        for (int c = 0; c < 6; ++c)
+            if (cfa6x6[r][c] != cfa6x6[r & 1][c & 1]) { is_bayer = false; break; }
+
+    const int target_cols = std::min(w, 192);
+    const int col_blk = is_bayer ? 2 : 6;
+    const int n_blocks = std::max(8, target_cols / col_blk);
+    const int blk_stride = std::max(col_blk, ((w - col_blk) / std::max(1, n_blocks - 1) / col_blk) * col_blk);
+    std::vector<int> cols;
+    cols.reserve(static_cast<size_t>(target_cols + 12));
+    for (int b0 = 0; b0 + col_blk <= w && static_cast<int>(cols.size()) < 240; b0 += blk_stride) {
+        for (int d = 0; d < col_blk && b0 + d < w; ++d) cols.push_back(b0 + d);
+    }
+    const int nc = static_cast<int>(cols.size());
+    if (nc < 16) return plan;
+
+    // Cache strided samples y_sub[n][r * nc + j] and aligned anchor coords (y_anc, j_anc_ok)
+    const size_t stride_f = static_cast<size_t>(h) * static_cast<size_t>(nc);
+    std::vector<float> y_sub(static_cast<size_t>(n_frames) * stride_f, 0.0f);
+    std::vector<float> ya_sub(static_cast<size_t>(n_frames) * stride_f, 0.0f);
+    std::vector<float> xa_sub(static_cast<size_t>(n_frames) * stride_f, 0.0f);
+    std::vector<uint8_t> ok_sub(static_cast<size_t>(n_frames) * stride_f, 0u);
+    const float min_sig = std::max(0.012f, 4.5f * std::sqrt(std::max(1e-10f, noise.read_variance)));
+
+    size_t comp_inb_sites = 0;
+    size_t comp_good_mw = 0;
+    for (int n = 0; n < n_frames; ++n) {
+        const float sat_n = noise.frame_saturation_levels
+            ? (0.88f * noise.frame_saturation_levels[static_cast<size_t>(n)])
+            : 0.88f;
+        for (int r = 0; r < h; ++r) {
+            for (int j = 0; j < nc; ++j) {
+                const int c = cols[static_cast<size_t>(j)];
+                const size_t idx = static_cast<size_t>(n) * stride_f + static_cast<size_t>(r) * static_cast<size_t>(nc) + static_cast<size_t>(j);
+                const float v = fetch_sample(n, r, c);
+                float dy1 = 0.0f, dx1 = 0.0f, mw = 1.0f;
+                if (n > 0) eval_flow_mw(n, r, c, dy1, dx1, mw);
+                const float ya = float(r) - dy1;
+                const float xa = float(c) - dx1;
+                y_sub[idx] = v;
+                ya_sub[idx] = ya;
+                xa_sub[idx] = xa;
+                const bool inb_unsat = std::isfinite(v) && v >= 0.0f && v < sat_n &&
+                    ya >= 1.0f && ya <= float(h - 2) && xa >= 1.0f && xa <= float(w - 2) &&
+                    std::fabs(dy1) <= 24.0f && std::fabs(dx1) <= 24.0f;
+                if (n > 0 && inb_unsat && v >= min_sig) {
+                    ++comp_inb_sites;
+                    if (mw >= 0.50f) ++comp_good_mw;
+                }
+                if (inb_unsat && (n == 0 || mw >= 0.50f)) {
+                    ok_sub[idx] = 1u;
+                }
+            }
+        }
+    }
+    if (comp_inb_sites < 64u || double(comp_good_mw) < 0.65 * double(comp_inb_sites)) {
+        return plan;
+    }
+
+    // Build 1x native-row x coarse-col scene per-channel reference via aligned cross-frame median,
+    // plus exact cross-frame scene-row zero-sum gauge projection so static horizontal scene lines have 0 projection!
+    const int gw = std::max(8, (w + 3) / 4);
+    std::vector<float> scene_ref(static_cast<size_t>(h) * static_cast<size_t>(gw) * 3u, 0.0f);
+    std::vector<uint8_t> scene_ok(static_cast<size_t>(h) * static_cast<size_t>(gw) * 3u, 0u);
+    std::vector<float> cur_inv(static_cast<size_t>(n_frames) * static_cast<size_t>(h) * 3u, 1.0f);
+
+    auto rebuild_scene_ref = [&]() {
+        std::vector<float> acc_sum(scene_ref.size(), 0.0f), acc_w(scene_ref.size(), 0.0f);
+        for (int n = 0; n < n_frames; ++n) {
+            for (int r = 0; r < h; ++r) {
+                const uint8_t* rcfa = cfa6x6[r % 6];
+                for (int j = 0; j < nc; ++j) {
+                    const size_t idx = static_cast<size_t>(n) * stride_f + static_cast<size_t>(r) * static_cast<size_t>(nc) + static_cast<size_t>(j);
+                    if (!ok_sub[idx]) continue;
+                    const int c = cols[static_cast<size_t>(j)];
+                    const uint8_t ch = rcfa[c % 6];
+                    if (ch >= 3u) continue;
+                    const float v_corr = y_sub[idx] * cur_inv[(static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u + ch];
+                    const float ya = ya_sub[idx];
+                    const float gx_f = xa_sub[idx] * 0.25f;
+                    const int r0 = std::clamp(int(std::floor(ya)), 0, h - 1);
+                    const int r1 = std::min(h - 1, r0 + 1);
+                    const float ty = ya - float(r0);
+                    const int x0 = std::clamp(int(std::floor(gx_f)), 0, gw - 1);
+                    const int x1 = std::min(gw - 1, x0 + 1);
+                    const float tx = std::clamp(gx_f - float(x0), 0.0f, 1.0f);
+                    const float w00 = (1.0f - ty) * (1.0f - tx);
+                    const float w01 = (1.0f - ty) * tx;
+                    const float w10 = ty * (1.0f - tx);
+                    const float w11 = ty * tx;
+                    auto splat = [&](int rr, int xx, float wt) {
+                        if (wt <= 1e-5f) return;
+                        const size_t si = (static_cast<size_t>(rr) * static_cast<size_t>(gw) + static_cast<size_t>(xx)) * 3u + ch;
+                        acc_sum[si] += wt * v_corr;
+                        acc_w[si] += wt;
+                    };
+                    splat(r0, x0, w00); splat(r0, x1, w01);
+                    splat(r1, x0, w10); splat(r1, x1, w11);
+                }
+            }
+        }
+        // Fill sparse CFA rows on each channel via vertical 1-row neighbor interpolation when needed
+        for (int r = 0; r < h; ++r) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t si = (static_cast<size_t>(r) * static_cast<size_t>(gw) + static_cast<size_t>(x)) * 3u;
+                for (int ch = 0; ch < 3; ++ch) {
+                    if (acc_w[si + ch] > 0.15f) {
+                        scene_ref[si + ch] = acc_sum[si + ch] / acc_w[si + ch];
+                        scene_ok[si + ch] = 1u;
+                    } else {
+                        scene_ok[si + ch] = 0u;
+                    }
+                }
+            }
+        }
+        for (int r = 0; r < h; ++r) {
+            for (int x = 0; x < gw; ++x) {
+                const size_t si = (static_cast<size_t>(r) * static_cast<size_t>(gw) + static_cast<size_t>(x)) * 3u;
+                for (int ch = 0; ch < 3; ++ch) {
+                    if (scene_ok[si + ch]) continue;
+                    float s_nb = 0.0f, w_nb = 0.0f;
+                    for (int dr = -2; dr <= 2; ++dr) {
+                        const int rr = std::clamp(r + dr, 0, h - 1);
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int xx = std::clamp(x + dx, 0, gw - 1);
+                            const size_t ni = (static_cast<size_t>(rr) * static_cast<size_t>(gw) + static_cast<size_t>(xx)) * 3u + ch;
+                            if (scene_ok[ni]) {
+                                const float wt = 1.0f / (1.0f + float( std::abs(dr) + std::abs(dx) ));
+                                s_nb += wt * scene_ref[ni];
+                                w_nb += wt;
+                            }
+                        }
+                    }
+                    if (w_nb > 0.0f) {
+                        scene_ref[si + ch] = s_nb / w_nb;
+                        scene_ok[si + ch] = 2u;
+                    }
+                }
+            }
+        }
+    };
+
+    auto sample_scene = [&](float ya, float xa, uint8_t ch, float& out_s, float& out_gy) -> bool {
+        const int r0 = std::clamp(int(std::floor(ya)), 0, h - 1);
+        const int r1 = std::min(h - 1, r0 + 1);
+        const float ty = std::clamp(ya - float(r0), 0.0f, 1.0f);
+        const float gx_f = std::clamp(xa * 0.25f, 0.0f, float(gw - 1));
+        const int x0 = std::clamp(int(std::floor(gx_f)), 0, gw - 1);
+        const int x1 = std::min(gw - 1, x0 + 1);
+        const float tx = std::clamp(gx_f - float(x0), 0.0f, 1.0f);
+        auto at = [&](int rr, int xx) -> std::pair<float, bool> {
+            const size_t si = (static_cast<size_t>(rr) * static_cast<size_t>(gw) + static_cast<size_t>(xx)) * 3u + ch;
+            return {scene_ref[si], scene_ok[si] != 0u};
+        };
+        auto p00 = at(r0, x0), p01 = at(r0, x1), p10 = at(r1, x0), p11 = at(r1, x1);
+        if (!p00.second || !p01.second || !p10.second || !p11.second) return false;
+        const float v0 = (1.0f - tx) * p00.first + tx * p01.first;
+        const float v1 = (1.0f - tx) * p10.first + tx * p11.first;
+        out_s = (1.0f - ty) * v0 + ty * v1;
+        const int rm = std::max(0, r0 - 1), rp = std::min(h - 1, r1 + 1);
+        auto pm = at(rm, x0), pp = at(rp, x0);
+        out_gy = (pm.second && pp.second) ? (0.5f * std::fabs(pp.first - pm.first)) : std::fabs(v1 - v0);
+        return true;
+    };
+
+    bool pwm_certified = false;
+    std::vector<float> eta_n_r_c(static_cast<size_t>(n_frames) * static_cast<size_t>(h) * 3u, 0.0f);
+    std::vector<float> sig_n_r_c(static_cast<size_t>(n_frames) * static_cast<size_t>(h) * 3u, 1e-2f);
+    std::vector<uint8_t> has_n_r_c(static_cast<size_t>(n_frames) * static_cast<size_t>(h) * 3u, 0u);
+
+    for (int iter = 0; iter < 2; ++iter) {
+        rebuild_scene_ref();
+        std::fill(eta_n_r_c.begin(), eta_n_r_c.end(), 0.0f);
+        std::fill(has_n_r_c.begin(), has_n_r_c.end(), 0u);
+
+        for (int n = 0; n < n_frames; ++n) {
+            std::vector<float> row_logs[3], row_y[3], row_s[3], row_pv[3];
+            for (int ch = 0; ch < 3; ++ch) {
+                row_logs[ch].reserve(static_cast<size_t>(nc));
+                row_y[ch].reserve(static_cast<size_t>(nc));
+                row_s[ch].reserve(static_cast<size_t>(nc));
+                row_pv[ch].reserve(static_cast<size_t>(nc));
+            }
+            for (int r = 0; r < h; ++r) {
+                const uint8_t* rcfa = cfa6x6[r % 6];
+                for (int ch = 0; ch < 3; ++ch) {
+                    row_logs[ch].clear(); row_y[ch].clear(); row_s[ch].clear(); row_pv[ch].clear();
+                }
+                for (int j = 0; j < nc; ++j) {
+                    const size_t idx = static_cast<size_t>(n) * stride_f + static_cast<size_t>(r) * static_cast<size_t>(nc) + static_cast<size_t>(j);
+                    if (!ok_sub[idx]) continue;
+                    const int c = cols[static_cast<size_t>(j)];
+                    const uint8_t ch = rcfa[c % 6];
+                    if (ch >= 3u) continue;
+                    const float yv = y_sub[idx];
+                    if (yv <= 1e-5f) continue;
+                    float s_ref = 0.0f, s_gy = 0.0f;
+                    if (!sample_scene(ya_sub[idx], xa_sub[idx], ch, s_ref, s_gy)) continue;
+                    if (s_ref < min_sig || s_ref > 0.82f) continue;
+                    const float pix_var = std::max(1e-8f, noise.frame_variance(n, s_ref));
+                    if (s_gy * s_gy > 12.0f * pix_var + 0.0006f * s_ref * s_ref) continue;
+                    row_logs[ch].push_back(std::log(std::clamp(yv / s_ref, 0.5f, 2.0f)));
+                    row_y[ch].push_back(yv);
+                    row_s[ch].push_back(s_ref);
+                    row_pv[ch].push_back(pix_var);
+                }
+                for (int ch = 0; ch < 3; ++ch) {
+                    const size_t ri = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u + static_cast<size_t>(ch);
+                    if (row_logs[ch].size() < 6u) continue;
+                    std::vector<float> ltmp = row_logs[ch];
+                    const float med_l = detail::median(ltmp);
+                    double sum_ws = 0.0, sum_wy = 0.0, sum_var = 0.0;
+                    int inl_cnt = 0;
+                    for (size_t k = 0; k < row_logs[ch].size(); ++k) {
+                        const float tol = std::max(0.06f, 3.5f * std::sqrt(row_pv[ch][k]) / row_s[ch][k]);
+                        if (std::fabs(row_logs[ch][k] - med_l) > tol) continue;
+                        const double wt = double(row_s[ch][k]) / double(row_pv[ch][k]);
+                        sum_wy += wt * double(row_y[ch][k]);
+                        sum_ws += wt * double(row_s[ch][k]);
+                        sum_var += wt * wt * double(row_pv[ch][k]);
+                        ++inl_cnt;
+                    }
+                    if (inl_cnt >= 5 && sum_ws > 1e-8 && sum_wy > 1e-8) {
+                        const double ratio = std::clamp(sum_wy / sum_ws, 0.72, 1.38);
+                        eta_n_r_c[ri] = float(std::log(ratio));
+                        sig_n_r_c[ri] = float(std::sqrt(sum_var) / sum_ws);
+                        has_n_r_c[ri] = 1u;
+                    }
+                }
+            }
+            // Interpolate missing CFA rows (e.g. R absent on odd RGGB rows, B absent on even RGGB rows) along r
+            for (int ch = 0; ch < 3; ++ch) {
+                int last_valid = -1;
+                for (int r = 0; r < h; ++r) {
+                    const size_t ri = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u + static_cast<size_t>(ch);
+                    if (has_n_r_c[ri]) {
+                        if (last_valid < 0) {
+                            for (int rr = 0; rr < r; ++rr) {
+                                const size_t dst_i = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(rr)) * 3u + static_cast<size_t>(ch);
+                                eta_n_r_c[dst_i] = eta_n_r_c[ri];
+                                sig_n_r_c[dst_i] = sig_n_r_c[ri];
+                            }
+                        } else if (r - last_valid > 1) {
+                            const size_t li = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(last_valid)) * 3u + static_cast<size_t>(ch);
+                            for (int rr = last_valid + 1; rr < r; ++rr) {
+                                const float t = float(rr - last_valid) / float(r - last_valid);
+                                const size_t dst_i = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(rr)) * 3u + static_cast<size_t>(ch);
+                                eta_n_r_c[dst_i] = (1.0f - t) * eta_n_r_c[li] + t * eta_n_r_c[ri];
+                                sig_n_r_c[dst_i] = 0.5f * (sig_n_r_c[li] + sig_n_r_c[ri]);
+                            }
+                        }
+                        last_valid = r;
+                    }
+                }
+                if (last_valid >= 0 && last_valid < h - 1) {
+                    const size_t li = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(last_valid)) * 3u + static_cast<size_t>(ch);
+                    for (int rr = last_valid + 1; rr < h; ++rr) {
+                        const size_t dst_i = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(rr)) * 3u + static_cast<size_t>(ch);
+                        eta_n_r_c[dst_i] = eta_n_r_c[li];
+                        sig_n_r_c[dst_i] = sig_n_r_c[li];
+                    }
+                }
+            }
+        }
+
+        // Continuous subpixel cross-frame scene-row zero-sum projection: cancels static horizontal scene features!
+        std::vector<double> scene_eta_sum(static_cast<size_t>(h) * 3u, 0.0);
+        std::vector<double> scene_eta_w(static_cast<size_t>(h) * 3u, 0.0);
+        std::vector<float> med_dy_frame(static_cast<size_t>(n_frames), 0.0f);
+        for (int n = 1; n < n_frames; ++n) {
+            std::vector<float> dys;
+            dys.reserve(256);
+            for (int r = h / 8; r < h - h / 8; r += std::max(1, h / 16)) {
+                for (int j = 0; j < nc; j += std::max(1, nc / 16)) {
+                    const size_t idx = static_cast<size_t>(n) * stride_f + static_cast<size_t>(r) * static_cast<size_t>(nc) + static_cast<size_t>(j);
+                    if (ok_sub[idx]) dys.push_back(float(r) - ya_sub[idx]);
+                }
+            }
+            if (!dys.empty()) med_dy_frame[static_cast<size_t>(n)] = detail::median(dys);
+        }
+        for (int n = 0; n < n_frames; ++n) {
+            for (int r = 0; r < h; ++r) {
+                const float ys = std::clamp(float(r) - med_dy_frame[static_cast<size_t>(n)], 0.0f, float(h - 1));
+                const int s0 = std::clamp(int(std::floor(ys)), 0, h - 1);
+                const int s1 = std::min(h - 1, s0 + 1);
+                const double t = double(ys - float(s0));
+                for (int ch = 0; ch < 3; ++ch) {
+                    const size_t ri = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u + static_cast<size_t>(ch);
+                    const double v = double(eta_n_r_c[ri]);
+                    scene_eta_sum[static_cast<size_t>(s0) * 3u + static_cast<size_t>(ch)] += (1.0 - t) * v;
+                    scene_eta_w[static_cast<size_t>(s0) * 3u + static_cast<size_t>(ch)] += (1.0 - t);
+                    scene_eta_sum[static_cast<size_t>(s1) * 3u + static_cast<size_t>(ch)] += t * v;
+                    scene_eta_w[static_cast<size_t>(s1) * 3u + static_cast<size_t>(ch)] += t;
+                }
+            }
+        }
+        auto eval_scene_eta = [&](float ys, int ch) -> float {
+            ys = std::clamp(ys, 0.0f, float(h - 1));
+            const int s0 = std::clamp(int(std::floor(ys)), 0, h - 1);
+            const int s1 = std::min(h - 1, s0 + 1);
+            const float t = ys - float(s0);
+            const size_t i0 = static_cast<size_t>(s0) * 3u + static_cast<size_t>(ch);
+            const size_t i1 = static_cast<size_t>(s1) * 3u + static_cast<size_t>(ch);
+            const float v0 = (scene_eta_w[i0] > 1e-6) ? float(scene_eta_sum[i0] / scene_eta_w[i0]) : 0.0f;
+            const float v1 = (scene_eta_w[i1] > 1e-6) ? float(scene_eta_sum[i1] / scene_eta_w[i1]) : v0;
+            return (1.0f - t) * v0 + t * v1;
+        };
+
+        auto sg9_eval = [&](const std::vector<float>& vec, int r) -> float {
+            if (r >= 4 && r <= h - 5) {
+                static constexpr float kSg[9] = {
+                    -21.0f / 231.0f, 14.0f / 231.0f, 39.0f / 231.0f, 54.0f / 231.0f, 59.0f / 231.0f,
+                     54.0f / 231.0f, 39.0f / 231.0f, 14.0f / 231.0f, -21.0f / 231.0f
+                };
+                float s = 0.0f;
+                for (int d = -4; d <= 4; ++d) s += kSg[d + 4] * vec[static_cast<size_t>(r + d)];
+                return s;
+            }
+            // Exact boundary quadratic WLS (preserves slope & curvature right up to r=0 and r=h-1!)
+            double m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0, m4 = 0.0;
+            double b0 = 0.0, b1 = 0.0, b2 = 0.0;
+            const int r_lo = std::max(0, r - 6), r_hi = std::min(h - 1, r + 6);
+            for (int rr = r_lo; rr <= r_hi; ++rr) {
+                const double x = double(rr - r);
+                const double w = 1.0 / (1.0 + 0.04 * x * x);
+                const double y = double(vec[static_cast<size_t>(rr)]);
+                const double x2 = x * x;
+                m0 += w; m1 += w * x; m2 += w * x2; m3 += w * x * x2; m4 += w * x2 * x2;
+                b0 += w * y; b1 += w * x * y; b2 += w * x2 * y;
+            }
+            // Cramer's rule for 3x3 symmetric system evaluated at x = 0 (c0)
+            const double a00 = m0, a01 = m1, a02 = m2;
+            const double a11 = m2, a12 = m3, a22 = m4;
+            const double det = a00 * (a11 * a22 - a12 * a12) - a01 * (a01 * a22 - a12 * a02) + a02 * (a01 * a12 - a11 * a02);
+            if (std::fabs(det) <= 1e-12) return vec[static_cast<size_t>(r)];
+            const double num0 = b0 * (a11 * a22 - a12 * a12) - a01 * (b1 * a22 - a12 * b2) + a02 * (b1 * a12 - a11 * b2);
+            return float(num0 / det);
+        };
+
+        std::vector<float> smooth_eta(eta_n_r_c.size(), 0.0f);
+        int active_frame_channels = 0;
+        for (int n = 0; n < n_frames; ++n) {
+            for (int ch = 0; ch < 3; ++ch) {
+                std::vector<float> centered(static_cast<size_t>(h), 0.0f);
+                double mean_f = 0.0;
+                for (int r = 0; r < h; ++r) {
+                    const float ys = float(r) - med_dy_frame[static_cast<size_t>(n)];
+                    const float sc_m = eval_scene_eta(ys, ch);
+                    const size_t ri = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u + static_cast<size_t>(ch);
+                    centered[static_cast<size_t>(r)] = eta_n_r_c[ri] - sc_m;
+                    mean_f += double(centered[static_cast<size_t>(r)]);
+                }
+                mean_f /= double(h);
+                for (int r = 0; r < h; ++r) centered[static_cast<size_t>(r)] -= float(mean_f);
+
+                // Lag-1 and lag-2 autocorrelation on un-smoothed centered[r] cleanly separates bandlimited
+                // rolling-shutter PWM/flicker (rho_1 > 0.50, rho_2 > 0.20) from white row readout noise (rho ~ 0)!
+                double c00 = 0.0, c01 = 0.0, c02 = 0.0;
+                for (int r = 0; r < h; ++r) {
+                    const double v0 = double(centered[static_cast<size_t>(r)]);
+                    c00 += v0 * v0;
+                    if (r + 1 < h) c01 += v0 * double(centered[static_cast<size_t>(r + 1)]);
+                    if (r + 2 < h) c02 += v0 * double(centered[static_cast<size_t>(r + 2)]);
+                }
+                const double rho1 = (c00 > 1e-12) ? (c01 / c00) : 0.0;
+                const double rho2 = (c00 > 1e-12) ? (c02 / c00) : 0.0;
+
+                double dev_sq = 0.0, nse_sq = 0.0;
+                int eval_cnt = 0, flips = 0, prev_sgn = 0;
+                for (int r = 0; r < h; ++r) {
+                    const float sm = sg9_eval(centered, r);
+                    const size_t ri = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u + static_cast<size_t>(ch);
+                    smooth_eta[ri] = sm;
+                    if (has_n_r_c[ri]) {
+                        const double nse = std::max(1.5e-3, double(sig_n_r_c[ri]) * 0.55);
+                        dev_sq += double(sm) * double(sm);
+                        nse_sq += nse * nse;
+                        ++eval_cnt;
+                        const int sgn = (double(sm) > 1.8 * nse) ? 1 : ((double(sm) < -1.8 * nse) ? -1 : 0);
+                        if (sgn != 0 && prev_sgn != 0 && sgn != prev_sgn) ++flips;
+                        if (sgn != 0) prev_sgn = sgn;
+                    }
+                }
+                if (eval_cnt >= 16) {
+                    const double rms_d = std::sqrt(dev_sq / double(eval_cnt));
+                    const double rms_n = std::sqrt(nse_sq / double(eval_cnt));
+                    if (rho1 > 0.50 && rho2 > 0.20 && flips >= 3 && rms_d > 3.5 * rms_n && rms_d > 0.012) {
+                        ++active_frame_channels;
+                    }
+                }
+            }
+        }
+        if (active_frame_channels < std::max(2, n_frames / 2)) {
+            return plan;
+        }
+        pwm_certified = true;
+        for (size_t i = 0; i < cur_inv.size(); ++i) {
+            cur_inv[i] = std::clamp(std::exp(-smooth_eta[i]), 0.72f, 1.38f);
+        }
+    }
+
+    if (!pwm_certified) return plan;
+
+    // Estimate temporally independent scalar row-line readout clamp offset pooled across all columns on row (n, r)
+    rebuild_scene_ref();
+    std::vector<float> row_bias(cur_inv.size(), 0.0f);
+    std::vector<double> scene_bias_sum(static_cast<size_t>(h), 0.0);
+    std::vector<double> scene_bias_w(static_cast<size_t>(h), 0.0);
+    std::vector<float> raw_bias_1d(static_cast<size_t>(n_frames) * static_cast<size_t>(h), 0.0f);
+    std::vector<float> sig_bias_1d(static_cast<size_t>(n_frames) * static_cast<size_t>(h), 1e-2f);
+    std::vector<uint8_t> has_bias_1d(static_cast<size_t>(n_frames) * static_cast<size_t>(h), 0u);
+    std::vector<float> med_dy_f(static_cast<size_t>(n_frames), 0.0f);
+    for (int n = 1; n < n_frames; ++n) {
+        std::vector<float> dys;
+        for (int r = h / 8; r < h - h / 8; r += std::max(1, h / 16))
+            for (int j = 0; j < nc; j += std::max(1, nc / 16)) {
+                const size_t idx = static_cast<size_t>(n) * stride_f + static_cast<size_t>(r) * static_cast<size_t>(nc) + static_cast<size_t>(j);
+                if (ok_sub[idx]) dys.push_back(float(r) - ya_sub[idx]);
+            }
+        if (!dys.empty()) med_dy_f[static_cast<size_t>(n)] = detail::median(dys);
+    }
+    for (int n = 0; n < n_frames; ++n) {
+        for (int r = 0; r < h; ++r) {
+            const uint8_t* rcfa = cfa6x6[r % 6];
+            double sum_wd = 0.0, sum_w = 0.0;
+            int cnt_b = 0;
+            for (int j = 0; j < nc; ++j) {
+                const size_t idx = static_cast<size_t>(n) * stride_f + static_cast<size_t>(r) * static_cast<size_t>(nc) + static_cast<size_t>(j);
+                if (!ok_sub[idx]) continue;
+                const int c = cols[static_cast<size_t>(j)];
+                const uint8_t ch = rcfa[c % 6];
+                if (ch >= 3u) continue;
+                float s_ref = 0.0f, s_gy = 0.0f;
+                if (!sample_scene(ya_sub[idx], xa_sub[idx], ch, s_ref, s_gy)) continue;
+                if (s_ref > 0.82f) continue;
+                const float pix_var = std::max(1e-8f, noise.frame_variance(n, s_ref));
+                if (s_gy * s_gy > 8.0f * pix_var) continue;
+                const size_t ri = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u + static_cast<size_t>(ch);
+                const float v_demod = y_sub[idx] * cur_inv[ri];
+                const double wt = 1.0 / double(pix_var);
+                sum_wd += wt * double(v_demod - s_ref);
+                sum_w += wt;
+                ++cnt_b;
+            }
+            const size_t bi = static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r);
+            if (cnt_b >= 16 && sum_w > 0.0) {
+                const double b_val = sum_wd / sum_w;
+                raw_bias_1d[bi] = float(b_val);
+                sig_bias_1d[bi] = float(1.0 / std::sqrt(sum_w));
+                has_bias_1d[bi] = 1u;
+                const float ys = std::clamp(float(r) - med_dy_f[static_cast<size_t>(n)], 0.0f, float(h - 1));
+                const int s0 = std::clamp(int(std::floor(ys)), 0, h - 1);
+                const int s1 = std::min(h - 1, s0 + 1);
+                const double t = double(ys - float(s0));
+                scene_bias_sum[static_cast<size_t>(s0)] += (1.0 - t) * b_val;
+                scene_bias_w[static_cast<size_t>(s0)] += (1.0 - t);
+                scene_bias_sum[static_cast<size_t>(s1)] += t * b_val;
+                scene_bias_w[static_cast<size_t>(s1)] += t;
+            }
+        }
+    }
+    for (int n = 0; n < n_frames; ++n) {
+        double b_sq = 0.0, n_sq = 0.0;
+        int cnt = 0;
+        for (int r = 0; r < h; ++r) {
+            const size_t bi = static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r);
+            if (!has_bias_1d[bi]) continue;
+            const float ys = std::clamp(float(r) - med_dy_f[static_cast<size_t>(n)], 0.0f, float(h - 1));
+            const int s0 = std::clamp(int(std::floor(ys)), 0, h - 1);
+            const int s1 = std::min(h - 1, s0 + 1);
+            const float t = ys - float(s0);
+            const float sb0 = (scene_bias_w[static_cast<size_t>(s0)] > 1e-6) ? float(scene_bias_sum[static_cast<size_t>(s0)] / scene_bias_w[static_cast<size_t>(s0)]) : 0.0f;
+            const float sb1 = (scene_bias_w[static_cast<size_t>(s1)] > 1e-6) ? float(scene_bias_sum[static_cast<size_t>(s1)] / scene_bias_w[static_cast<size_t>(s1)]) : sb0;
+            const float cb = raw_bias_1d[bi] - ((1.0f - t) * sb0 + t * sb1);
+            raw_bias_1d[bi] = cb;
+            b_sq += double(cb) * double(cb);
+            n_sq += double(sig_bias_1d[bi]) * double(sig_bias_1d[bi]);
+            ++cnt;
+        }
+        const double wiener = (cnt >= 16 && b_sq > 2.2 * n_sq) ? std::clamp(1.0 - (1.2 * n_sq) / b_sq, 0.0, 0.90) : 0.0;
+        if (wiener > 0.0) {
+            for (int r = 0; r < h; ++r) {
+                const size_t bi = static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r);
+                if (!has_bias_1d[bi]) continue;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const size_t ri = bi * 3u + static_cast<size_t>(ch);
+                    row_bias[ri] = float(wiener * double(raw_bias_1d[bi]) / std::max(0.5, double(cur_inv[ri])));
+                }
+            }
+        }
+    }
+
+    plan.active = true;
+    plan.n_frames = n_frames;
+    plan.h = h;
+    plan.inv_gain = std::move(cur_inv);
+    plan.row_bias = std::move(row_bias);
+    return plan;
+}
+
+inline StageStats apply_multiframe_row_pwm_plan_in_place(
+    Frames& raw, const MultiframeRowPwmPlan& plan, const uint8_t cfa6x6[6][6],
     int h, int w, const Noise& noise, const Execution& execution
+) {
+    StageStats out;
+    if (!plan.active) return out;
+    const int n_frames = std::min(static_cast<int>(raw.size()), plan.n_frames);
+    for (int n = 0; n < n_frames; ++n) {
+        const float sat_cut = noise.frame_saturation_levels ? (0.985f * noise.frame_saturation_levels[n]) : 0.985f;
+        std::vector<double> row_sq(static_cast<size_t>(h), 0.0);
+        detail::run(h, execution, [&](int r0, int r1) {
+            for (int r = r0; r < r1; ++r) {
+                float* rptr = raw[static_cast<size_t>(n)].data() + static_cast<size_t>(r) * static_cast<size_t>(w);
+                double lsq = 0.0;
+                const size_t r_base = (static_cast<size_t>(n) * static_cast<size_t>(h) + static_cast<size_t>(r)) * 3u;
+                const float gs[3] = {plan.inv_gain[r_base], plan.inv_gain[r_base + 1u], plan.inv_gain[r_base + 2u]};
+                const float bs[3] = {plan.row_bias[r_base], plan.row_bias[r_base + 1u], plan.row_bias[r_base + 2u]};
+                const uint8_t* rcfa = cfa6x6[r % 6];
+                for (int c = 0; c < w; ++c) {
+                    const float v = rptr[c];
+                    if (v >= sat_cut) continue;
+                    const uint8_t ch = rcfa[c % 6];
+                    if (ch < 3u) {
+                        const float vn = (v - bs[ch]) * gs[ch];
+                        rptr[c] = vn;
+                        lsq += double(vn - v) * double(vn - v);
+                    }
+                }
+                row_sq[static_cast<size_t>(r)] = lsq;
+            }
+        });
+        double f_sq = 0.0;
+        for (double s : row_sq) f_sq += s;
+        out.changed += static_cast<size_t>(h) * static_cast<size_t>(w);
+        out.samples += static_cast<size_t>(h) * static_cast<size_t>(w);
+        out.rms_update = std::max(out.rms_update, std::sqrt(f_sq / std::max<size_t>(1, static_cast<size_t>(h) * static_cast<size_t>(w))));
+    }
+    return out;
+}
+
+inline StageStats demodulate_multiframe_row_pwm_in_place(
+    Frames& raw, const uint8_t cfa6x6[6][6], const Frames& fy, const Frames& fx, const Frames& mw,
+    int h, int w, const Noise& noise, const Execution& execution
+) {
+    const int n_frames = static_cast<int>(raw.size());
+    const int hh = h / 2, wh = w / 2;
+    if (n_frames < 3 || h < 48 || w < 32) return {};
+    auto plan = estimate_multiframe_row_pwm_plan(
+        n_frames, h, w, cfa6x6, noise,
+        [&](int n, int r, int c) noexcept -> float {
+            return raw[static_cast<size_t>(n)][static_cast<size_t>(r) * static_cast<size_t>(w) + static_cast<size_t>(c)];
+        },
+        [&](int n, int r, int c, float& dy1, float& dx1, float& mw_out) noexcept {
+            const float h_hi = float(std::max(0, hh - 1));
+            const float w_hi = float(std::max(0, wh - 1));
+            float yh = std::clamp(0.5f * float(r), 0.0f, h_hi);
+            float xh = std::clamp(0.5f * float(c), 0.0f, w_hi);
+            dy1 = 0.0f;
+            dx1 = 0.0f;
+            const bool has_fy = (!fy.empty() && !fy[static_cast<size_t>(n)].empty());
+            const bool has_fx = (!fx.empty() && !fx[static_cast<size_t>(n)].empty());
+            for (int it = 0; it < 2; ++it) {
+                dy1 = has_fy ? (2.0f * detail::sample(fy[static_cast<size_t>(n)].data(), hh, wh, yh, xh)) : 0.0f;
+                dx1 = has_fx ? (2.0f * detail::sample(fx[static_cast<size_t>(n)].data(), hh, wh, yh, xh)) : 0.0f;
+                yh = std::clamp(0.5f * (float(r) - dy1), 0.0f, h_hi);
+                xh = std::clamp(0.5f * (float(c) - dx1), 0.0f, w_hi);
+            }
+            dy1 = has_fy ? (2.0f * detail::sample(fy[static_cast<size_t>(n)].data(), hh, wh, yh, xh)) : 0.0f;
+            dx1 = has_fx ? (2.0f * detail::sample(fx[static_cast<size_t>(n)].data(), hh, wh, yh, xh)) : 0.0f;
+            mw_out = (!mw.empty() && !mw[static_cast<size_t>(n)].empty())
+                ? detail::sample(mw[static_cast<size_t>(n)].data(), hh, wh, yh, xh) : 1.0f;
+        });
+    return apply_multiframe_row_pwm_plan_in_place(raw, plan, cfa6x6, h, w, noise, execution);
+}
+
+inline StageStats demodulate_rolling_shutter_flicker(
+    Frames& raw, const Frames& g_halfs, const Frames& fy, const Frames& fx, const Frames& mw,
+    int h, int w, const Noise& noise, const Execution& execution,
+    const std::vector<std::array<int, 2>>* crop_shifts_yx
 ) {
     StageStats out;
     const int n_frames = int(raw.size());
     const int hh = h / 2, wh = w / 2;
     if (n_frames < 2 || hh < 48 || wh < 16 || g_halfs.size() < raw.size() || fy.empty() || fx.empty()) return out;
+    const auto* shifts_ptr = crop_shifts_yx ? crop_shifts_yx : execution.crop_shifts_yx;
+    auto shift_hr_at = [&](int n) noexcept -> int {
+        if (shifts_ptr && static_cast<size_t>(n) < shifts_ptr->size()) {
+            return (*shifts_ptr)[static_cast<size_t>(n)][0] / 2;
+        }
+        return 0;
+    };
     const int col_step = std::max(1, wh / 128);
     const float min_sig = std::max(0.015f, 6.0f * std::sqrt(noise.read_variance > 0 ? noise.read_variance : 1e-8f));
+    const float sat0 = noise.frame_saturation_levels ? noise.frame_saturation_levels[0] : 1.0f;
 
+    struct FlickerObs {
+        int r_anc = 0;
+        int hr_n = 0;
+        float log_rat = 0.0f;
+        float var_log = 0.0f;
+    };
+    std::vector<std::vector<FlickerObs>> obs_by_n(static_cast<size_t>(n_frames));
     for (int n = 1; n < n_frames; ++n) {
-        std::vector<float> row_ratio(hh, 1.0f);
-        std::vector<uint8_t> row_ok(hh, 0);
-        std::vector<double> row_sig_est(hh, 0.0);
-        std::vector<float> all_ratios;
-        all_ratios.reserve(hh);
-
+        const float sat_n = noise.frame_saturation_levels ? noise.frame_saturation_levels[static_cast<size_t>(n)] : 1.0f;
+        std::vector<std::vector<FlickerObs>> row_obs(static_cast<size_t>(hh));
         detail::run(hh, execution, [&](int r0, int r1) {
-            std::vector<float> rs;
-            rs.reserve(132);
             for (int r = r0; r < r1; ++r) {
-                rs.clear();
-                double var_acc = 0.0;
-                int v_cnt = 0;
+                auto& dst = row_obs[static_cast<size_t>(r)];
                 for (int c = 2; c < wh - 2; c += col_step) {
                     const std::size_t hi = std::size_t(r) * wh + c;
                     if (!mw.empty() && mw[n][hi] < 0.7f) continue;
                     const float dy = fy[n][hi], dx = fx[n][hi];
-                    if (std::fabs(dy) > 4.0f || std::fabs(dx) > 4.0f) continue;
+                    if (!std::isfinite(dy) || !std::isfinite(dx) || std::fabs(dy) > 6.0f || std::fabs(dx) > 6.0f) continue;
+                    const int hr_n = int(std::lround(float(r) + dy));
+                    if (hr_n < 0 || hr_n >= hh) continue;
                     const float g0 = g_halfs[0][hi];
-                    if (g0 < min_sig || g0 > 0.78f) continue;
+                    if (!std::isfinite(g0) || g0 < min_sig || g0 > 0.78f * sat0) continue;
                     const float gn = detail::sample(g_halfs[n].data(), hh, wh, float(r) + dy, float(c) + dx);
-                    if (!std::isfinite(gn) || gn < min_sig || gn > 0.78f) continue;
-                    rs.push_back(gn / g0);
-                    var_acc += (noise.frame_variance(n, gn) + noise.variance(g0)) / (double)(g0 * g0);
-                    ++v_cnt;
-                }
-                if (rs.size() >= 12) {
-                    row_ratio[r] = detail::median(rs);
-                    row_sig_est[r] = std::sqrt(var_acc / (double)v_cnt) / std::sqrt((double)v_cnt) * 1.2533;
-                    row_ok[r] = 1;
+                    if (!std::isfinite(gn) || gn < min_sig || gn > 0.78f * sat_n) continue;
+                    const float lr = std::log(gn / g0);
+                    const float vl = float(noise.frame_variance(static_cast<size_t>(n), gn) / (double(gn) * double(gn)) +
+                                           noise.variance(g0) / (double(g0) * double(g0)));
+                    dst.push_back(FlickerObs{r, hr_n, lr, vl});
                 }
             }
         });
+        size_t tot = 0;
+        for (const auto& ro : row_obs) tot += ro.size();
+        obs_by_n[static_cast<size_t>(n)].reserve(tot);
+        for (auto& ro : row_obs) {
+            obs_by_n[static_cast<size_t>(n)].insert(obs_by_n[static_cast<size_t>(n)].end(), ro.begin(), ro.end());
+        }
+    }
 
-        for (int r = 0; r < hh; ++r) if (row_ok[r]) all_ratios.push_back(row_ratio[r]);
-        if ((int)all_ratios.size() < hh / 3) continue;
-        const float global_r = detail::median(all_ratios);
-        for (int r = 0; r < hh; ++r) if (!row_ok[r]) row_ratio[r] = (r > 0 ? row_ratio[r - 1] : global_r);
+    std::vector<std::vector<float>> log_gain(static_cast<size_t>(n_frames), std::vector<float>(static_cast<size_t>(hh), 0.0f));
+    std::vector<std::vector<double>> row_sig_all(static_cast<size_t>(n_frames), std::vector<double>(static_cast<size_t>(hh), 1.0));
+    std::vector<std::vector<uint8_t>> row_ok_all(static_cast<size_t>(n_frames), std::vector<uint8_t>(static_cast<size_t>(hh), 0u));
 
-        std::vector<float> smooth_r(hh, global_r);
-        int sign_flips = 0, prev_sgn = 0;
-        double dev_sq = 0.0, noise_sq = 0.0;
-        int eval_cnt = 0;
+    auto smooth_and_center = [&](std::vector<float>& prof, const std::vector<uint8_t>& rok) -> bool {
+        std::vector<float> vals;
+        vals.reserve(static_cast<size_t>(hh));
+        for (int r = 0; r < hh; ++r) if (rok[static_cast<size_t>(r)]) vals.push_back(prof[static_cast<size_t>(r)]);
+        if (static_cast<int>(vals.size()) < hh / 3) {
+            std::fill(prof.begin(), prof.end(), 0.0f);
+            return false;
+        }
+        const float med = detail::median(vals);
+        for (int r = 0; r < hh; ++r) {
+            if (rok[static_cast<size_t>(r)]) prof[static_cast<size_t>(r)] -= med;
+            else prof[static_cast<size_t>(r)] = (r > 0 ? prof[static_cast<size_t>(r - 1)] : 0.0f);
+        }
+        for (int r = hh - 2; r >= 0; --r) {
+            if (!rok[static_cast<size_t>(r)] && rok[static_cast<size_t>(r + 1)]) {
+                prof[static_cast<size_t>(r)] = prof[static_cast<size_t>(r + 1)];
+            }
+        }
+        std::vector<float> sm(static_cast<size_t>(hh), 0.0f);
         for (int r = 0; r < hh; ++r) {
             double s = 0.0; int k = 0;
             for (int d = -4; d <= 4; ++d) {
-                int rr = std::max(0, std::min(hh - 1, r + d));
-                s += row_ratio[rr]; ++k;
+                const int rr = std::clamp(r + d, 0, hh - 1);
+                s += prof[static_cast<size_t>(rr)];
+                ++k;
             }
-            smooth_r[r] = float(s / k);
-            const double dev = double(smooth_r[r] - global_r);
-            const double nse = std::max(1e-4, row_sig_est[r]);
-            if (row_ok[r]) {
-                dev_sq += dev * dev;
-                noise_sq += nse * nse;
-                ++eval_cnt;
-                int sgn = (dev > 1.5 * nse) ? 1 : ((dev < -1.5 * nse) ? -1 : 0);
-                if (sgn != 0 && prev_sgn != 0 && sgn != prev_sgn) ++sign_flips;
-                if (sgn != 0) prev_sgn = sgn;
+            sm[static_cast<size_t>(r)] = float(s / double(k));
+        }
+        prof.swap(sm);
+        return true;
+    };
+
+    int min_shr = 0, max_shr = hh - 1;
+    for (int n = 0; n < n_frames; ++n) {
+        const int sh = shift_hr_at(n);
+        min_shr = std::min(min_shr, sh);
+        max_shr = std::max(max_shr, (hh - 1) + sh);
+    }
+
+    for (int iter = 0; iter < 2; ++iter) {
+        std::vector<std::vector<float>> next_lg(static_cast<size_t>(n_frames), std::vector<float>(static_cast<size_t>(hh), 0.0f));
+        for (int n = 1; n < n_frames; ++n) {
+            std::vector<std::vector<float>> bins(static_cast<size_t>(hh));
+            std::vector<double> var_sum(static_cast<size_t>(hh), 0.0);
+            for (const auto& ob : obs_by_n[static_cast<size_t>(n)]) {
+                bins[static_cast<size_t>(ob.hr_n)].push_back(ob.log_rat + log_gain[0][static_cast<size_t>(ob.r_anc)]);
+                var_sum[static_cast<size_t>(ob.hr_n)] += ob.var_log;
+            }
+            auto& rok = row_ok_all[static_cast<size_t>(n)];
+            auto& rsig = row_sig_all[static_cast<size_t>(n)];
+            std::fill(rok.begin(), rok.end(), 0u);
+            for (int r = 0; r < hh; ++r) {
+                auto& b = bins[static_cast<size_t>(r)];
+                if (b.size() >= 12u) {
+                    next_lg[static_cast<size_t>(n)][static_cast<size_t>(r)] = detail::median(b);
+                    rsig[static_cast<size_t>(r)] = std::sqrt(var_sum[static_cast<size_t>(r)] / double(b.size())) /
+                                                   std::sqrt(double(b.size())) * 1.2533;
+                    rok[static_cast<size_t>(r)] = 1u;
+                }
+            }
+            (void)smooth_and_center(next_lg[static_cast<size_t>(n)], rok);
+        }
+        {
+            std::vector<std::vector<float>> bins0(static_cast<size_t>(hh));
+            std::vector<double> var_sum0(static_cast<size_t>(hh), 0.0);
+            for (int n = 1; n < n_frames; ++n) {
+                for (const auto& ob : obs_by_n[static_cast<size_t>(n)]) {
+                    bins0[static_cast<size_t>(ob.r_anc)].push_back(
+                        next_lg[static_cast<size_t>(n)][static_cast<size_t>(ob.hr_n)] - ob.log_rat);
+                    var_sum0[static_cast<size_t>(ob.r_anc)] += ob.var_log;
+                }
+            }
+            auto& rok0 = row_ok_all[0];
+            auto& rsig0 = row_sig_all[0];
+            std::fill(rok0.begin(), rok0.end(), 0u);
+            for (int r = 0; r < hh; ++r) {
+                auto& b = bins0[static_cast<size_t>(r)];
+                if (b.size() >= 12u) {
+                    next_lg[0][static_cast<size_t>(r)] = detail::median(b);
+                    rsig0[static_cast<size_t>(r)] = std::sqrt(var_sum0[static_cast<size_t>(r)] / double(b.size())) /
+                                                    std::sqrt(double(b.size())) * 1.2533;
+                    rok0[static_cast<size_t>(r)] = 1u;
+                }
+            }
+            (void)smooth_and_center(next_lg[0], rok0);
+        }
+        // Zero-mean cross-frame gauge binned by physical sensor readout half-row
+        for (int shr = min_shr; shr <= max_shr; ++shr) {
+            double s = 0.0;
+            int cnt = 0;
+            for (int n = 0; n < n_frames; ++n) {
+                const int br = shr - shift_hr_at(n);
+                if (br >= 0 && br < hh && row_ok_all[static_cast<size_t>(n)][static_cast<size_t>(br)]) {
+                    s += next_lg[static_cast<size_t>(n)][static_cast<size_t>(br)];
+                    ++cnt;
+                }
+            }
+            const float mean_lg = (cnt >= 2) ? float(s / double(cnt)) : 0.0f;
+            for (int n = 0; n < n_frames; ++n) {
+                const int br = shr - shift_hr_at(n);
+                if (br >= 0 && br < hh) {
+                    if (cnt >= 2) next_lg[static_cast<size_t>(n)][static_cast<size_t>(br)] -= mean_lg;
+                    else next_lg[static_cast<size_t>(n)][static_cast<size_t>(br)] = 0.0f;
+                }
             }
         }
-        if (eval_cnt < 16) continue;
-        const double rms_dev = std::sqrt(dev_sq / eval_cnt);
-        const double rms_nse = std::sqrt(noise_sq / eval_cnt);
-        if (sign_flips < 5 || rms_dev < 2.5 * rms_nse) continue;
+        log_gain.swap(next_lg);
+    }
 
+    std::vector<uint8_t> frame_pass(static_cast<size_t>(n_frames), 0u);
+    int pass_cnt = 0;
+    const double gauge_scale = std::sqrt(double(n_frames - 1) / double(n_frames));
+    for (int n = 0; n < n_frames; ++n) {
+        int sign_flips = 0, prev_sgn = 0, eval_cnt = 0;
+        double dev_sq = 0.0, noise_sq = 0.0;
+        for (int r = 0; r < hh; ++r) {
+            if (!row_ok_all[static_cast<size_t>(n)][static_cast<size_t>(r)]) continue;
+            const double dev = double(log_gain[static_cast<size_t>(n)][static_cast<size_t>(r)]);
+            const double nse = std::max(1e-4, row_sig_all[static_cast<size_t>(n)][static_cast<size_t>(r)] * gauge_scale);
+            dev_sq += dev * dev;
+            noise_sq += nse * nse;
+            ++eval_cnt;
+            const int sgn = (dev > 1.5 * nse) ? 1 : ((dev < -1.5 * nse) ? -1 : 0);
+            if (sgn != 0 && prev_sgn != 0 && sgn != prev_sgn) ++sign_flips;
+            if (sgn != 0) prev_sgn = sgn;
+        }
+        if (eval_cnt < 16) continue;
+        const double rms_dev = std::sqrt(dev_sq / double(eval_cnt));
+        const double rms_nse = std::sqrt(noise_sq / double(eval_cnt));
+        if (sign_flips >= 5 && rms_dev >= 2.5 * rms_nse) {
+            frame_pass[static_cast<size_t>(n)] = 1u;
+            ++pass_cnt;
+        }
+    }
+    if (pass_cnt < 2) return out;
+
+    for (int n = 0; n < n_frames; ++n) {
+        if (!frame_pass[static_cast<size_t>(n)]) continue;
+        const float sat_n = noise.frame_saturation_levels ? noise.frame_saturation_levels[static_cast<size_t>(n)] : 1.0f;
+        const float sat_preserve = 0.999f * sat_n;
         double frame_rms = 0.0;
-        std::vector<double> r_rms(hh, 0.0), row_upd_sq(hh, 0.0);
+        std::vector<std::size_t> row_chg(static_cast<size_t>(hh), 0u);
+        std::vector<double> row_upd_sq(static_cast<size_t>(hh), 0.0);
         detail::run(hh, execution, [&](int r0, int r1) {
             for (int hr = r0; hr < r1; ++hr) {
-                const float g_corr = std::max(0.80f, std::min(1.25f, global_r / std::max(1e-4f, smooth_r[hr])));
+                const float g_corr = std::clamp(std::exp(-log_gain[static_cast<size_t>(n)][static_cast<size_t>(hr)]), 0.80f, 1.25f);
                 if (std::fabs(g_corr - 1.0f) < 1e-5f) continue;
                 double local_sq = 0.0;
+                std::size_t local_chg = 0;
                 for (int sub = 0; sub < 2; ++sub) {
                     const int r = 2 * hr + sub;
                     if (r >= h) continue;
                     float* rp = raw[n].data() + std::size_t(r) * w;
                     for (int c = 0; c < w; ++c) {
                         const float v = rp[c];
+                        if (!(v < sat_preserve)) continue;
                         const float v_new = v * g_corr;
                         rp[c] = v_new;
                         local_sq += double(v_new - v) * double(v_new - v);
+                        ++local_chg;
                     }
                 }
-                row_upd_sq[hr] = local_sq;
-                r_rms[hr] = double(g_corr - 1.0f) * double(g_corr - 1.0f);
+                row_upd_sq[static_cast<size_t>(hr)] = local_sq;
+                row_chg[static_cast<size_t>(hr)] = local_chg;
             }
         });
-        for (int hr = 0; hr < hh; ++hr) frame_rms += row_upd_sq[hr];
+        for (int hr = 0; hr < hh; ++hr) {
+            frame_rms += row_upd_sq[static_cast<size_t>(hr)];
+            out.changed += row_chg[static_cast<size_t>(hr)];
+        }
         out.samples += std::size_t(h) * w;
-        for (int hr = 0; hr < hh; ++hr) if (r_rms[hr] > 0.0) out.changed += std::size_t(w) * 2;
         out.rms_update = std::max(out.rms_update, std::sqrt(frame_rms / std::max<std::size_t>(1, std::size_t(h) * w)));
     }
     return out;
@@ -2264,17 +3296,49 @@ inline StageStats demodulate_rolling_shutter_flicker(
 inline StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int h, int w,
                                                      const uint8_t* cfa, const Frames& fy,
                                                      const Frames& fx, const Frames& mw,
-                                                     const Noise& noise, const Execution& execution) {
+                                                     const Noise& noise, const Execution& execution,
+                                                     const std::vector<std::array<int, 2>>* crop_shifts_yx) {
     detail::validate(raw, h, w, cfa, fy, fx, mw);
     if (!cfa) throw std::invalid_argument("CFA required");
     StageStats out;
     const int n_frames = int(raw.size());
     if (n_frames < 10 || fy.empty() || fx.empty() || h < 16 || w < 16) return out;
+    const auto* shifts_ptr = crop_shifts_yx ? crop_shifts_yx : execution.crop_shifts_yx;
+    auto shift_yx_at = [&](int n) noexcept -> std::array<int, 2> {
+        if (shifts_ptr && static_cast<size_t>(n) < shifts_ptr->size()) {
+            return (*shifts_ptr)[static_cast<size_t>(n)];
+        }
+        return {0, 0};
+    };
     float dither = 0.0f;
     for (int n = 1; n < n_frames; ++n) {
+        const auto sh_n = shift_yx_at(n);
+        const bool shifted_n = (sh_n[0] != 0 || sh_n[1] != 0);
+        const float sh_y = static_cast<float>(sh_n[0]), sh_x = static_cast<float>(sh_n[1]);
         const std::size_t step = std::max<std::size_t>(1, fy[n].size() / 4096);
-        for (std::size_t i = 0; i < fy[n].size(); i += step)
-            dither = std::max(dither, 2.0f * std::hypot(fy[n][i], fx[n][i]));
+        const int hh_d = h / 2, wh_d = w / 2;
+        auto box4_same_ff = [&](int r_even, int c_even) noexcept -> float {
+            float s = 0.0f;
+            for (int dr = -2; dr <= 4; dr += 2) {
+                const std::size_t ro = static_cast<std::size_t>(r_even + dr) * static_cast<std::size_t>(w);
+                for (int dc = -2; dc <= 4; dc += 2) s += raw[0][ro + static_cast<std::size_t>(c_even + dc)];
+            }
+            return 0.0625f * s;
+        };
+        for (std::size_t i = 0; i < fy[n].size(); i += step) {
+            if (!mw.empty() && mw[n][i] < 0.35f) continue;
+            if (shifted_n && wh_d >= 12 && hh_d >= 12) {
+                const int rh = static_cast<int>(i / static_cast<std::size_t>(wh_d));
+                const int ch_x = static_cast<int>(i % static_cast<std::size_t>(wh_d));
+                if (rh < 4 || rh >= hh_d - 5 || ch_x < 4 || ch_x >= wh_d - 5) continue;
+                const int r0 = 2 * rh, c0 = 2 * ch_x;
+                const float v0 = box4_same_ff(r0, c0);
+                const float gy = box4_same_ff(r0 + 4, c0) - box4_same_ff(r0 - 4, c0);
+                const float gx = box4_same_ff(r0, c0 + 4) - box4_same_ff(r0, c0 - 4);
+                if (!(gx * gx + gy * gy > 2.5f * noise.variance(std::max(0.0f, v0)))) continue;
+            }
+            dither = std::max(dither, std::hypot(2.0f * fy[n][i] + sh_y, 2.0f * fx[n][i] + sh_x));
+        }
     }
     if (dither < 12.0f) return out;
 
@@ -2302,13 +3366,19 @@ inline StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int h, int w,
                     for (int n = 0; n < n_frames; ++n) {
                         const float wm = mw.empty() ? 1.0f : mw[n][hi];
                         if (wm < 0.35f) continue;
-                        const int sr = std::max(0, std::min(hh - 1, int(std::lround(yr + fy[n][hi]))));
-                        const int sc = std::max(0, std::min(wh - 1, int(std::lround(xc + fx[n][hi]))));
-                        const float g_prior = dust_prior_half.empty() ? 1.0f : std::max(0.55f, dust_prior_half[std::size_t(sr) * wh + sc]);
+                        const int br = int(std::lround(yr + fy[n][hi]));
+                        const int bc = int(std::lround(xc + fx[n][hi]));
+                        if (br < 0 || br >= hh || bc < 0 || bc >= wh) continue;
+                        const auto sh_n = shift_yx_at(n);
+                        const int sr_h = br + sh_n[0] / 2;
+                        const int sc_h = bc + sh_n[1] / 2;
+                        const float g_prior = (!dust_prior_half.empty() && sr_h >= 0 && sr_h < hh && sc_h >= 0 && sc_h < wh)
+                            ? std::max(0.55f, dust_prior_half[std::size_t(sr_h) * wh + sc_h])
+                            : 1.0f;
                         for (int dy = 0; dy < 2; ++dy) {
-                            const int rr = 2 * sr + dy;
+                            const int rr = 2 * br + dy;
                             for (int dx = 0; dx < 2; ++dx) {
-                                const int cc = 2 * sc + dx;
+                                const int cc = 2 * bc + dx;
                                 const uint8_t ch = cfa[(rr % 6) * 6 + (cc % 6)];
                                 const float v = raw[n][std::size_t(rr) * w + cc];
                                 if (!std::isfinite(v) || v <= 0.002f || v >= 0.90f) continue;
@@ -2425,12 +3495,16 @@ inline StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int h, int w,
                     double w_min_y = 1e9, w_max_y = -1e9, w_min_x = 1e9, w_max_x = -1e9;
                     q_list.clear();
                     for (int n = 0; n < n_frames; ++n) {
-                        float wy = static_cast<float>(yr), wx = static_cast<float>(xc);
+                        const auto sh_n = shift_yx_at(n);
+                        const int br = yr - sh_n[0] / 2;
+                        const int bc = xc - sh_n[1] / 2;
+                        if (br < 0 || br >= hh || bc < 0 || bc >= wh) continue;
+                        float wy = static_cast<float>(br), wx = static_cast<float>(bc);
                         for (int it = 0; it < 2; ++it) {
                             const float dy = detail::sample(fy[n].data(), hh, wh, wy, wx);
                             const float dx = detail::sample(fx[n].data(), hh, wh, wy, wx);
-                            wy = static_cast<float>(yr) - dy;
-                            wx = static_cast<float>(xc) - dx;
+                            wy = static_cast<float>(br) - dy;
+                            wx = static_cast<float>(bc) - dx;
                         }
                         if (!detail::inside(wy, wx, hh, wh)) continue;
                         const float wm = mw.empty() ? 1.0f : detail::sample(mw[n].data(), hh, wh, wy, wx);
@@ -2440,12 +3514,12 @@ inline StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int h, int w,
                         w_min_y = std::min(w_min_y, double(wy)); w_max_y = std::max(w_max_y, double(wy));
                         w_min_x = std::min(w_min_x, double(wx)); w_max_x = std::max(w_max_x, double(wx));
                         for (int dy = 0; dy < 2; ++dy) {
-                            const int sr = 2 * yr + dy;
-                            const int rmod = sr % 6;
+                            const int rr = 2 * br + dy;
+                            const int rmod = rr % 6;
                             for (int dx = 0; dx < 2; ++dx) {
-                                const int sc = 2 * xc + dx;
-                                const uint8_t ch = cfa[rmod * 6 + (sc % 6)];
-                                const float yv = raw[n][std::size_t(sr) * w + sc];
+                                const int cc = 2 * bc + dx;
+                                const uint8_t ch = cfa[rmod * 6 + (cc % 6)];
+                                const float yv = raw[n][std::size_t(rr) * w + cc];
                                 if (!std::isfinite(yv) || yv < min_sig || yv >= 0.88f) continue;
                                 const float rv_scene = detail::sample(ref_sum[ch].data(), hh, wh, wy, wx);
                                 if (rv_scene < min_sig || rv_scene >= 0.88f) continue;
@@ -2489,22 +3563,26 @@ inline StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int h, int w,
         q_list.reserve(std::size_t(n_frames));
         for (int sr = r0; sr < r1; ++sr) {
             const int rmod = sr % 6;
-            const float sr_h = 0.5f * (float(sr) - 0.5f);
             for (int sc = 0; sc < w; ++sc) {
-                const float sc_h = 0.5f * (float(sc) - 0.5f);
                 const uint8_t ch = cfa[rmod * 6 + (sc % 6)];
                 double w_sum = 0.0, q_sum = 0.0;
                 double w_min_y = 1e9, w_max_y = -1e9, w_min_x = 1e9, w_max_x = -1e9;
                 q_list.clear();
                 for (int n = 0; n < n_frames; ++n) {
-                    const float yv = raw[n][std::size_t(sr) * w + sc];
+                    const auto sh_n = shift_yx_at(n);
+                    const int rn = sr - sh_n[0];
+                    const int cn = sc - sh_n[1];
+                    if (rn < 0 || rn >= h || cn < 0 || cn >= w) continue;
+                    const float yv = raw[n][std::size_t(rn) * w + cn];
                     if (!std::isfinite(yv) || yv < min_sig || yv >= 0.88f) continue;
-                    float wy = sr_h, wx = sc_h;
+                    const float rn_h = 0.5f * (float(rn) - 0.5f);
+                    const float cn_h = 0.5f * (float(cn) - 0.5f);
+                    float wy = rn_h, wx = cn_h;
                     for (int it = 0; it < 2; ++it) {
                         const float dy = detail::sample(fy[n].data(), hh, wh, wy, wx);
                         const float dx = detail::sample(fx[n].data(), hh, wh, wy, wx);
-                        wy = sr_h - dy;
-                        wx = sc_h - dx;
+                        wy = rn_h - dy;
+                        wx = cn_h - dx;
                     }
                     if (!detail::inside(wy, wx, hh, wh)) continue;
                     const float wm = mw.empty() ? 1.0f : detail::sample(mw[n].data(), hh, wh, wy, wx);
@@ -2614,19 +3692,24 @@ inline StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int h, int w,
 
     std::vector<StageStats> row_stats(h);
     detail::run(h, execution, [&](int r0, int r1) {
-        for (int sr = r0; sr < r1; ++sr) {
+        for (int rn = r0; rn < r1; ++rn) {
             double r_before = 0.0, r_after = 0.0, r_rms = 0.0;
             std::size_t r_samp = 0, r_chg = 0;
-            for (int sc = 0; sc < w; ++sc) {
-                const std::size_t idx = std::size_t(sr) * w + sc;
-                const float gf = flat_gain[idx];
-                if (std::fabs(gf - 1.0f) <= 3e-4f) continue;
-                const float inv_gf = 1.0f / gf;
-                for (int n = 0; n < n_frames; ++n) {
-                    const float v = raw[n][idx];
+            for (int n = 0; n < n_frames; ++n) {
+                const auto sh_n = shift_yx_at(n);
+                const int sr = rn + sh_n[0];
+                if (sr < 0 || sr >= h) continue;
+                float* raw_row = raw[n].data() + std::size_t(rn) * w;
+                const float* fg_row = flat_gain.data() + std::size_t(sr) * w;
+                for (int cn = 0; cn < w; ++cn) {
+                    const int sc = cn + sh_n[1];
+                    if (sc < 0 || sc >= w) continue;
+                    const float gf = fg_row[sc];
+                    if (std::fabs(gf - 1.0f) <= 3e-4f) continue;
+                    const float v = raw_row[cn];
                     if (!std::isfinite(v) || v <= 0.002f || v >= 0.96f) continue;
-                    const float vn = v * inv_gf;
-                    raw[n][idx] = vn;
+                    const float vn = v / gf;
+                    raw_row[cn] = vn;
                     r_before += double(v) * v;
                     r_after += double(vn) * vn;
                     r_rms += double(vn - v) * double(vn - v);
@@ -2634,11 +3717,11 @@ inline StageStats silicon_flatfield_dust_prnu_cleanup(Frames& raw, int h, int w,
                     ++r_chg;
                 }
             }
-            row_stats[sr].before = r_before;
-            row_stats[sr].after = r_after;
-            row_stats[sr].rms_update = r_rms;
-            row_stats[sr].samples = r_samp;
-            row_stats[sr].changed = r_chg;
+            row_stats[rn].before = r_before;
+            row_stats[rn].after = r_after;
+            row_stats[rn].rms_update = r_rms;
+            row_stats[rn].samples = r_samp;
+            row_stats[rn].changed = r_chg;
         }
     });
     for (const auto& s : row_stats) detail::add_stats(out, s);
@@ -4558,7 +5641,10 @@ struct UnifiedGlsOptions {
     float wb_b = 1.0f;
     float sat0 = 1.0e6f;
     int origin_y = 0;
+    int origin_x = 0;
     int full_h = 0;
+    int full_w = 0;
+    bool retain_tile_stats = false;
 };
 
 struct OpticalZone3Ch {
@@ -4579,6 +5665,7 @@ struct TerminalDeconvOptions {
     bool is_astro = false;
     bool includes_pix_ap = false;
     float m5a_gamma = 1.0f;
+    float m5a_alpha = 0.0f;
     float photo_shelf_k = 0.0f;
     float n_eff_burst = 1.0f; // Effective burst support (default 1.0 = single-frame => 0 extra multi-frame shelf)
     float wb_r = 1.0f;
@@ -4588,6 +5675,7 @@ struct TerminalDeconvOptions {
     const float* n_eff_half = nullptr;
     const float* phi_half = nullptr;
     int focus_h = 0, focus_w = 0;
+    int full_h = 0, origin_y = 0;
     std::array<float, 4> dir_ident_gate{1.0f, 1.0f, 1.0f, 1.0f};
     const uint8_t* nlens_tile_mask = nullptr;
     const std::vector<OpticalZone3Ch>* fallback_zones = nullptr;
@@ -4721,8 +5809,10 @@ inline double eval_forward_gls_chi2(
     const int hh = h / 2, wh = w / 2;
     const int stride = std::max(1, execution.diagnostic_stride);
     const int eff_fh = (opts.full_h > 0) ? opts.full_h : h;
-    const float cy_opt = 0.5f * float(eff_fh) - float(opts.origin_y), cx_opt = 0.5f * w;
-    const float inv_ropt = 1.0f / std::max(1.0f, std::max(0.5f * float(eff_fh), cx_opt));
+    const int eff_fw = (opts.full_w > 0) ? opts.full_w : w;
+    const float cy_opt = 0.5f * float(eff_fh) - float(opts.origin_y);
+    const float cx_opt = 0.5f * float(eff_fw) - float(opts.origin_x);
+    const float inv_ropt = 1.0f / std::max(1.0f, 0.5f * float(std::max(eff_fh, eff_fw)));
 
     std::vector<double> row_sum(raw.size() * h, 0.0);
     std::vector<std::size_t> row_cnt(row_sum.size(), 0);
@@ -4768,7 +5858,7 @@ inline double eval_forward_gls_chi2(
                     rx -= lca * dxc + (ch == 0 ? ois_r[1] : ois_b[1]);
                 }
 
-                float proj = 0.0f;
+                float proj = 0.0f, p_min = 1e30f, p_max = -1e30f;
                 if (scale == 2) {
                     const float y2 = 2.0f * ry, x2 = 2.0f * rx;
                     int fr0 = 0, fc0 = 0;
@@ -4781,8 +5871,12 @@ inline double eval_forward_gls_chi2(
                         const float* rr = rgb + std::size_t(fr) * w_out * 3 + ch;
                         float row_acc = 0.0f;
                         for (int dc = 0; dc < 6; ++dc) {
+                            if (kx[dc] <= 0.0f) continue;
                             const int fc = std::clamp(fc0 + dc, 0, w_out - 1);
-                            row_acc += kx[dc] * rr[std::size_t(fc) * 3];
+                            const float sv = rr[std::size_t(fc) * 3];
+                            p_min = std::min(p_min, sv);
+                            p_max = std::max(p_max, sv);
+                            row_acc += kx[dc] * sv;
                         }
                         proj += ky[dr] * row_acc;
                     }
@@ -4794,14 +5888,26 @@ inline double eval_forward_gls_chi2(
                     const float ty = yc - float(ir0), tx = xc - float(ic0);
                     const float* rp0 = rgb + std::size_t(ir0) * w_out * 3 + ch;
                     const float* rp1 = rgb + std::size_t(ir1) * w_out * 3 + ch;
-                    proj = (1.0f - ty) * ((1.0f - tx) * rp0[std::size_t(ic0) * 3] + tx * rp0[std::size_t(ic1) * 3]) +
-                           ty * ((1.0f - tx) * rp1[std::size_t(ic0) * 3] + tx * rp1[std::size_t(ic1) * 3]);
+                    const float s00 = rp0[std::size_t(ic0) * 3], s01 = rp0[std::size_t(ic1) * 3];
+                    const float s10 = rp1[std::size_t(ic0) * 3], s11 = rp1[std::size_t(ic1) * 3];
+                    p_min = std::min(std::min(s00, s01), std::min(s10, s11));
+                    p_max = std::max(std::max(s00, s01), std::max(s10, s11));
+                    proj = (1.0f - ty) * ((1.0f - tx) * s00 + tx * s01) +
+                           ty * ((1.0f - tx) * s10 + tx * s11);
                 }
 
-                const double residual = double(v) - double(proj);
+                const float raw_res = v - proj;
                 const float p_pos = std::max(0.0f, proj);
                 const float fvar = std::max(1e-12f, rv_n + p_pos * (sh_n + noise.quad * p_pos));
-                r_s += residual * residual * double(weight) / double(fvar);
+                float w_rob = 1.0f;
+                if (n > 0) {
+                    const float cr2 = (scale == 1) ? 9.0f : 64.0f;
+                    const float st_tol = 0.35f * std::max(0.0f, p_max - p_min);
+                    const float zr = (raw_res * raw_res) / (cr2 * fvar + st_tol * st_tol);
+                    w_rob = 1.0f / (1.0f + zr * zr);
+                }
+                const double residual = double(raw_res);
+                r_s += residual * residual * double(weight * w_rob) / double(fvar);
                 ++r_c;
             }
             row_sum[row] = r_s;
@@ -4834,9 +5940,9 @@ inline StageStats unified_forward_gls(
     const int h_out = scale * h, w_out = scale * w;
     const int hh = h / 2, wh = w / 2;
     const int tile = execution.tile > 0 ? std::max(16, std::min(128, execution.tile))
-        : std::min(96, std::max(16, std::min(h_out, w_out) / 2));
+        : std::min(64, std::max(16, std::min(h_out, w_out) / 2));
     const int nr = (h_out + tile - 1) / tile, nc = (w_out + tile - 1) / tile;
-    const int iterations = std::max(0, std::min(2, opts.iterations));
+    const int iterations = std::max(0, std::min(8, opts.iterations));
 
     std::vector<std::array<float, 4>> bounds(raw.size(), {0, 0, 0, 0});
     if (!fy.empty()) {
@@ -4913,615 +6019,814 @@ inline StageStats unified_forward_gls(
     out.worker_seconds[1] = std::chrono::duration<double>(update_start - before_start).count();
 
     const int eff_fh = (opts.full_h > 0) ? opts.full_h : h;
-    const float cy_opt = 0.5f * float(eff_fh) - float(opts.origin_y), cx_opt = 0.5f * w;
-    const float inv_ropt = 1.0f / std::max(1.0f, std::max(0.5f * float(eff_fh), cx_opt));
-    const float dof_factor = (raw.size() >= 2) ? (float(raw.size() - 1) / float(raw.size())) : 0.35f;
-    const float tau_morozov = dof_factor * opts.morozov_target;
+    const int eff_fw = (opts.full_w > 0) ? opts.full_w : w;
+    const float cy_opt = 0.5f * float(eff_fh) - float(opts.origin_y);
+    const float cx_opt = 0.5f * float(eff_fw) - float(opts.origin_x);
+    const float inv_ropt = 1.0f / std::max(1.0f, 0.5f * float(std::max(eff_fh, eff_fw)));
 
     std::vector<StageStats> stats(std::size_t(nr) * nc);
-    std::vector<double> tile_owned_chi2(iterations > 0 ? std::size_t(nr) * nc : 0, 0.0);
-    std::vector<std::size_t> tile_owned_cnt(iterations > 0 ? std::size_t(nr) * nc : 0, 0);
     int actual_iters = 0;
 
     if (iterations > 0) {
-        const std::size_t row_tile_floats = std::size_t(tile) * w_out * 3;
-        const int max_batch_by_mem = (row_tile_floats > 0)
-            ? std::max(1, int(std::min<std::size_t>(std::size_t(nr), (16ULL << 20) / (row_tile_floats * sizeof(float)))))
-            : nr;
-        const int batch_rows = std::max(1, std::min(nr, std::max(max_batch_by_mem, (nc >= 16) ? 1 : (16 + nc - 1) / nc)));
-        const int batch_rows_cap = std::min(nr, batch_rows);
-        const std::size_t ring_floats = std::size_t(batch_rows_cap) * row_tile_floats;
-        std::vector<float> ring_buf[2];
-        ring_buf[0].resize(ring_floats);
-        ring_buf[1].resize(ring_floats);
-        const int n_batches = (nr + batch_rows_cap - 1) / batch_rows_cap;
+        const int N = int(raw.size());
+        const int max_rows_gm = std::max(tile, int((256ULL << 20) / std::size_t(std::max(1, w_out * 24))));
+        const int nr_band_cap = std::max(1, std::min({nr, (w_out <= 4096 ? 64 : 8), max_rows_gm / tile}));
+        const int max_band_h = std::min(h_out, nr_band_cap * tile);
+        const int max_rgb_in_h = std::min(h_out, max_band_h + 12);
+        const int n_batches = (nr + nr_band_cap - 1) / nr_band_cap;
+        const std::size_t row_floats = std::size_t(w_out) * 3;
 
-        auto commit_batch = [&](int b, const std::vector<uint8_t>& tile_updated) {
-            const int tr_b0 = b * batch_rows_cap;
-            const int tr_b1 = std::min(nr, tr_b0 + batch_rows_cap);
-            const float* src_ring = ring_buf[b & 1].data();
-            const int b_tiles = (tr_b1 - tr_b0) * nc;
-            detail::run(b_tiles, execution, [&](int f, int l) {
-                for (int bi = f; bi < l; ++bi) {
+        float min_rv = noise.read_variance;
+        if (noise.frame_read_variances) {
+            for (int n = 0; n < N; ++n) min_rv = std::min(min_rv, noise.frame_read_variances[n]);
+        }
+        const float v_scale = std::max(1e-12f, min_rv + 0.02f * noise.shot);
+        uint32_t q_div = 1u;
+        while (q_div * 16u < uint32_t(std::max(1, N))) q_div <<= 1;
+        const float q_scale = 1.0f / float(q_div);
+
+        const float k_pi_g_base = (scale == 1) ? 0.12f : 0.10f;
+        const float k_pi_c_coarse_base = (scale == 1) ? 0.08f : 0.03f;
+        const float k_pi_c_base = (scale == 1) ? 0.45f : 0.20f;
+        int m_prop = 0;
+        for (int n = 0; n < N; ++n) if ((((n + 1) >> 1) & 1) == 0) ++m_prop;
+        const float prop_ratio = (N >= 2) ? (float(m_prop) / float(N)) : 1.0f;
+        const float n_eff_mod = (N >= 2) ? detail::clamp01((float(N) - 1.0f) / 1.5f) : 0.0f;
+        const float dof_factor = (N >= 2) ? (float(N - 1) / float(N)) : 0.35f;
+        const float tau_morozov = dof_factor * opts.morozov_target;
+        const float k_gls = heraw_m5a::kM5aGlsGateK * ((opts.morozov_target > 1.5f) ? std::sqrt(opts.morozov_target) : 1.0f);
+        const float t_shared = heraw_m5a::kM5aSharedVarRatio;
+        float sat0_eff = opts.sat0;
+        if (noise.frame_saturation_levels && std::isfinite(noise.frame_saturation_levels[0]) && noise.frame_saturation_levels[0] > 0.0f) {
+            sat0_eff = std::min(sat0_eff, noise.frame_saturation_levels[0]);
+        }
+
+        std::vector<float> rgb_band_in(std::size_t(max_rgb_in_h) * row_floats, 0.0f);
+        std::vector<float> cand_delta(std::size_t(max_band_h) * row_floats, 0.0f);
+        std::vector<float> rgb_band_out(std::size_t(max_band_h) * row_floats, 0.0f);
+        std::vector<int32_t> gm_i32(std::size_t(max_band_h) * w_out * 6, 0);
+        std::vector<uint32_t> band_tstats(std::size_t(nr_band_cap) * nc * heraw_m5a::kM5aTotalU32PerTile, 0u);
+        std::vector<float> seam_prev6(6 * row_floats, 0.0f);
+        if (opts.retain_tile_stats) {
+            out.m5a_tile_stats_it0.assign(std::size_t(nr) * nc * heraw_m5a::kM5aTileStatsStride, 0u);
+        }
+
+        auto scatter_parity = [&](int band_y0, int band_h, int tr_b0, int nr_band,
+                                  int rgb_in_y0, int rgb_in_h,
+                                  int parity_sel, bool is_it0, bool zero_gm_only, bool eval_gls_mode) {
+            const int b_tiles = nr_band * nc;
+            const std::size_t sub_base_all = std::size_t(nr_band) * nc * heraw_m5a::kM5aTileStatsStride;
+            detail::run(b_tiles, execution, [&](int first, int last) {
+                for (int bi = first; bi < last; ++bi) {
                     const int tr = tr_b0 + bi / nc;
                     const int tc = bi % nc;
                     const int ti = tr * nc + tc;
-                    if (!tile_updated[ti]) continue;
+                    StageStats local_stat = stats[ti];
                     const int r0 = tr * tile, c0 = tc * tile;
                     const int th = std::min(tile, h_out - r0), tw = std::min(tile, w_out - c0);
-                    for (int r = 0; r < th; ++r) {
-                        const float* sp = src_ring + (std::size_t((tr - tr_b0) * tile + r) * w_out + c0) * 3;
-                        float* dp = rgb + (std::size_t(r0 + r) * w_out + c0) * 3;
-                        std::copy_n(sp, std::size_t(tw) * 3, dp);
-                    }
-                }
-            });
-        };
+                    const std::size_t tb = std::size_t(bi) * heraw_m5a::kM5aTileStatsStride;
+                    uint32_t* tp = band_tstats.data() + tb;
+                    uint32_t* sp_tile = band_tstats.data() + sub_base_all + std::size_t(bi) * heraw_m5a::kM5aSubAccPerTile;
 
-        for (int it = 0; it < iterations; ++it) {
-            std::vector<uint8_t> tile_updated(std::size_t(nr) * nc, 0);
-            for (int b = 0; b < n_batches; ++b) {
-                const int tr_b0 = b * batch_rows_cap;
-                const int tr_b1 = std::min(nr, tr_b0 + batch_rows_cap);
-                const int b_tiles = (tr_b1 - tr_b0) * nc;
-                float* dst_ring = ring_buf[b & 1].data();
+                    for (int n = 0; n < N; ++n) {
+                        if (parity_sel >= 0 && (((n + 1) >> 1) & 1) != parity_sel) continue;
+                        const float* rframe = raw[n].data();
+                        const bool const_shift = (bounds[n][0] == bounds[n][1] && bounds[n][2] == bounds[n][3]);
+                        const float shift_y = bounds[n][0], shift_x = bounds[n][2];
+                        const bool all_valid = frame_all_valid[n] != 0;
+                        const float sat_n = noise.frame_saturation_levels ? noise.frame_saturation_levels[n] : std::numeric_limits<float>::infinity();
+                        const float rv_n = noise.frame_read_variances ? noise.frame_read_variances[n] : noise.read_variance;
+                        const float sh_n = noise.frame_shot_coefficients ? noise.frame_shot_coefficients[n] : noise.shot;
+                        const float* py = (fy.empty() || fy[n].empty()) ? nullptr : fy[n].data();
+                        const float* px = (fx.empty() || fx[n].empty()) ? nullptr : fx[n].data();
+                        const float* mw_n = (mw.empty() || mw[n].empty()) ? nullptr : mw[n].data();
+                        const float ois_r[2] = {
+                            (opts.frame_ois_shifts && int(opts.frame_ois_shifts->size()) >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 0] : 0.0f,
+                            (opts.frame_ois_shifts && int(opts.frame_ois_shifts->size()) >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 1] : 0.0f
+                        };
+                        const float ois_b[2] = {
+                            (opts.frame_ois_shifts && int(opts.frame_ois_shifts->size()) >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 2] : 0.0f,
+                            (opts.frame_ois_shifts && int(opts.frame_ois_shifts->size()) >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 3] : 0.0f
+                        };
+                        const float inv_blur = 1.0f / std::max(1.0f, soft_mul[n]);
+                        const float tobit_n_scale = (N >= 2) ? (1.0f / float(N)) : 1.0f;
+                        const float tobit_tau = opts.wavelet_tobit_deadzone
+                            ? tobit_n_scale * (opts.wavelet_deadzone_halfwidth > 0.0f
+                                  ? opts.wavelet_deadzone_halfwidth
+                                  : 1.5f * std::sqrt(std::max(1e-12f, rv_n)))
+                            : 0.0f;
+                        const float half_tau2 = 0.5f * tobit_tau * tobit_tau;
 
-                detail::run(b_tiles, execution, [&](int first, int last) {
-                    std::vector<float> gradient, mass, cr_num, cr_mass, cb_num, cb_mass;
-                    for (int bi = first; bi < last; ++bi) {
-                        const int tr = tr_b0 + bi / nc;
-                        const int tc = bi % nc;
-                        const int ti = tr * nc + tc;
-                        StageStats local_stat = stats[ti];
-                        const int r0 = tr * tile, c0 = tc * tile;
-                        const int th = std::min(tile, h_out - r0), tw = std::min(tile, w_out - c0);
-                        const std::size_t plane_sz = std::size_t(th) * tw;
-                        const std::size_t gsize = plane_sz * 3;
-                        gradient.assign(gsize, 0.0f);
-                        mass.assign(gsize, 0.0f);
-                        double tile_chi2_sum = 0.0, owned_chi2_sum = 0.0;
-                        std::size_t tile_samples = 0, owned_samples = 0;
-                        double sub_chi2_sum[64]{};
-                        uint32_t sub_samples[64]{};
+                        auto accum_sample = [&](int ch, float v, float yb, float xb, bool blk_unit) {
+                            if (!detail::inside(yb, xb, h, w)) return;
+                            float ry = yb, rx = xb;
+                            if (ch != 1) {
+                                const float dyc = yb - cy_opt, dxc = xb - cx_opt;
+                                const float rn = (dxc * inv_ropt) * (dxc * inv_ropt) + (dyc * inv_ropt) * (dyc * inv_ropt);
+                                const float lca = (ch == 0) ? (opts.lca_r_k1 + opts.lca_r_k2 * rn) : (opts.lca_b_k1 + opts.lca_b_k2 * rn);
+                                ry -= lca * dyc + (ch == 0 ? ois_r[0] : ois_b[0]);
+                                rx -= lca * dxc + (ch == 0 ? ois_r[1] : ois_b[1]);
+                            }
+                            const float yo = float(scale) * ry, xo = float(scale) * rx;
+                            if (yo < float(r0) - 3.0f || yo > float(r0 + th) + 2.0f ||
+                                xo < float(c0) - 3.0f || xo > float(c0 + tw) + 2.0f) return;
+                            if (yo < float(band_y0) - 3.0f || yo > float(band_y0 + band_h) + 2.0f) return;
+                            const float gate = (blk_unit || !mw_n) ? 1.0f :
+                                detail::clamp01(detail::sample(mw_n, hh, wh, yb * 0.5f, xb * 0.5f));
+                            if (gate <= 0.0f) return;
 
-                        for (std::size_t n = 0; n < raw.size(); ++n) {
-                            const float* rframe = raw[n].data();
-                            const bool const_shift = (bounds[n][0] == bounds[n][1] && bounds[n][2] == bounds[n][3]);
-                            const float shift_y = bounds[n][0], shift_x = bounds[n][2];
-                            const bool all_valid = frame_all_valid[n] != 0;
-                            const float sat_n = noise.frame_saturation_levels ? noise.frame_saturation_levels[n] : std::numeric_limits<float>::infinity();
-                            const float rv_n = noise.frame_read_variances ? noise.frame_read_variances[n] : noise.read_variance;
-                            const float sh_n = noise.frame_shot_coefficients ? noise.frame_shot_coefficients[n] : noise.shot;
-                            const float* py = (fy.empty() || fy[n].empty()) ? nullptr : fy[n].data();
-                            const float* px = (fx.empty() || fx[n].empty()) ? nullptr : fx[n].data();
-                            const float* mw_n = (mw.empty() || mw[n].empty()) ? nullptr : mw[n].data();
-                            const float ois_r[2] = {
-                                (opts.frame_ois_shifts && opts.frame_ois_shifts->size() >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 0] : 0.0f,
-                                (opts.frame_ois_shifts && opts.frame_ois_shifts->size() >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 1] : 0.0f
-                            };
-                            const float ois_b[2] = {
-                                (opts.frame_ois_shifts && opts.frame_ois_shifts->size() >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 2] : 0.0f,
-                                (opts.frame_ois_shifts && opts.frame_ois_shifts->size() >= (n + 1) * 4) ? (*opts.frame_ois_shifts)[n * 4 + 3] : 0.0f
-                            };
-                            const float inv_blur = 1.0f / std::max(1.0f, soft_mul[n]);
-                            const float tobit_n_scale = (raw.size() >= 2) ? (1.0f / float(raw.size())) : 1.0f;
-                            const float tobit_tau = opts.wavelet_tobit_deadzone
-                                ? tobit_n_scale * (opts.wavelet_deadzone_halfwidth > 0.0f
-                                      ? opts.wavelet_deadzone_halfwidth
-                                      : 1.5f * std::sqrt(std::max(1e-12f, rv_n)))
-                                : 0.0f;
-                            const float half_tau2 = 0.5f * tobit_tau * tobit_tau;
-
-                            auto accum_sample = [&](int ch, float v, float yb, float xb, bool blk_unit) {
-                                if (!detail::inside(yb, xb, h, w)) return;
-                                float ry = yb, rx = xb;
-                                if (ch != 1) {
-                                    const float dyc = yb - cy_opt, dxc = xb - cx_opt;
-                                    const float rn = (dxc * inv_ropt) * (dxc * inv_ropt) + (dyc * inv_ropt) * (dyc * inv_ropt);
-                                    const float lca = (ch == 0) ? (opts.lca_r_k1 + opts.lca_r_k2 * rn) : (opts.lca_b_k1 + opts.lca_b_k2 * rn);
-                                    ry -= lca * dyc + (ch == 0 ? ois_r[0] : ois_b[0]);
-                                    rx -= lca * dxc + (ch == 0 ? ois_r[1] : ois_b[1]);
-                                }
-                                const float yo = float(scale) * ry, xo = float(scale) * rx;
-                                if (yo < r0 - 3.0f || yo > r0 + th + 2.0f || xo < c0 - 3.0f || xo > c0 + tw + 2.0f) return;
-                                const float gate = (blk_unit || !mw_n) ? 1.0f :
-                                    detail::clamp01(detail::sample(mw_n, hh, wh, yb * 0.5f, xb * 0.5f));
-                                if (gate <= 0.0f) return;
-                                float* grad_ch = gradient.data() + std::size_t(ch) * plane_sz;
-                                float* mass_ch = mass.data() + std::size_t(ch) * plane_sz;
-                                auto record_chi2 = [&](float iw_v, float raw_res) {
-                                    const double z2 = double(iw_v) * double(raw_res) * double(raw_res);
-                                    tile_chi2_sum += z2;
-                                    ++tile_samples;
-                                    const int sy_c = std::clamp(((int(yo) - r0) * 8) / std::max(1, th), 0, 7);
-                                    const int sx_c = std::clamp(((int(xo) - c0) * 8) / std::max(1, tw), 0, 7);
-                                    const int sb = (sy_c << 3) | sx_c;
-                                    sub_chi2_sum[sb] += z2;
-                                    ++sub_samples[sb];
-                                    if (it == 0) {
-                                        const int oy_i = int(std::floor(yo));
-                                        const int ox_i = int(std::floor(xo));
-                                        const int own_tr = (oy_i <= 0) ? 0 : std::min(nr - 1, oy_i / tile);
-                                        const int own_tc = (ox_i <= 0) ? 0 : std::min(nc - 1, ox_i / tile);
-                                        if (own_tr == tr && own_tc == tc) {
-                                            owned_chi2_sum += z2;
-                                            ++owned_samples;
-                                        }
-                                    }
-                                };
-
-                                if (scale == 2) {
-                                    int fr0 = 0, fc0 = 0;
-                                    float ky[6], kx[6];
-                                    detail::a4_weights_6tap(yo, inv_blur, fr0, ky);
-                                    detail::a4_weights_6tap(xo, inv_blur, fc0, kx);
-                                    float proj = 0.0f, p_min = 1e30f, p_max = -1e30f;
-                                    if (fr0 >= 0 && fr0 + 5 < h_out && fc0 >= 0 && fc0 + 5 < w_out) [[likely]] {
-                                        const std::size_t row_str = std::size_t(w_out) * 3;
-                                        const float* rbase = rgb + std::size_t(fr0) * row_str + std::size_t(fc0) * 3 + ch;
-                                        for (int dr = 0; dr < 6; ++dr) {
-                                            if (ky[dr] <= 0.0f) continue;
-                                            const float* rp = rbase + std::size_t(dr) * row_str;
-                                            float row_acc = 0.0f;
-                                            for (int dc = 0; dc < 6; ++dc) {
-                                                if (kx[dc] <= 0.0f) continue;
-                                                const float sv = rp[std::size_t(dc) * 3];
-                                                p_min = std::min(p_min, sv);
-                                                p_max = std::max(p_max, sv);
-                                                row_acc += kx[dc] * sv;
-                                            }
-                                            proj += ky[dr] * row_acc;
-                                        }
-                                    } else {
-                                        for (int dr = 0; dr < 6; ++dr) {
-                                            if (ky[dr] <= 0.0f) continue;
-                                            const int fr = std::clamp(fr0 + dr, 0, h_out - 1);
-                                            const float* rp = rgb + std::size_t(fr) * w_out * 3 + ch;
-                                            float row_acc = 0.0f;
-                                            for (int dc = 0; dc < 6; ++dc) {
-                                                if (kx[dc] <= 0.0f) continue;
-                                                const int fc = std::clamp(fc0 + dc, 0, w_out - 1);
-                                                const float sv = rp[std::size_t(fc) * 3];
-                                                p_min = std::min(p_min, sv);
-                                                p_max = std::max(p_max, sv);
-                                                row_acc += kx[dc] * sv;
-                                            }
-                                            proj += ky[dr] * row_acc;
-                                        }
-                                    }
-                                    const float p_pos = std::max(0.0f, proj);
-                                    const float fvar = std::max(1e-12f, rv_n + p_pos * (sh_n + noise.quad * p_pos));
-                                    const float raw_res = v - proj;
-                                    float w_rob = 1.0f;
-                                    if (n > 0) {
-                                        const float st_tol = 0.35f * std::max(0.0f, p_max - p_min);
-                                        const float zr = (raw_res * raw_res) / (64.0f * fvar + st_tol * st_tol);
-                                        w_rob = 1.0f / (1.0f + zr * zr);
-                                    }
-                                    const float iw = (gate * w_rob) / fvar;
-                                    record_chi2(iw, raw_res);
-                                    float res = raw_res;
-                                    if (half_tau2 > 0.0f) res *= (res * res) / (res * res + half_tau2);
-                                    const float gs = iw * res;
-                                    for (int dr = 0; dr < 6; ++dr) {
-                                        if (ky[dr] <= 0.0f) continue;
-                                        const int fr = std::clamp(fr0 + dr, 0, h_out - 1);
-                                        const int ly = fr - r0;
-                                        if (ly < 0 || ly >= th) continue;
-                                        const float wy_g = ky[dr] * gs, wy_m = ky[dr] * iw;
-                                        float* gp = grad_ch + std::size_t(ly) * tw;
-                                        float* mp = mass_ch + std::size_t(ly) * tw;
-                                        for (int dc = 0; dc < 6; ++dc) {
-                                            if (kx[dc] <= 0.0f) continue;
-                                            const int fc = std::clamp(fc0 + dc, 0, w_out - 1);
-                                            const int lx = fc - c0;
-                                            if (lx < 0 || lx >= tw) continue;
-                                            gp[lx] += wy_g * kx[dc];
-                                            mp[lx] += wy_m * kx[dc];
-                                        }
-                                    }
-                                } else {
-                                    const float y_c = std::max(0.0f, std::min(float(h_out - 1), yo));
-                                    const float x_c = std::max(0.0f, std::min(float(w_out - 1), xo));
-                                    const int y0i = int(y_c), x0i = int(x_c);
-                                    const int y1i = std::min(h_out - 1, y0i + 1), x1i = std::min(w_out - 1, x0i + 1);
-                                    const float ty = y_c - float(y0i), tx = x_c - float(x0i);
-                                    const float wgt[4] = {(1.0f - ty) * (1.0f - tx), (1.0f - ty) * tx,
-                                                          ty * (1.0f - tx), ty * tx};
-                                    const int frs[4] = {y0i, y0i, y1i, y1i};
-                                    const int fcs[4] = {x0i, x1i, x0i, x1i};
-                                    float proj = 0.0f, p_min = 1e30f, p_max = -1e30f;
-                                    for (int k = 0; k < 4; ++k) {
-                                        const float sv = rgb[(std::size_t(frs[k]) * w_out + fcs[k]) * 3 + ch];
+                            float proj = 0.0f, v_proj = 0.0f, p_min = 1e30f, p_max = -1e30f;
+                            int fr0 = 0, fc0 = 0;
+                            float ky[6], kx[6];
+                            if (scale == 2) {
+                                detail::a4_weights_6tap(yo, inv_blur, fr0, ky);
+                                detail::a4_weights_6tap(xo, inv_blur, fc0, kx);
+                                for (int dr = 0; dr < 6; ++dr) {
+                                    if (ky[dr] <= 0.0f) continue;
+                                    const int fr = std::clamp(fr0 + dr, 0, h_out - 1);
+                                    const int lry = std::clamp(fr - rgb_in_y0, 0, rgb_in_h - 1);
+                                    const float* rp = rgb_band_in.data() + std::size_t(lry) * row_floats + ch;
+                                    const float* cp = eval_gls_mode
+                                        ? (cand_delta.data() + std::size_t(std::clamp(fr - band_y0, 0, band_h - 1)) * row_floats + ch)
+                                        : nullptr;
+                                    float row_acc = 0.0f, v_acc = 0.0f;
+                                    for (int dc = 0; dc < 6; ++dc) {
+                                        if (kx[dc] <= 0.0f) continue;
+                                        const int fc = std::clamp(fc0 + dc, 0, w_out - 1);
+                                        const float sv = rp[std::size_t(fc) * 3];
                                         p_min = std::min(p_min, sv);
                                         p_max = std::max(p_max, sv);
-                                        proj += wgt[k] * sv;
+                                        row_acc += kx[dc] * sv;
+                                        if (cp) v_acc += kx[dc] * cp[std::size_t(fc) * 3];
                                     }
-                                    const float p_pos = std::max(0.0f, proj);
-                                    const float fvar = std::max(1e-12f, rv_n + p_pos * (sh_n + noise.quad * p_pos));
-                                    const float raw_res = v - proj;
-                                    float w_rob = 1.0f;
-                                    if (n > 0) {
-                                        const float st_tol = 0.35f * std::max(0.0f, p_max - p_min);
-                                        const float zr = (raw_res * raw_res) / (9.0f * fvar + st_tol * st_tol);
-                                        w_rob = 1.0f / (1.0f + zr * zr);
-                                    }
-                                    const float iw = (gate * w_rob) / fvar;
-                                    record_chi2(iw, raw_res);
-                                    float res = raw_res;
-                                    if (half_tau2 > 0.0f) res *= (res * res) / (res * res + half_tau2);
-                                    for (int k = 0; k < 4; ++k) {
-                                        const int ly = frs[k] - r0, lx = fcs[k] - c0;
-                                        if (ly < 0 || ly >= th || lx < 0 || lx >= tw || wgt[k] <= 0.0f) continue;
-                                        const std::size_t local = std::size_t(ly) * tw + lx;
-                                        grad_ch[local] += wgt[k] * iw * res;
-                                        mass_ch[local] += wgt[k] * iw;
-                                    }
+                                    proj += ky[dr] * row_acc;
+                                    if (cp) v_proj += ky[dr] * v_acc;
                                 }
-                            };
+                            } else {
+                                const float y_c = std::clamp(yo, 0.0f, float(h_out - 1));
+                                const float x_c = std::clamp(xo, 0.0f, float(w_out - 1));
+                                fr0 = int(y_c); fc0 = int(x_c);
+                                const int y1i = std::min(h_out - 1, fr0 + 1), x1i = std::min(w_out - 1, fc0 + 1);
+                                const float ty = y_c - float(fr0), tx = x_c - float(fc0);
+                                ky[0] = 1.0f - ty; ky[1] = ty;
+                                kx[0] = 1.0f - tx; kx[1] = tx;
+                                const int ly0 = std::clamp(fr0 - rgb_in_y0, 0, rgb_in_h - 1);
+                                const int ly1 = std::clamp(y1i - rgb_in_y0, 0, rgb_in_h - 1);
+                                const float s00 = rgb_band_in[(std::size_t(ly0) * w_out + fc0) * 3 + ch];
+                                const float s01 = rgb_band_in[(std::size_t(ly0) * w_out + x1i) * 3 + ch];
+                                const float s10 = rgb_band_in[(std::size_t(ly1) * w_out + fc0) * 3 + ch];
+                                const float s11 = rgb_band_in[(std::size_t(ly1) * w_out + x1i) * 3 + ch];
+                                p_min = std::min(std::min(s00, s01), std::min(s10, s11));
+                                p_max = std::max(std::max(s00, s01), std::max(s10, s11));
+                                proj = ky[0] * (kx[0] * s00 + kx[1] * s01) + ky[1] * (kx[0] * s10 + kx[1] * s11);
+                                if (eval_gls_mode) {
+                                    const int cy0 = std::clamp(fr0 - band_y0, 0, band_h - 1);
+                                    const int cy1 = std::clamp(y1i - band_y0, 0, band_h - 1);
+                                    const float c00 = cand_delta[(std::size_t(cy0) * w_out + fc0) * 3 + ch];
+                                    const float c01 = cand_delta[(std::size_t(cy0) * w_out + x1i) * 3 + ch];
+                                    const float c10 = cand_delta[(std::size_t(cy1) * w_out + fc0) * 3 + ch];
+                                    const float c11 = cand_delta[(std::size_t(cy1) * w_out + x1i) * 3 + ch];
+                                    v_proj = ky[0] * (kx[0] * c00 + kx[1] * c01) + ky[1] * (kx[0] * c10 + kx[1] * c11);
+                                }
+                            }
 
-                            auto accum_span = [&](int r, int c_beg, int c_end_excl, const uint8_t* rcfa, bool blk_unit) {
-                                if (c_beg >= c_end_excl) return;
-                                local_stat.candidate_samples += std::size_t(c_end_excl - c_beg);
-                                const float* rrow = rframe + std::size_t(r) * w;
-                                int cm = c_beg % 6;
-                                int c = c_beg;
-                                if (const_shift) {
-                                    const float ry = float(r) - shift_y;
-                                    if (ry < 0.0f || ry > float(h - 1)) return;
-                                    for (; c < c_end_excl; ++c) {
-                                        const int ch = rcfa[cm]; if (++cm == 6) cm = 0;
-                                        const float v = rrow[c];
-                                        if (!all_valid && (!std::isfinite(v) || !(v < sat_n))) continue;
-                                        accum_sample(ch, v, ry, float(c) - shift_x, blk_unit);
-                                    }
-                                    return;
+                            const float p_pos = std::max(0.0f, proj);
+                            const float fvar = std::max(1e-12f, rv_n + p_pos * (sh_n + noise.quad * p_pos));
+                            const float raw_res = v - proj;
+                            float w_rob = 1.0f;
+                            if (n > 0) {
+                                const float cr2 = (scale == 1) ? 9.0f : 64.0f;
+                                const float st_tol = 0.35f * std::max(0.0f, p_max - p_min);
+                                const float zr = (raw_res * raw_res) / (cr2 * fvar + st_tol * st_tol);
+                                w_rob = 1.0f / (1.0f + zr * zr);
+                            }
+                            const float iw = (gate * w_rob) / fvar;
+                            const float z2 = iw * raw_res * raw_res;
+                            const uint32_t q_tile = uint32_t(std::clamp(z2 * 256.0f, 0.0f, 4.0e8f));
+                            const uint32_t q_sub = uint32_t(std::clamp(z2 * 16.0f, 0.0f, 65535.0f));
+
+                            heraw_m5a::add_u64_u32(tp + 0, q_tile);
+                            tp[2] += 1u;
+                            const int sy_c = std::clamp(((int(yo) - r0) * 8) / std::max(1, th), 0, 7);
+                            const int sx_c = std::clamp(((int(xo) - c0) * 8) / std::max(1, tw), 0, 7);
+                            const int sb = (sy_c << 3) | sx_c;
+                            tp[6 + sb] += q_sub;
+                            tp[70 + sb] += 1u;
+
+                            const int oy_i = int(std::floor(yo));
+                            const int ox_i = int(std::floor(xo));
+                            const int own_tr = (oy_i <= 0) ? 0 : std::min(nr - 1, oy_i / tile);
+                            const int own_tc = (ox_i <= 0) ? 0 : std::min(nc - 1, ox_i / tile);
+                            if (own_tr == tr && own_tc == tc) {
+                                if (is_it0) {
+                                    heraw_m5a::add_u64_u32(tp + 3, q_tile);
+                                    tp[5] += 1u;
                                 }
-                                if (py && px) {
-                                    for (; c + 4 <= c_end_excl; c += 4) {
-                                        float ry4[4], rx4[4];
-                                        detail::inverse_flow4(py, px, hh, wh, float(r), float(c), ry4, rx4);
-                                        for (int l = 0; l < 4; ++l) {
-                                            const int ch = rcfa[cm]; if (++cm == 6) cm = 0;
-                                            const float v = rrow[c + l];
-                                            if (!all_valid && (!std::isfinite(v) || !(v < sat_n))) continue;
-                                            accum_sample(ch, v, ry4[l], rx4[l], blk_unit);
-                                        }
+                                if (eval_gls_mode && !zero_gm_only) {
+                                    const float iw_gls = gate / std::max(fvar, std::max(raw_res * raw_res, v_proj * v_proj) * (1.0f / 64.0f));
+                                    const float siw = std::sqrt(std::max(0.0f, iw_gls));
+                                    const float tv = std::clamp(siw * v_proj, -128.0f, 128.0f);
+                                    const float tr_w = std::clamp(siw * raw_res, -128.0f, 128.0f);
+                                    const uint32_t dq_vv = uint32_t(std::llround(double(tv * tv) * 65536.0));
+                                    const int32_t dq_vr = int32_t(std::llround(double(tv * tr_w) * 65536.0));
+                                    const int32_t dq_uv = int32_t(std::llround(double(tv) * 65536.0));
+                                    const int32_t dq_ur = int32_t(std::llround(double(tr_w) * 65536.0));
+                                    uint32_t* sb_acc = sp_tile + std::size_t(sb) * heraw_m5a::kM5aSubAccStride;
+                                    heraw_m5a::add_u64_u32(sb_acc + 0, dq_vv);
+                                    heraw_m5a::add_i64_u32(sb_acc + 2, dq_vr);
+                                    heraw_m5a::add_i64_u32(sb_acc + 4, dq_uv);
+                                    heraw_m5a::add_i64_u32(sb_acc + 6, dq_ur);
+                                    sb_acc[8] += 1u;
+                                }
+                            }
+
+                            if (zero_gm_only) return;
+                            float res = raw_res;
+                            if (half_tau2 > 0.0f) res *= (res * res) / (res * res + half_tau2);
+                            const float w_tilde = std::clamp(iw * v_scale, 0.0f, 64.0f);
+                            const float gs_clamped = std::clamp(w_tilde * res, -16.0f, 16.0f);
+                            if (scale == 2) {
+                                for (int dr = 0; dr < 6; ++dr) {
+                                    if (ky[dr] <= 0.0f) continue;
+                                    const int fr = std::clamp(fr0 + dr, 0, h_out - 1);
+                                    if (fr < r0 || fr >= r0 + th) continue;
+                                    const std::size_t ro = std::size_t(fr - band_y0) * w_out;
+                                    for (int dc = 0; dc < 6; ++dc) {
+                                        if (kx[dc] <= 0.0f) continue;
+                                        const int fc = std::clamp(fc0 + dc, 0, w_out - 1);
+                                        if (fc < c0 || fc >= c0 + tw) continue;
+                                        const float wk = ky[dr] * kx[dc];
+                                        const int32_t dg = int32_t(std::lround(wk * gs_clamped * (262144.0f * q_scale)));
+                                        const int32_t dm = int32_t(std::lround(wk * w_tilde * (16384.0f * q_scale)));
+                                        const std::size_t pi = (ro + std::size_t(fc)) * 6;
+                                        gm_i32[pi + ch] += dg;
+                                        gm_i32[pi + 3 + ch] += dm;
                                     }
                                 }
+                            } else {
+                                const int frs[2] = {fr0, std::min(h_out - 1, fr0 + 1)};
+                                const int fcs[2] = {fc0, std::min(w_out - 1, fc0 + 1)};
+                                for (int dr = 0; dr < 2; ++dr) {
+                                    const int fr = frs[dr];
+                                    if (fr < r0 || fr >= r0 + th || ky[dr] <= 0.0f) continue;
+                                    const std::size_t ro = std::size_t(fr - band_y0) * w_out;
+                                    for (int dc = 0; dc < 2; ++dc) {
+                                        const int fc = fcs[dc];
+                                        if (fc < c0 || fc >= c0 + tw) continue;
+                                        const float wk = ky[dr] * kx[dc];
+                                        if (wk <= 0.0f) continue;
+                                        const int32_t dg = int32_t(std::lround(wk * gs_clamped * (262144.0f * q_scale)));
+                                        const int32_t dm = int32_t(std::lround(wk * w_tilde * (16384.0f * q_scale)));
+                                        const std::size_t pi = (ro + std::size_t(fc)) * 6;
+                                        gm_i32[pi + ch] += dg;
+                                        gm_i32[pi + 3 + ch] += dm;
+                                    }
+                                }
+                            }
+                        };
+
+                        auto accum_span = [&](int r, int c_beg, int c_end_excl, const uint8_t* rcfa, bool blk_unit) {
+                            if (c_beg >= c_end_excl) return;
+                            local_stat.candidate_samples += std::size_t(c_end_excl - c_beg);
+                            const float* rrow = rframe + std::size_t(r) * w;
+                            int cm = c_beg % 6;
+                            int c = c_beg;
+                            if (const_shift) {
+                                const float ry = float(r) - shift_y;
+                                if (ry < 0.0f || ry > float(h - 1)) return;
                                 for (; c < c_end_excl; ++c) {
                                     const int ch = rcfa[cm]; if (++cm == 6) cm = 0;
                                     const float v = rrow[c];
                                     if (!all_valid && (!std::isfinite(v) || !(v < sat_n))) continue;
-                                    float ry = float(r), rx = float(c);
-                                    if (py && px) detail::inverse_flow(fy, fx, n, hh, wh, float(r), float(c), ry, rx);
-                                    accum_sample(ch, v, ry, rx, blk_unit);
+                                    accum_sample(ch, v, ry, float(c) - shift_x, blk_unit);
                                 }
-                            };
+                                return;
+                            }
+                            if (py && px) {
+                                for (; c + 4 <= c_end_excl; c += 4) {
+                                    float ry4[4], rx4[4];
+                                    detail::inverse_flow4(py, px, hh, wh, float(r), float(c), ry4, rx4);
+                                    for (int l = 0; l < 4; ++l) {
+                                        const int ch = rcfa[cm]; if (++cm == 6) cm = 0;
+                                        const float v = rrow[c + l];
+                                        if (!all_valid && (!std::isfinite(v) || !(v < sat_n))) continue;
+                                        accum_sample(ch, v, ry4[l], rx4[l], blk_unit);
+                                    }
+                                }
+                            }
+                            for (; c < c_end_excl; ++c) {
+                                const int ch = rcfa[cm]; if (++cm == 6) cm = 0;
+                                const float v = rrow[c];
+                                if (!all_valid && (!std::isfinite(v) || !(v < sat_n))) continue;
+                                float ry = float(r), rx = float(c);
+                                if (py && px) detail::inverse_flow(fy, fx, n, hh, wh, float(r), float(c), ry, rx);
+                                accum_sample(ch, v, ry, rx, blk_unit);
+                            }
+                        };
 
-                            const auto& index = source_index[n];
-                            const bool fn_unit = frame_unit_mw[n] != 0;
-                            if (index.offsets.empty()) {
-                                const float s_inv = 1.0f / float(scale);
-                                const int pad = int(std::ceil(margin_px * s_inv)) + 1;
-                                const int sy0 = std::max(0, int(std::floor(s_inv * float(r0) + bounds[n][0])) - pad);
-                                const int sy1 = std::min(h - 1, int(std::ceil(s_inv * float(r0 + th) + bounds[n][1])) + pad);
-                                const int sx0 = std::max(0, int(std::floor(s_inv * float(c0) + bounds[n][2])) - pad);
-                                const int sx1 = std::min(w - 1, int(std::ceil(s_inv * float(c0 + tw) + bounds[n][3])) + pad);
-                                for (int r = sy0; r <= sy1; ++r) {
+                        const auto& index = source_index[n];
+                        const bool fn_unit = frame_unit_mw[n] != 0;
+                        if (index.offsets.empty()) {
+                            const float s_inv = 1.0f / float(scale);
+                            const int pad = int(std::ceil(margin_px * s_inv)) + 1;
+                            const int sy0 = std::max(0, int(std::floor(s_inv * float(r0) + bounds[n][0])) - pad);
+                            const int sy1 = std::min(h - 1, int(std::ceil(s_inv * float(r0 + th) + bounds[n][1])) + pad);
+                            const int sx0 = std::max(0, int(std::floor(s_inv * float(c0) + bounds[n][2])) - pad);
+                            const int sx1 = std::min(w - 1, int(std::ceil(s_inv * float(c0 + tw) + bounds[n][3])) + pad);
+                            for (int r = sy0; r <= sy1; ++r) {
+                                const uint8_t* rcfa = cfa + (r % 6) * 6;
+                                accum_span(r, sx0, sx1 + 1, rcfa, fn_unit);
+                            }
+                        } else {
+                            const int block = detail::IbpSourceIndex::block;
+                            std::size_t begin = index.offsets[ti], end = index.offsets[ti + 1];
+                            while (begin < end) {
+                                const int block_row = int(index.blocks[begin] & 0x7FFFFFFFu) / index.columns;
+                                std::size_t next = begin + 1;
+                                while (next < end && int(index.blocks[next] & 0x7FFFFFFFu) / index.columns == block_row) ++next;
+                                for (int r = block_row * block; r < std::min(h, (block_row + 1) * block); ++r) {
                                     const uint8_t* rcfa = cfa + (r % 6) * 6;
-                                    accum_span(r, sx0, sx1 + 1, rcfa, fn_unit);
-                                }
-                            } else {
-                                const int block = detail::IbpSourceIndex::block;
-                                std::size_t begin = index.offsets[ti], end = index.offsets[ti + 1];
-                                while (begin < end) {
-                                    const int block_row = int(index.blocks[begin] & 0x7FFFFFFFu) / index.columns;
-                                    std::size_t next = begin + 1;
-                                    while (next < end && int(index.blocks[next] & 0x7FFFFFFFu) / index.columns == block_row) ++next;
-                                    for (int r = block_row * block; r < std::min(h, (block_row + 1) * block); ++r) {
-                                        const uint8_t* rcfa = cfa + (r % 6) * 6;
-                                        std::size_t k = begin;
+                                    std::size_t k = begin;
+                                    while (k < next) {
+                                        const uint32_t pk = index.blocks[k];
+                                        const bool blk_unit = fn_unit || ((pk & 0x80000000u) != 0);
+                                        int col_blk = int((pk & 0x7FFFFFFFu) % index.columns);
+                                        const int x_beg = col_blk * block;
+                                        ++k;
                                         while (k < next) {
-                                            const uint32_t pk = index.blocks[k];
-                                            const bool blk_unit = fn_unit || ((pk & 0x80000000u) != 0);
-                                            int col_blk = int((pk & 0x7FFFFFFFu) % index.columns);
-                                            const int x_beg = col_blk * block;
+                                            const uint32_t pk2 = index.blocks[k];
+                                            const bool blk_unit2 = fn_unit || ((pk2 & 0x80000000u) != 0);
+                                            const int col_blk2 = int((pk2 & 0x7FFFFFFFu) % index.columns);
+                                            if (col_blk2 != col_blk + 1 || blk_unit2 != blk_unit) break;
+                                            col_blk = col_blk2;
                                             ++k;
-                                            while (k < next) {
-                                                const uint32_t pk2 = index.blocks[k];
-                                                const bool blk_unit2 = fn_unit || ((pk2 & 0x80000000u) != 0);
-                                                const int col_blk2 = int((pk2 & 0x7FFFFFFFu) % index.columns);
-                                                if (col_blk2 != col_blk + 1 || blk_unit2 != blk_unit) break;
-                                                col_blk = col_blk2;
-                                                ++k;
-                                            }
-                                            accum_span(r, x_beg, std::min(w, (col_blk + 1) * block), rcfa, blk_unit);
                                         }
+                                        accum_span(r, x_beg, std::min(w, (col_blk + 1) * block), rcfa, blk_unit);
                                     }
-                                    begin = next;
                                 }
+                                begin = next;
                             }
                         }
-
-                        if (it == 0) {
-                            tile_owned_chi2[ti] = owned_chi2_sum;
-                            tile_owned_cnt[ti] = owned_samples;
-                        }
-
-                        const float tile_chi2 = (tile_samples > 0) ? float(tile_chi2_sum / double(tile_samples)) : 0.0f;
-                        float max_sub_chi2 = 0.0f;
-                        for (int sb = 0; sb < 64; ++sb) {
-                            if (sub_samples[sb] >= 32) {
-                                max_sub_chi2 = std::max(max_sub_chi2, float(sub_chi2_sum[sb] / double(sub_samples[sb])));
-                            }
-                        }
-                        const float eff_chi2 = std::max(tile_chi2, 0.80f * max_sub_chi2);
-                        if (eff_chi2 <= tau_morozov) {
-                            local_stat.peak_scratch_bytes = std::max(local_stat.peak_scratch_bytes, gsize * sizeof(float) * 2);
-                            stats[ti] = local_stat;
-                            continue;
-                        }
-                        const float tile_gain = std::min(0.88f, std::max(0.0f,
-                            0.88f * (eff_chi2 - tau_morozov) / std::max(0.25f, eff_chi2)));
-                        tile_updated[ti] = 1;
-
-                        const float k_pi_g = (scale == 1) ? 0.12f : 0.10f;
-                        const float k_pi_c_coarse = (scale == 1) ? 0.08f : 0.03f;
-                        const float k_pi_c = (scale == 1) ? 0.45f : 0.20f;
-                        const float* __restrict grad0 = gradient.data();
-                        const float* __restrict grad1 = grad0 + plane_sz;
-                        const float* __restrict grad2 = grad1 + plane_sz;
-                        const float* __restrict mass0 = mass.data();
-                        const float* __restrict mass1 = mass0 + plane_sz;
-                        const float* __restrict mass2 = mass1 + plane_sz;
-
-                        const float wbr = std::max(0.25f, opts.wb_r);
-                        const float wbb = std::max(0.25f, opts.wb_b);
-                        const float inv_wbr = 1.0f / wbr;
-                        const float inv_wbb = 1.0f / wbb;
-                        const float inv_wbr2 = inv_wbr * inv_wbr;
-                        const float inv_wbb2 = inv_wbb * inv_wbb;
-
-                        for (int r = 0; r < th; ++r) {
-                            const int gy_g = r0 + r;
-                            const float* rgb_row = rgb + (std::size_t(gy_g) * w_out + c0) * 3;
-                            float* dst_row = dst_ring + (std::size_t((tr - tr_b0) * tile + r) * w_out + c0) * 3;
-                            const std::size_t ro = std::size_t(r) * tw;
-                            const int rm = (r > 0) ? (r - 1) : 0, rp = (r + 1 < th) ? (r + 1) : (th - 1);
-                            const int rm2 = std::max(0, r - 2), rp2 = std::min(th - 1, r + 2);
-                            const int ys[3] = {rm, r, rp};
-                            const int ys5_t[5] = {rm2, rm, r, rp, rp2};
-                            const int gys3[3] = {std::max(0, gy_g - 1), gy_g, std::min(h_out - 1, gy_g + 1)};
-                            const int gys5[5] = {std::max(0, gy_g - 2), std::max(0, gy_g - 1), gy_g,
-                                                 std::min(h_out - 1, gy_g + 1), std::min(h_out - 1, gy_g + 2)};
-                            const float wy3[3] = {1.0f, 2.0f, 1.0f};
-                            const float wy5[5] = {1.0f, 2.0f, 2.0f, 2.0f, 1.0f};
-                            for (int c = 0; c < tw; ++c) {
-                                const int gx_g = c0 + c;
-                                const std::size_t p = ro + c;
-                                const float cur_r = rgb_row[c * 3 + 0];
-                                const float cur_g = rgb_row[c * 3 + 1];
-                                const float cur_b = rgb_row[c * 3 + 2];
-                                const float g0_wb = grad0[p] * inv_wbr, g1 = grad1[p], g2_wb = grad2[p] * inv_wbb;
-                                const float m0_wb = mass0[p] * inv_wbr2, m1 = mass1[p], m2_wb = mass2[p] * inv_wbb2;
-                                if (m0_wb + m1 + m2_wb <= 0.0f) {
-                                    dst_row[c * 3 + 0] = cur_r;
-                                    dst_row[c * 3 + 1] = cur_g;
-                                    dst_row[c * 3 + 2] = cur_b;
-                                    continue;
-                                }
-                                const float nv = std::max(1e-10f, noise.variance(cur_g));
-                                const float thr9 = 9.0f * nv;
-                                const int cm = (c > 0) ? (c - 1) : 0, cp = (c + 1 < tw) ? (c + 1) : (tw - 1);
-                                const int xs[3] = {cm, c, cp};
-                                const int gxs3[3] = {std::max(0, gx_g - 1), gx_g, std::min(w_out - 1, gx_g + 1)};
-
-                                float mr_wb = 0.0f, mg_3 = 0.0f, mb_wb = 0.0f;
-                                float vr_3[9], vg_3[9], vb_3[9];
-                                int k9 = 0;
-                                for (int dy = 0; dy < 3; ++dy) {
-                                    const float* n_rgb_g = rgb + std::size_t(gys3[dy]) * w_out * 3;
-                                    for (int dx = 0; dx < 3; ++dx) {
-                                        const float* px3 = n_rgb_g + gxs3[dx] * 3;
-                                        const float rv_w = wbr * px3[0], gv_w = px3[1], bv_w = wbb * px3[2];
-                                        vr_3[k9] = rv_w; vg_3[k9] = gv_w; vb_3[k9] = bv_w;
-                                        mr_wb += rv_w; mg_3 += gv_w; mb_wb += bv_w;
-                                        ++k9;
-                                    }
-                                }
-                                mr_wb *= (1.0f / 9.0f); mg_3 *= (1.0f / 9.0f); mb_wb *= (1.0f / 9.0f);
-                                float cov_rg = 0.0f, cov_bg = 0.0f, var_g3 = 0.0f;
-                                for (int q = 0; q < 9; ++q) {
-                                    const float dg_q = vg_3[q] - mg_3;
-                                    var_g3 += dg_q * dg_q;
-                                    cov_rg += (vr_3[q] - mr_wb) * dg_q;
-                                    cov_bg += (vb_3[q] - mb_wb) * dg_q;
-                                }
-                                var_g3 *= (1.0f / 9.0f); cov_rg *= (1.0f / 9.0f); cov_bg *= (1.0f / 9.0f);
-                                const float vg_sig = std::max(0.0f, var_g3 - 0.5f * nv);
-                                const float vg_gate = std::max(6.0f * nv, 1.5e-4f);
-                                float beta_r = 1.0f, beta_b = 1.0f;
-                                if (vg_sig > vg_gate) {
-                                    if (cov_rg < 0.45f * vg_sig) {
-                                        beta_r = detail::clamp01(std::max(0.0f, cov_rg) / vg_sig);
-                                    }
-                                    if (cov_bg < 0.45f * vg_sig) {
-                                        beta_b = detail::clamp01(std::max(0.0f, cov_bg) / vg_sig);
-                                    }
-                                }
-
-                                const float c_rg = wbr * cur_r - beta_r * cur_g;
-                                const float c_bg = wbb * cur_b - beta_b * cur_g;
-                                float srn = 0.0f, srm = 0.0f, sbn = 0.0f, sbm = 0.0f;
-                                for (int dy = 0; dy < 3; ++dy) {
-                                    const std::size_t ry_off = std::size_t(ys[dy]) * tw;
-                                    const float* n_rgb = rgb + (std::size_t(r0 + ys[dy]) * w_out + c0) * 3;
-                                    for (int dx = 0; dx < 3; ++dx) {
-                                        const float kw = wy3[dy] * wy3[dx];
-                                        const int cx = xs[dx];
-                                        const std::size_t np = ry_off + cx;
-                                        const float n_r_wb = wbr * n_rgb[cx * 3 + 0];
-                                        const float n_g = n_rgb[cx * 3 + 1];
-                                        const float n_b_wb = wbb * n_rgb[cx * 3 + 2];
-                                        const float ng0 = grad0[np] * inv_wbr, ng1 = grad1[np], ng2 = grad2[np] * inv_wbb;
-                                        const float nm0 = mass0[np] * inv_wbr2, nm1 = mass1[np], nm2 = mass2[np] * inv_wbb2;
-                                        if (nm0 + nm1 + nm2 > 0.0f) {
-                                            const float pi_gn = k_pi_g / std::max(1e-10f, noise.variance(n_g));
-                                            const float dg0_n = (beta_r * ng0 + ng1 + beta_b * ng2) /
-                                                                (beta_r * beta_r * nm0 + nm1 + beta_b * beta_b * nm2 + pi_gn);
-                                            const float dcr = (n_r_wb - beta_r * n_g) - c_rg;
-                                            const float dcb = (n_b_wb - beta_b * n_g) - c_bg;
-                                            const float wcr = kw * ((dcr * dcr < thr9) ? 1.0f : (thr9 / (dcr * dcr + 1e-12f)));
-                                            const float wcb = kw * ((dcb * dcb < thr9) ? 1.0f : (thr9 / (dcb * dcb + 1e-12f)));
-                                            srn += wcr * (ng0 - beta_r * nm0 * dg0_n); srm += wcr * nm0;
-                                            sbn += wcb * (ng2 - beta_b * nm2 * dg0_n); sbm += wcb * nm2;
-                                        }
-                                    }
-                                }
-                                float g1_eff = g1, m1_eff = m1, dg_parity = 0.0f, coh_m5 = 0.0f, peak_g = cur_g, edge_g2 = 0.0f;
-                                if (scale > 1) {
-                                    const int cm2 = std::max(0, c - 2), cp2 = std::min(tw - 1, c + 2);
-                                    const int xs5_t[5] = {cm2, cm, c, cp, cp2};
-                                    const int gxs5[5] = {std::max(0, gx_g - 2), std::max(0, gx_g - 1), gx_g,
-                                                         std::min(w_out - 1, gx_g + 1), std::min(w_out - 1, gx_g + 2)};
-                                    float g5[5][5];
-                                    float row_bar[5] = {}, col_bar[5] = {};
-                                    for (int dy5 = 0; dy5 < 5; ++dy5) {
-                                        const float* n_rgb5 = rgb + std::size_t(gys5[dy5]) * w_out * 3;
-                                        for (int dx5 = 0; dx5 < 5; ++dx5) {
-                                            const float v5 = n_rgb5[gxs5[dx5] * 3 + 1];
-                                            g5[dy5][dx5] = v5;
-                                            peak_g = std::max(peak_g, v5);
-                                            row_bar[dy5] += wy5[dx5] * v5;
-                                            col_bar[dx5] += wy5[dy5] * v5;
-                                        }
-                                        row_bar[dy5] *= 0.125f;
-                                    }
-                                    for (int dx5 = 0; dx5 < 5; ++dx5) col_bar[dx5] *= 0.125f;
-                                    const float gx1 = 0.5f * (col_bar[3] - col_bar[1]);
-                                    const float gy1 = 0.5f * (row_bar[3] - row_bar[1]);
-                                    const float gxx = col_bar[1] - 2.0f * col_bar[2] + col_bar[3];
-                                    const float gyy = row_bar[1] - 2.0f * row_bar[2] + row_bar[3];
-                                    const float gxy = 0.25f * (g5[3][3] - g5[3][1] - g5[1][3] + g5[1][1]);
-                                    const float Txx = gx1 * gx1 + 0.5f * (gxx * gxx + gxy * gxy);
-                                    const float Tyy = gy1 * gy1 + 0.5f * (gxy * gxy + gyy * gyy);
-                                    const float Txy = gx1 * gy1 + 0.5f * (gxx + gyy) * gxy;
-                                    const float tr_T = Txx + Tyy, df_T = Txx - Tyy;
-                                    const float disc_T = std::sqrt(std::max(0.0f, df_T * df_T + 4.0f * Txy * Txy));
-                                    const float lam1 = 0.5f * (tr_T + disc_T);
-                                    edge_g2 = gx1 * gx1 + gy1 * gy1;
-                                    const float rc0 = 0.5f * (row_bar[0] + row_bar[2]), rc1 = 0.5f * (row_bar[1] + row_bar[3]), rc2 = 0.5f * (row_bar[2] + row_bar[4]);
-                                    const float cc0 = 0.5f * (col_bar[0] + col_bar[2]), cc1 = 0.5f * (col_bar[1] + col_bar[3]), cc2 = 0.5f * (col_bar[2] + col_bar[4]);
-                                    const float gx_c = 0.5f * (cc2 - cc0), gy_c = 0.5f * (rc2 - rc0);
-                                    const float gxx_c = cc0 - 2.0f * cc1 + cc2, gyy_c = rc0 - 2.0f * rc1 + rc2;
-                                    const float Txx_c = gx_c * gx_c + 0.5f * gxx_c * gxx_c;
-                                    const float Tyy_c = gy_c * gy_c + 0.5f * gyy_c * gyy_c;
-                                    const float Txy_c = gx_c * gy_c;
-                                    const float disc_c = std::sqrt(std::max(0.0f, (Txx_c - Tyy_c) * (Txx_c - Tyy_c) + 4.0f * Txy_c * Txy_c));
-                                    const float lam2 = std::max(0.0f, 0.5f * ((Txx_c + Tyy_c) - disc_c));
-                                    float nx_m = 1.0f, ny_m = 0.0f;
-                                    if (disc_T > 1e-12f) {
-                                        const float vx = (df_T >= 0.0f) ? (0.5f * (df_T + disc_T)) : Txy;
-                                        const float vy = (df_T >= 0.0f) ? Txy : (0.5f * (-df_T + disc_T));
-                                        const float vn = std::sqrt(std::max(1e-18f, vx * vx + vy * vy));
-                                        nx_m = vx / vn; ny_m = vy / vn;
-                                    }
-                                    coh_m5 = detail::clamp01((lam1 - lam2) / (lam1 + lam2 + 0.025f * nv + 1e-12f));
-                                    const float aniso_pen = 14.0f * std::max(0.0f, lam1 - lam2);
-                                    const float iso_pen = 10.0f * lam2;
-                                    const float thr_lg = 0.25f * nv + 0.40f * lam1 + 1e-12f;
-                                    const float dg_w = 1.0f - 0.94f * coh_m5;
-                                    float sg1 = 0.0f, sm1 = 0.0f, sg_bar = 0.0f, swlg = 0.0f;
-                                    for (int dy5 = 0; dy5 < 5; ++dy5) {
-                                        const float oy = float(dy5 - 2);
-                                        const std::size_t ry5 = std::size_t(ys5_t[dy5]) * tw;
-                                        for (int dx5 = 0; dx5 < 5; ++dx5) {
-                                            const float ox = float(dx5 - 2);
-                                            const float kw5 = wy5[dy5] * wy5[dx5];
-                                            const std::size_t np5 = ry5 + xs5_t[dx5];
-                                            const float n_gv = g5[dy5][dx5];
-                                            const float dg_l = n_gv - cur_g;
-                                            const float un_m = ox * nx_m + oy * ny_m;
-                                            const float d2_s = un_m * un_m * aniso_pen + (ox * ox + oy * oy) * iso_pen + dg_w * dg_l * dg_l;
-                                            const float wlg = kw5 * ((d2_s < thr_lg) ? 1.0f : (thr_lg / (d2_s + 1e-12f)));
-                                            sg1 += wlg * grad1[np5];
-                                            sm1 += wlg * mass1[np5];
-                                            sg_bar += wlg * n_gv;
-                                            swlg += wlg;
-                                        }
-                                    }
-                                    const float inv_swlg = 1.0f / std::max(1e-6f, swlg);
-                                    g1_eff = sg1 * inv_swlg;
-                                    m1_eff = sm1 * inv_swlg;
-                                    dg_parity = 0.98f * coh_m5 * ((sg_bar * inv_swlg) - cur_g);
-                                } else {
-                                    for (int q = 0; q < 9; ++q) peak_g = std::max(peak_g, vg_3[q]);
-                                    const float gx1 = 0.5f * (vg_3[5] - vg_3[3]);
-                                    const float gy1 = 0.5f * (vg_3[7] - vg_3[1]);
-                                    edge_g2 = gx1 * gx1 + gy1 * gy1;
-                                }
-                                const float edge_k = (scale > 1) ? 0.35f : 0.12f;
-                                const float edge_reg_r = 1.0f + beta_r * beta_r * edge_k * (edge_g2 / nv);
-                                const float edge_reg_b = 1.0f + beta_b * beta_b * edge_k * (edge_g2 / nv);
-                                const float dCr_bar = srn / (srm + (k_pi_c_coarse * edge_reg_r) / nv);
-                                const float dCb_bar = sbn / (sbm + (k_pi_c_coarse * edge_reg_b) / nv);
-                                const float pi_g = k_pi_g / nv;
-                                const float pi_cr = (k_pi_c * edge_reg_r) / nv;
-                                const float pi_cb = (k_pi_c * edge_reg_b) / nv;
-                                const float alpha_r = pi_cr / (m0_wb + pi_cr);
-                                const float alpha_b = pi_cb / (m2_wb + pi_cb);
-                                const float gr_til = g0_wb - m0_wb * dCr_bar;
-                                const float gb_til = g2_wb - m2_wb * dCb_bar;
-                                const float dG = (g1_eff + alpha_r * beta_r * gr_til + alpha_b * beta_b * gb_til) /
-                                                 (m1_eff + pi_g + alpha_r * beta_r * beta_r * m0_wb + alpha_b * beta_b * beta_b * m2_wb);
-                                float dCr = dCr_bar + (gr_til - m0_wb * beta_r * dG) / (m0_wb + pi_cr);
-                                float dCb = dCb_bar + (gb_til - m2_wb * beta_b * dG) / (m2_wb + pi_cb);
-                                if (opts.sat0 < 1.0e5f && peak_g > 0.94f * opts.sat0) {
-                                    const float th = detail::clamp01((peak_g - 0.94f * opts.sat0) / std::max(1e-5f, 0.055f * opts.sat0));
-                                    const float freeze = 1.0f - th * th * (3.0f - 2.0f * th);
-                                    const float f2 = freeze * freeze;
-                                    dCr *= f2;
-                                    dCb *= f2;
-                                    dg_parity *= f2;
-                                }
-                                const float dg_tot = tile_gain * dG + std::min(1.0f, 2.5f * tile_gain) * dg_parity;
-                                const float dr = (beta_r * dg_tot + tile_gain * dCr) * inv_wbr;
-                                const float dg = dg_tot;
-                                const float db = (beta_b * dg_tot + tile_gain * dCb) * inv_wbb;
-                                dst_row[c * 3 + 0] = cur_r + dr;
-                                dst_row[c * 3 + 1] = cur_g + dg;
-                                dst_row[c * 3 + 2] = cur_b + db;
-                                local_stat.rms_update += double(dr) * dr + double(dg) * dg + double(db) * db;
-                                if (dr != 0.0f) ++local_stat.changed;
-                                if (dg != 0.0f) ++local_stat.changed;
-                                if (db != 0.0f) ++local_stat.changed;
-                            }
-                        }
-                        local_stat.peak_scratch_bytes = std::max(local_stat.peak_scratch_bytes, (gsize * 2 + plane_sz * 4) * sizeof(float));
-                        stats[ti] = local_stat;
                     }
-                });
+                    stats[ti] = local_stat;
+                }
+            });
+        };
 
-                if (b > 0) commit_batch(b - 1, tile_updated);
+        auto finalize_gls_band = [&](int nr_band) {
+            const int b_tiles = nr_band * nc;
+            const std::size_t sub_base_all = std::size_t(nr_band) * nc * heraw_m5a::kM5aTileStatsStride;
+            for (int t = 0; t < b_tiles; ++t) {
+                uint32_t* tp = band_tstats.data() + std::size_t(t) * heraw_m5a::kM5aTileStatsStride;
+                const uint32_t* sp_tile = band_tstats.data() + sub_base_all + std::size_t(t) * heraw_m5a::kM5aSubAccPerTile;
+                float a_tot = 0.0f, b_tot = 0.0f;
+                uint32_t cnt_tot = 0u;
+                for (int sb = 0; sb < heraw_m5a::kM5aSubBlocks; ++sb) {
+                    const uint32_t* sb_acc = sp_tile + std::size_t(sb) * heraw_m5a::kM5aSubAccStride;
+                    const uint32_t cnt = sb_acc[8];
+                    if (cnt == 0u) continue;
+                    const float s_vv = heraw_m5a::decode_u64_q16_f32(sb_acc[0], sb_acc[1]);
+                    const float s_vr = heraw_m5a::decode_i64_q16_f32(sb_acc[2], sb_acc[3]);
+                    const float s_uv = heraw_m5a::decode_i64_q16_f32(sb_acc[4], sb_acc[5]);
+                    const float s_ur = heraw_m5a::decode_i64_q16_f32(sb_acc[6], sb_acc[7]);
+                    float a_sb = 0.0f, b_sb = 0.0f;
+                    heraw_m5a::eval_woodbury_rank1_inner<float>(s_vv, s_vr, s_uv, s_ur, float(cnt), t_shared, a_sb, b_sb);
+                    a_tot += a_sb;
+                    b_tot += b_sb;
+                    cnt_tot += cnt;
+                }
+                a_tot = std::max(0.0f, a_tot);
+                heraw_m5a::encode_i64_q16(double(b_tot), tp[136], tp[137]);
+                heraw_m5a::encode_u64_q16(double(a_tot), tp[138], tp[139]);
+                tp[140] = cnt_tot;
+                const float b_dec = heraw_m5a::decode_i64_q16_f32(tp[136], tp[137]);
+                const float a_dec = heraw_m5a::decode_u64_q16_f32(tp[138], tp[139]);
+                const float alpha_g = heraw_m5a::eval_gls_gate_alpha<float>(b_dec, a_dec, k_gls);
+                tp[141] = uint32_t(std::lround(alpha_g * 65536.0f));
+                tp[142] = 0u;
+                tp[143] = 0u;
             }
-            if (n_batches > 0) commit_batch(n_batches - 1, tile_updated);
+        };
+
+        auto run_update_band = [&](int band_y0, int band_h, int /*tr_b0*/, int nr_band,
+                                   int rgb_in_y0, bool propose_only,
+                                   float* dst_buf, std::size_t& out_chg, double& out_rms_sq) {
+            const float inv_g = 1.0f / (262144.0f * v_scale * q_scale);
+            const float inv_m = 1.0f / (16384.0f * v_scale * q_scale);
+            const float wbr = std::max(0.25f, opts.wb_r), wbb = std::max(0.25f, opts.wb_b);
+            const float inv_wbr = 1.0f / wbr, inv_wbb = 1.0f / wbb;
+            const float inv_wbr2 = inv_wbr * inv_wbr, inv_wbb2 = inv_wbb * inv_wbb;
+            const float reg_mul = propose_only ? prop_ratio : 1.0f;
+            const float k_pi_g = k_pi_g_base * reg_mul;
+            const float k_pi_c_coarse = k_pi_c_coarse_base * reg_mul;
+            const float k_pi_c = k_pi_c_base * reg_mul;
+            const int nr_loc = std::max(1, (band_h + tile - 1) / tile);
+
+            auto eval_tile_chi2 = [&](int tr_i, int tc_i) -> float {
+                const uint32_t* tp = band_tstats.data() + std::size_t(tr_i * nc + tc_i) * heraw_m5a::kM5aTileStatsStride;
+                const uint32_t t_cnt = tp[2];
+                float t_chi2 = 0.0f;
+                if (t_cnt > 0u) {
+                    const float tot = float(tp[1]) * 4294967296.0f + float(tp[0]);
+                    t_chi2 = (tot / 256.0f) / float(t_cnt);
+                }
+                float max_sub = 0.0f;
+                for (int sb = 0; sb < 64; ++sb) {
+                    const uint32_t sc = tp[70 + sb];
+                    if (sc >= 32u) max_sub = std::max(max_sub, (float(tp[6 + sb]) / 16.0f) / float(sc));
+                }
+                return std::max(t_chi2, 0.80f * max_sub);
+            };
+            auto eval_tile_alpha = [&](int tr_i, int tc_i) -> float {
+                const uint32_t* tp = band_tstats.data() + std::size_t(tr_i * nc + tc_i) * heraw_m5a::kM5aTileStatsStride;
+                const float b_q = heraw_m5a::decode_i64_q16_f32(tp[136], tp[137]);
+                const float a_q = heraw_m5a::decode_u64_q16_f32(tp[138], tp[139]);
+                return heraw_m5a::eval_gls_gate_alpha<float>(b_q, a_q, k_gls);
+            };
+
+            const int b_tiles = nr_band * nc;
+            std::vector<double> t_rms(b_tiles, 0.0);
+            std::vector<std::size_t> t_chg(b_tiles, 0);
+            detail::run(b_tiles, execution, [&](int f, int l) {
+                for (int bi = f; bi < l; ++bi) {
+                    const int tr_loc = bi / nc;
+                    const int tc = bi % nc;
+                    const int y0_loc = tr_loc * tile;
+                    const int y1_loc = std::min(band_h, y0_loc + tile);
+                    const int x0_loc = tc * tile;
+                    const int x1_loc = std::min(w_out, x0_loc + tile);
+                    double loc_rms = 0.0;
+                    std::size_t loc_chg = 0;
+                    const float wy3[3] = {1.0f, 2.0f, 1.0f};
+                    const float wy5[5] = {1.0f, 2.0f, 2.0f, 2.0f, 1.0f};
+
+                    for (int gy = y0_loc; gy < y1_loc; ++gy) {
+                        const int in_y = gy + band_y0 - rgb_in_y0;
+                        const int gy_m1 = std::max(0, gy - 1), gy_p1 = std::min(band_h - 1, gy + 1);
+                        const int gy_m2 = std::max(0, gy - 2), gy_p2 = std::min(band_h - 1, gy + 2);
+                        const int ys3[3] = {gy_m1, gy, gy_p1};
+                        const int ys5[5] = {gy_m2, gy_m1, gy, gy_p1, gy_p2};
+
+                        const float tfy = (float(gy) + 0.5f) / float(tile) - 0.5f;
+                        const int tr0 = std::clamp(int(std::floor(tfy)), 0, nr_loc - 1);
+                        const int tr1 = std::clamp(tr0 + 1, 0, nr_loc - 1);
+                        const float wy_t = detail::clamp01(tfy - float(tr0));
+
+                        for (int gx = x0_loc; gx < x1_loc; ++gx) {
+                            const std::size_t in_off = (std::size_t(in_y) * w_out + gx) * 3;
+                            const std::size_t out_off = (std::size_t(gy) * w_out + gx) * 3;
+                            const float cur_r = rgb_band_in[in_off + 0];
+                            const float cur_g = rgb_band_in[in_off + 1];
+                            const float cur_b = rgb_band_in[in_off + 2];
+                            const std::size_t p6 = (std::size_t(gy) * w_out + gx) * 6;
+                            const float g0 = float(gm_i32[p6 + 0]) * inv_g * inv_wbr;
+                            const float g1 = float(gm_i32[p6 + 1]) * inv_g;
+                            const float g2 = float(gm_i32[p6 + 2]) * inv_g * inv_wbb;
+                            const float m0 = float(gm_i32[p6 + 3]) * inv_m * inv_wbr2;
+                            const float m1 = float(gm_i32[p6 + 4]) * inv_m;
+                            const float m2 = float(gm_i32[p6 + 5]) * inv_m * inv_wbb2;
+
+                            float tile_gain = 1.0f;
+                            if (!propose_only) {
+                                const float tfx = (float(gx) + 0.5f) / float(tile) - 0.5f;
+                                const int tc0 = std::clamp(int(std::floor(tfx)), 0, nc - 1);
+                                const int tc1 = std::clamp(tc0 + 1, 0, nc - 1);
+                                const float wx_t = detail::clamp01(tfx - float(tc0));
+                                const float c_ref = eval_tile_chi2(tr_loc, tc);
+                                const int trs[4] = {tr0, tr0, tr1, tr1};
+                                const int tcs[4] = {tc0, tc1, tc0, tc1};
+                                const float wbs[4] = {(1.0f - wy_t) * (1.0f - wx_t), (1.0f - wy_t) * wx_t,
+                                                      wy_t * (1.0f - wx_t), wy_t * wx_t};
+                                float num_a = 0.0f, den_a = 0.0f;
+                                for (int q = 0; q < 4; ++q) {
+                                    if (wbs[q] <= 0.0f) continue;
+                                    const float c_q = eval_tile_chi2(trs[q], tcs[q]);
+                                    const float dc_q = c_q - c_ref;
+                                    const float w_compat = 1.0f / (1.0f + (dc_q * dc_q) / std::max(1.0f, c_ref * c_ref));
+                                    const float a_q = (c_q > 0.5f * tau_morozov) ? eval_tile_alpha(trs[q], tcs[q]) : 0.0f;
+                                    num_a += wbs[q] * w_compat * a_q;
+                                    den_a += wbs[q] * w_compat;
+                                }
+                                const float alpha_interp = (den_a > 1e-12f) ? (num_a / den_a) : 0.0f;
+                                tile_gain = std::clamp(n_eff_mod * alpha_interp, 0.0f, 1.0f);
+                            }
+
+                            if (tile_gain <= 0.0f || (m0 + m1 + m2) <= 0.0f) {
+                                if (propose_only) {
+                                    dst_buf[out_off + 0] = 0.0f;
+                                    dst_buf[out_off + 1] = 0.0f;
+                                    dst_buf[out_off + 2] = 0.0f;
+                                } else {
+                                    dst_buf[out_off + 0] = cur_r;
+                                    dst_buf[out_off + 1] = cur_g;
+                                    dst_buf[out_off + 2] = cur_b;
+                                }
+                                continue;
+                            }
+
+                            const float nv = std::max(1e-10f, noise.variance(cur_g));
+                            const float thr9 = 9.0f * nv;
+                            const int gx_m1 = std::max(0, gx - 1), gx_p1 = std::min(w_out - 1, gx + 1);
+                            const int xs3[3] = {gx_m1, gx, gx_p1};
+
+                            float mr_wb = 0.0f, mg_3 = 0.0f, mb_wb = 0.0f;
+                            float vr_3[9], vg_3[9], vb_3[9];
+                            int k9 = 0;
+                            for (int dy = 0; dy < 3; ++dy) {
+                                const int ny_in = ys3[dy] + band_y0 - rgb_in_y0;
+                                const float* n_rgb = rgb_band_in.data() + std::size_t(ny_in) * row_floats;
+                                for (int dx = 0; dx < 3; ++dx) {
+                                    const float* px3 = n_rgb + std::size_t(xs3[dx]) * 3;
+                                    const float rv_w = wbr * px3[0], gv_w = px3[1], bv_w = wbb * px3[2];
+                                    vr_3[k9] = rv_w; vg_3[k9] = gv_w; vb_3[k9] = bv_w;
+                                    mr_wb += rv_w; mg_3 += gv_w; mb_wb += bv_w;
+                                    ++k9;
+                                }
+                            }
+                            mr_wb *= (1.0f / 9.0f); mg_3 *= (1.0f / 9.0f); mb_wb *= (1.0f / 9.0f);
+                            float cov_rg = 0.0f, cov_bg = 0.0f, var_g3 = 0.0f;
+                            for (int q = 0; q < 9; ++q) {
+                                const float dg_q = vg_3[q] - mg_3;
+                                var_g3 += dg_q * dg_q;
+                                cov_rg += (vr_3[q] - mr_wb) * dg_q;
+                                cov_bg += (vb_3[q] - mb_wb) * dg_q;
+                            }
+                            var_g3 *= (1.0f / 9.0f); cov_rg *= (1.0f / 9.0f); cov_bg *= (1.0f / 9.0f);
+                            const float vg_sig = std::max(0.0f, var_g3 - 0.5f * nv);
+                            const float vg_gate = std::max(6.0f * nv, 1.5e-4f);
+                            float beta_r = 1.0f, beta_b = 1.0f;
+                            if (vg_sig > vg_gate) {
+                                const float t_g = detail::clamp01((vg_sig - vg_gate) / vg_gate);
+                                const float g_s = t_g * t_g * (3.0f - 2.0f * t_g);
+                                if (cov_rg < 0.45f * vg_sig) {
+                                    const float raw_r = detail::clamp01(std::max(0.0f, cov_rg) / vg_sig);
+                                    const float t_c = detail::clamp01((0.45f * vg_sig - cov_rg) / (0.30f * vg_sig));
+                                    beta_r = 1.0f - (g_s * t_c * t_c * (3.0f - 2.0f * t_c)) * (1.0f - raw_r);
+                                }
+                                if (cov_bg < 0.45f * vg_sig) {
+                                    const float raw_b = detail::clamp01(std::max(0.0f, cov_bg) / vg_sig);
+                                    const float t_c = detail::clamp01((0.45f * vg_sig - cov_bg) / (0.30f * vg_sig));
+                                    beta_b = 1.0f - (g_s * t_c * t_c * (3.0f - 2.0f * t_c)) * (1.0f - raw_b);
+                                }
+                            }
+
+                            const float c_rg = wbr * cur_r - beta_r * cur_g;
+                            const float c_bg = wbb * cur_b - beta_b * cur_g;
+                            float srn = 0.0f, srm = 0.0f, sbn = 0.0f, sbm = 0.0f;
+                            for (int dy = 0; dy < 3; ++dy) {
+                                const int ny = ys3[dy];
+                                const int ny_in = ny + band_y0 - rgb_in_y0;
+                                const float* n_rgb = rgb_band_in.data() + std::size_t(ny_in) * row_floats;
+                                const std::size_t gm_ro = std::size_t(ny) * w_out;
+                                for (int dx = 0; dx < 3; ++dx) {
+                                    const int nx = xs3[dx];
+                                    const float kw = wy3[dy] * wy3[dx];
+                                    const float n_r_wb = wbr * n_rgb[std::size_t(nx) * 3 + 0];
+                                    const float n_g = n_rgb[std::size_t(nx) * 3 + 1];
+                                    const float n_b_wb = wbb * n_rgb[std::size_t(nx) * 3 + 2];
+                                    const std::size_t np6 = (gm_ro + std::size_t(nx)) * 6;
+                                    const float ng0 = float(gm_i32[np6 + 0]) * inv_g * inv_wbr;
+                                    const float ng1 = float(gm_i32[np6 + 1]) * inv_g;
+                                    const float ng2 = float(gm_i32[np6 + 2]) * inv_g * inv_wbb;
+                                    const float nm0 = float(gm_i32[np6 + 3]) * inv_m * inv_wbr2;
+                                    const float nm1 = float(gm_i32[np6 + 4]) * inv_m;
+                                    const float nm2 = float(gm_i32[np6 + 5]) * inv_m * inv_wbb2;
+                                    if (nm0 + nm1 + nm2 > 0.0f) {
+                                        const float pi_gn = k_pi_g / std::max(1e-10f, noise.variance(n_g));
+                                        const float dg0_n = (beta_r * ng0 + ng1 + beta_b * ng2) /
+                                                            (beta_r * beta_r * nm0 + nm1 + beta_b * beta_b * nm2 + pi_gn);
+                                        const float dcr = (n_r_wb - beta_r * n_g) - c_rg;
+                                        const float dcb = (n_b_wb - beta_b * n_g) - c_bg;
+                                        const float wcr = kw * ((dcr * dcr < thr9) ? 1.0f : (thr9 / (dcr * dcr + 1e-12f)));
+                                        const float wcb = kw * ((dcb * dcb < thr9) ? 1.0f : (thr9 / (dcb * dcb + 1e-12f)));
+                                        srn += wcr * (ng0 - beta_r * nm0 * dg0_n); srm += wcr * nm0;
+                                        sbn += wcb * (ng2 - beta_b * nm2 * dg0_n); sbm += wcb * nm2;
+                                    }
+                                }
+                            }
+                            float g1_eff = g1, m1_eff = m1, dg_parity = 0.0f, coh_m5 = 0.0f, peak_g = cur_g, edge_g2 = 0.0f;
+                            if (scale > 1) {
+                                const int gx_m2 = std::max(0, gx - 2), gx_p2 = std::min(w_out - 1, gx + 2);
+                                const int xs5[5] = {gx_m2, gx_m1, gx, gx_p1, gx_p2};
+                                float g5[5][5];
+                                float row_bar[5] = {}, col_bar[5] = {};
+                                for (int dy5 = 0; dy5 < 5; ++dy5) {
+                                    const int ny_in = ys5[dy5] + band_y0 - rgb_in_y0;
+                                    const float* n_rgb5 = rgb_band_in.data() + std::size_t(ny_in) * row_floats;
+                                    for (int dx5 = 0; dx5 < 5; ++dx5) {
+                                        const float v5 = n_rgb5[std::size_t(xs5[dx5]) * 3 + 1];
+                                        g5[dy5][dx5] = v5;
+                                        peak_g = std::max(peak_g, v5);
+                                        row_bar[dy5] += wy5[dx5] * v5;
+                                        col_bar[dx5] += wy5[dy5] * v5;
+                                    }
+                                    row_bar[dy5] *= 0.125f;
+                                }
+                                for (int dx5 = 0; dx5 < 5; ++dx5) col_bar[dx5] *= 0.125f;
+                                const float gx1 = 0.5f * (col_bar[3] - col_bar[1]);
+                                const float gy1 = 0.5f * (row_bar[3] - row_bar[1]);
+                                const float gxx = col_bar[1] - 2.0f * col_bar[2] + col_bar[3];
+                                const float gyy = row_bar[1] - 2.0f * row_bar[2] + row_bar[3];
+                                const float gxy = 0.25f * (g5[3][3] - g5[3][1] - g5[1][3] + g5[1][1]);
+                                const float Txx = gx1 * gx1 + 0.5f * (gxx * gxx + gxy * gxy);
+                                const float Tyy = gy1 * gy1 + 0.5f * (gxy * gxy + gyy * gyy);
+                                const float Txy = gx1 * gy1 + 0.5f * (gxx + gyy) * gxy;
+                                const float tr_T = Txx + Tyy, df_T = Txx - Tyy;
+                                const float disc_T = std::sqrt(std::max(0.0f, df_T * df_T + 4.0f * Txy * Txy));
+                                const float lam1 = 0.5f * (tr_T + disc_T);
+                                edge_g2 = gx1 * gx1 + gy1 * gy1;
+                                const float rc0 = 0.5f * (row_bar[0] + row_bar[2]), rc1 = 0.5f * (row_bar[1] + row_bar[3]), rc2 = 0.5f * (row_bar[2] + row_bar[4]);
+                                const float cc0 = 0.5f * (col_bar[0] + col_bar[2]), cc1 = 0.5f * (col_bar[1] + col_bar[3]), cc2 = 0.5f * (col_bar[2] + col_bar[4]);
+                                const float gx_c = 0.5f * (cc2 - cc0), gy_c = 0.5f * (rc2 - rc0);
+                                const float gxx_c = cc0 - 2.0f * cc1 + cc2, gyy_c = rc0 - 2.0f * rc1 + rc2;
+                                const float Txx_c = gx_c * gx_c + 0.5f * gxx_c * gxx_c;
+                                const float Tyy_c = gy_c * gy_c + 0.5f * gyy_c * gyy_c;
+                                const float Txy_c = gx_c * gy_c;
+                                const float disc_c = std::sqrt(std::max(0.0f, (Txx_c - Tyy_c) * (Txx_c - Tyy_c) + 4.0f * Txy_c * Txy_c));
+                                const float lam2 = std::max(0.0f, 0.5f * ((Txx_c + Tyy_c) - disc_c));
+                                float nx_m = 1.0f, ny_m = 0.0f;
+                                if (disc_T > 1e-12f) {
+                                    const float vx = (df_T >= 0.0f) ? (0.5f * (df_T + disc_T)) : Txy;
+                                    const float vy = (df_T >= 0.0f) ? Txy : (0.5f * (-df_T + disc_T));
+                                    const float vn = std::sqrt(std::max(1e-18f, vx * vx + vy * vy));
+                                    nx_m = vx / vn; ny_m = vy / vn;
+                                }
+                                coh_m5 = detail::clamp01((lam1 - lam2) / (lam1 + lam2 + 0.025f * nv + 1e-12f));
+                                const float aniso_pen = 14.0f * std::max(0.0f, lam1 - lam2);
+                                const float iso_pen = 10.0f * lam2;
+                                const float thr_lg = 0.25f * nv + 0.40f * lam1 + 1e-12f;
+                                const float dg_w = 1.0f - 0.94f * coh_m5;
+                                float sg1 = 0.0f, sm1 = 0.0f, sg_bar = 0.0f, swlg = 0.0f;
+                                for (int dy5 = 0; dy5 < 5; ++dy5) {
+                                    const float oy = float(dy5 - 2);
+                                    const std::size_t gm_ro5 = std::size_t(ys5[dy5]) * w_out;
+                                    for (int dx5 = 0; dx5 < 5; ++dx5) {
+                                        const float ox = float(dx5 - 2);
+                                        const float kw5 = wy5[dy5] * wy5[dx5];
+                                        const std::size_t np6 = (gm_ro5 + std::size_t(xs5[dx5])) * 6;
+                                        const float n_gv = g5[dy5][dx5];
+                                        const float dg_l = n_gv - cur_g;
+                                        const float un_m = ox * nx_m + oy * ny_m;
+                                        const float d2_s = un_m * un_m * aniso_pen + (ox * ox + oy * oy) * iso_pen + dg_w * dg_l * dg_l;
+                                        const float wlg = kw5 * ((d2_s < thr_lg) ? 1.0f : (thr_lg / (d2_s + 1e-12f)));
+                                        sg1 += wlg * (float(gm_i32[np6 + 1]) * inv_g);
+                                        sm1 += wlg * (float(gm_i32[np6 + 4]) * inv_m);
+                                        sg_bar += wlg * n_gv;
+                                        swlg += wlg;
+                                    }
+                                }
+                                const float inv_swlg = 1.0f / std::max(1e-6f, swlg);
+                                g1_eff = sg1 * inv_swlg;
+                                m1_eff = sm1 * inv_swlg;
+                                dg_parity = 0.98f * coh_m5 * ((sg_bar * inv_swlg) - cur_g);
+                            } else {
+                                for (int q = 0; q < 9; ++q) peak_g = std::max(peak_g, vg_3[q]);
+                                const float gx1 = 0.5f * (vg_3[5] - vg_3[3]);
+                                const float gy1 = 0.5f * (vg_3[7] - vg_3[1]);
+                                edge_g2 = gx1 * gx1 + gy1 * gy1;
+                            }
+                            const float edge_k = (scale > 1) ? 0.35f : 0.12f;
+                            const float edge_reg_r = 1.0f + beta_r * beta_r * edge_k * (edge_g2 / nv);
+                            const float edge_reg_b = 1.0f + beta_b * beta_b * edge_k * (edge_g2 / nv);
+                            const float dCr_bar = srn / (srm + (k_pi_c_coarse * edge_reg_r) / nv);
+                            const float dCb_bar = sbn / (sbm + (k_pi_c_coarse * edge_reg_b) / nv);
+                            const float pi_g = k_pi_g / nv;
+                            const float pi_cr = (k_pi_c * edge_reg_r) / nv;
+                            const float pi_cb = (k_pi_c * edge_reg_b) / nv;
+                            const float alpha_r = pi_cr / (m0 + pi_cr);
+                            const float alpha_b = pi_cb / (m2 + pi_cb);
+                            const float gr_til = g0 - m0 * dCr_bar;
+                            const float gb_til = g2 - m2 * dCb_bar;
+                            const float dG = (g1_eff + alpha_r * beta_r * gr_til + alpha_b * beta_b * gb_til) /
+                                             (m1_eff + pi_g + alpha_r * beta_r * beta_r * m0 + alpha_b * beta_b * beta_b * m2);
+                            float dCr = dCr_bar + (gr_til - m0 * beta_r * dG) / (m0 + pi_cr);
+                            float dCb = dCb_bar + (gb_til - m2 * beta_b * dG) / (m2 + pi_cb);
+                            if (sat0_eff < 1.0e5f && peak_g > 0.94f * sat0_eff) {
+                                const float th_s = detail::clamp01((peak_g - 0.94f * sat0_eff) / std::max(1e-5f, 0.055f * sat0_eff));
+                                const float freeze = 1.0f - th_s * th_s * (3.0f - 2.0f * th_s);
+                                const float f2 = freeze * freeze;
+                                dCr *= f2;
+                                dCb *= f2;
+                                dg_parity *= f2;
+                            }
+                            const float dg_tot = tile_gain * dG + std::min(1.0f, 2.5f * tile_gain) * dg_parity;
+                            const float dr = (beta_r * dg_tot + tile_gain * dCr) * inv_wbr;
+                            const float dg = dg_tot;
+                            const float db = (beta_b * dg_tot + tile_gain * dCb) * inv_wbb;
+                            if (propose_only) {
+                                dst_buf[out_off + 0] = dr;
+                                dst_buf[out_off + 1] = dg;
+                                dst_buf[out_off + 2] = db;
+                            } else {
+                                dst_buf[out_off + 0] = cur_r + dr;
+                                dst_buf[out_off + 1] = cur_g + dg;
+                                dst_buf[out_off + 2] = cur_b + db;
+                                loc_rms += double(dr) * dr + double(dg) * dg + double(db) * db;
+                                if (dr != 0.0f) ++loc_chg;
+                                if (dg != 0.0f) ++loc_chg;
+                                if (db != 0.0f) ++loc_chg;
+                            }
+                        }
+                    }
+                    t_rms[bi] = loc_rms;
+                    t_chg[bi] = loc_chg;
+                }
+            });
+            out_rms_sq = 0.0;
+            out_chg = 0;
+            for (int bi = 0; bi < b_tiles; ++bi) {
+                out_rms_sq += t_rms[bi];
+                out_chg += t_chg[bi];
+            }
+        };
+
+        for (int it = 0; it < iterations; ++it) {
+            int seam_rows = 0;
+            std::size_t iter_chg = 0;
+            double before_chi2 = 0.0;
+            std::size_t before_cnt = 0;
+            for (int b = 0; b < n_batches; ++b) {
+                const int tr_b0 = b * nr_band_cap, tr_b1 = std::min(nr, tr_b0 + nr_band_cap);
+                const int nr_band = tr_b1 - tr_b0;
+                const int band_y0 = tr_b0 * tile;
+                const int band_h = std::min(h_out - band_y0, nr_band * tile);
+                const int rgb_in_y0 = std::max(0, band_y0 - 6);
+                const int rgb_in_h = std::min(h_out, band_y0 + band_h + 6) - rgb_in_y0;
+
+                const int seam_copy = band_y0 - rgb_in_y0;
+                if (seam_copy > 0) {
+                    const int src_row = std::max(0, seam_rows - seam_copy);
+                    std::memcpy(rgb_band_in.data(), seam_prev6.data() + std::size_t(src_row) * row_floats,
+                                std::size_t(seam_copy) * row_floats * sizeof(float));
+                }
+                const int tail_rows = rgb_in_h - seam_copy;
+                if (tail_rows > 0) {
+                    std::memcpy(rgb_band_in.data() + std::size_t(seam_copy) * row_floats,
+                                rgb + std::size_t(band_y0) * row_floats,
+                                std::size_t(tail_rows) * row_floats * sizeof(float));
+                }
+
+                std::fill_n(band_tstats.data(), std::size_t(nr_band) * nc * heraw_m5a::kM5aTotalU32PerTile, 0u);
+                if (N >= 2) {
+                    std::fill_n(gm_i32.data(), std::size_t(band_h) * w_out * 6, 0);
+                    scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h,
+                                   0, it == 0, false, false);
+                    std::size_t dummy_chg = 0;
+                    double dummy_rms = 0.0;
+                    run_update_band(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, true,
+                                    cand_delta.data(), dummy_chg, dummy_rms);
+                    scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h,
+                                   1, it == 0, false, true);
+                    finalize_gls_band(nr_band);
+                } else {
+                    scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h,
+                                   -1, it == 0, true, false);
+                }
+
+                if (it == 0) {
+                    for (int t = 0; t < nr_band * nc; ++t) {
+                        const uint32_t* tp = band_tstats.data() + std::size_t(t) * heraw_m5a::kM5aTileStatsStride;
+                        if (tp[5] > 0u) {
+                            before_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
+                            before_cnt += tp[5];
+                        }
+                        if (tp[140] > 0u) {
+                            ++out.gls_total_tiles;
+                            if (tp[141] > 0u) ++out.gls_active_tiles;
+                        }
+                        if (opts.retain_tile_stats) {
+                            std::memcpy(out.m5a_tile_stats_it0.data() + std::size_t(tr_b0 * nc + t) * heraw_m5a::kM5aTileStatsStride,
+                                        tp, heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t));
+                        }
+                    }
+                }
+
+                if (N >= 2) {
+                    std::size_t b_chg = 0;
+                    double b_rms_sq = 0.0;
+                    run_update_band(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, false,
+                                    rgb_band_out.data(), b_chg, b_rms_sq);
+                    const int next_seam = std::min(6, band_h);
+                    std::memcpy(seam_prev6.data(),
+                                rgb + std::size_t(band_y0 + band_h - next_seam) * row_floats,
+                                std::size_t(next_seam) * row_floats * sizeof(float));
+                    seam_rows = next_seam;
+                    std::memcpy(rgb + std::size_t(band_y0) * row_floats,
+                                rgb_band_out.data(),
+                                std::size_t(band_h) * row_floats * sizeof(float));
+                    out.rms_update += b_rms_sq;
+                    out.changed += b_chg;
+                    iter_chg += b_chg;
+                }
+            }
 
             if (it == 0) {
-                double tot_chi2 = 0.0;
-                std::size_t tot_cnt = 0;
-                for (std::size_t ti = 0; ti < tile_owned_chi2.size(); ++ti) {
-                    tot_chi2 += tile_owned_chi2[ti];
-                    tot_cnt += tile_owned_cnt[ti];
-                }
-                out.before = tot_chi2;
-                out.samples = tot_cnt;
+                out.before = before_chi2;
+                out.samples = before_cnt;
+                out.peak_scratch_bytes = (rgb_band_in.size() + cand_delta.size() + rgb_band_out.size()) * sizeof(float) +
+                                         gm_i32.size() * sizeof(int32_t) + band_tstats.size() * sizeof(uint32_t);
             }
-            bool any_updated = false;
-            for (uint8_t u : tile_updated) {
-                if (u != 0) { any_updated = true; break; }
-            }
-            if (!any_updated) break;
+            if (iter_chg == 0) break;
             ++actual_iters;
         }
     }
@@ -5600,20 +6905,23 @@ inline StageStats unified_forward_gls(
                         const float disc = std::sqrt(std::max(0.0f, df * df + 4.0f * gxy * gxy));
                         const float sig2_sq = std::max(0.0f, 0.5f * ((gxx + gyy) - disc));
                         const float nv = noise.variance(mg);
-                        if (sig2_sq <= 1e-12f && vg <= 1e-12f) continue;
+                        if (sig2_sq <= 1e-18f && vg <= 1e-18f) continue;
 
-                        const float slp_r = crg / (vg + 0.5f * nv + 1e-12f);
-                        const float slp_b = cbg / (vg + 0.5f * nv + 1e-12f);
+                        const float slp_r = crg / (vg + 0.5f * nv + 1e-18f);
+                        const float slp_b = cbg / (vg + 0.5f * nv + 1e-18f);
                         const float vr_perp = std::max(0.0f, (vr_s - slp_r * crg) * (1.0f / 8.0f));
                         const float vb_perp = std::max(0.0f, (vb_s - slp_b * cbg) * (1.0f / 8.0f));
-                        const float w_nr = (3.0f * nv) / (vr_perp + 3.0f * nv + 1e-14f);
-                        const float w_nb = (3.0f * nv) / (vb_perp + 3.0f * nv + 1e-14f);
+                        const float iso_k = (vg <= 3.0f * nv) ? 1.5f : 3.0f;
+                        const float w_nr = (iso_k * nv) / (vr_perp + iso_k * nv + 1e-20f);
+                        const float w_nb = (iso_k * nv) / (vb_perp + iso_k * nv + 1e-20f);
                         const float* p0 = buf_c.data() + c * 3;
                         const float dg0 = p0[1] - mg;
                         const float res_r = p0[0] - (mr + slp_r * dg0);
                         const float res_b = p0[2] - (mb + slp_b * dg0);
-                        const float ratio = sig2_sq / (sig2_sq + std::max(1e-10f, 2.0f * nv));
-                        const float pull = fc * opts.jacobian_prox_strength * ratio;
+                        const float ratio = sig2_sq / (sig2_sq + std::max(1e-18f, 2.0f * nv));
+                        const float t_fc = detail::clamp01((fc - 0.12f) * (1.0f / 0.38f));
+                        const float fc_eff = fc * t_fc * t_fc * (3.0f - 2.0f * t_fc);
+                        const float pull = fc_eff * opts.jacobian_prox_strength * ratio;
                         const float dr = -(pull * w_nr) * res_r;
                         const float db = -(pull * w_nb) * res_b;
                         dst_row[c * 3 + 0] = p0[0] + dr;
@@ -5690,17 +6998,24 @@ inline StageStats terminal_optical_deconvolve(
     if (!input_zones.empty() && zones.empty() && opts.olpf_mode == 0) return result;
     if (input_zones.empty() && opts.olpf_mode == 0 && opts.psf_sigma_2x <= 0.0f) return result;
 
-    constexpr int CORE = 40;
-    constexpr int HALO = 12;
-    constexpr int FFT_N = 64; // CORE + 2*HALO
-    const int nr = (h + CORE - 1) / CORE;
-    const int nc = (w + CORE - 1) / CORE;
-    const int strip_rows = std::min(h, CORE + 2 * HALO);
-    std::vector<float> strip(std::size_t(strip_rows) * w * 3);
+    constexpr int STEP = heraw_m5b::kPouStep;
+    constexpr int FFT_N = heraw_m5b::kPouFftN;
+    const int n_strips = (h + STEP - 1) / STEP;
+    const int nc_pou = (w + STEP - 1) / STEP + 1;
+    const int nc_40 = (w + 39) / 40;
+    const int max_in_rows = std::max(64, int((128ULL << 20) / std::size_t(std::max(1, w * 12))));
+    const int nq_band_cap = std::max(1, std::min({n_strips, (w <= 4096 ? 64 : 16), std::max(1, (max_in_rows - 64) / STEP)}));
+    const int max_band_h = std::min(h, nq_band_cap * STEP);
+    const int max_in_h = std::min(h, std::max(64, max_band_h + 64));
+    const std::size_t row_floats = std::size_t(w) * 3;
+    const int n_batches = (n_strips + nq_band_cap - 1) / nq_band_cap;
 
     const float sig_tgt = (opts.out_scale == 2) ? 0.50f : 0.36f;
+    const float psf_sigma_tile = (opts.out_scale == 2) ? opts.psf_sigma_2x : (0.5f * opts.psf_sigma_2x);
     const float max_boost = 1.0f + 0.24f * std::sqrt(float(opts.psf_iters)) * str;
     const double two_pi_over_n = 2.0 * std::numbers::pi_v<double> / double(FFT_N);
+    float pou_w[FFT_N];
+    for (int i = 0; i < FFT_N; ++i) pou_w[i] = heraw_m5b::pou_hann64(i);
 
     struct alignas(64) TileWork {
         float rr[4096]{}, rg[4096]{}, rb[4096]{};
@@ -5708,620 +7023,801 @@ inline StageStats terminal_optical_deconvolve(
         float fg_re[4096]{}, fg_im[4096]{};
         float fb_re[4096]{}, fb_im[4096]{};
         float col_re[64]{}, col_im[64]{};
-        float y_wb[4096]{}, prom_p[4096]{}, prom_v[4096]{};
     };
-    std::vector<StageStats> tile_stats(std::size_t(nr) * nc);
 
-    int prev_top = 0, prev_bot = 0;
-    for (int tr = 0; tr < nr; ++tr) {
-        const int core_top = tr * CORE, core_bot = std::min(h, core_top + CORE);
-    int min_gy = core_top - HALO;
-    if (core_top - HALO + FFT_N - 1 >= h) {
-        for (int r = 0; r < FFT_N; ++r)
-            min_gy = std::min(min_gy, detail::reflect_clamp(core_top - HALO + r, h));
-    }
-    const int strip_top = std::max(0, min_gy);
-        const int strip_bot = std::min(h, core_bot + HALO);
-        const int overlap = std::max(0, prev_bot - strip_top);
-        if (overlap > 0) {
-            std::memmove(strip.data(), strip.data() + std::size_t(strip_top - prev_top) * w * 3,
-                         std::size_t(overlap) * w * 3 * sizeof(float));
+    std::vector<float> band_in(std::size_t(max_in_h) * row_floats, 0.0f);
+    std::vector<float> band_dec(std::size_t(max_band_h) * row_floats, 0.0f);
+    std::vector<float> band_tact(std::size_t(nq_band_cap + 1) * nc_pou, 0.0f);
+    std::vector<float> seam_prev64(64 * row_floats, 0.0f);
+    int seam_rows = 0;
+
+    for (int b = 0; b < n_batches; ++b) {
+        const int qb0 = b * nq_band_cap;
+        const int nq_band = std::min(n_strips - qb0, nq_band_cap);
+        const int nr_band = nq_band + 1;
+        const int band_y0 = qb0 * STEP;
+        const int band_h = std::min(h - band_y0, nq_band * STEP);
+        int min_gy = std::max(0, band_y0 - 32);
+        int max_gy = std::min(h - 1, band_y0 + band_h - 1);
+        for (int y = band_y0 - 32; y <= band_y0 + nq_band * STEP + 31; ++y) {
+            const int ry = detail::reflect_clamp(y, h);
+            min_gy = std::min(min_gy, ry);
+            max_gy = std::max(max_gy, ry);
         }
-        for (int y = strip_top + overlap; y < strip_bot; ++y) {
-            std::copy_n(rgb + std::size_t(y) * w * 3, std::size_t(w) * 3,
-                        strip.data() + std::size_t(y - strip_top) * w * 3);
+        const int in_y0 = min_gy;
+        const int in_h = max_gy - min_gy + 1;
+        if (int(band_in.size()) < int(std::size_t(in_h) * row_floats)) {
+            band_in.resize(std::size_t(in_h) * row_floats, 0.0f);
         }
-        prev_top = strip_top; prev_bot = strip_bot;
 
-        detail::run(nc, execution, [&](int first, int last) {
-            auto tw_ptr = std::make_unique<TileWork>();
-            TileWork& tw = *tw_ptr;
-            for (int tc = first; tc < last; ++tc) {
-                auto& stat = tile_stats[std::size_t(tr) * nc + tc];
-                const int core_left = tc * CORE, core_right = std::min(w, core_left + CORE);
-                const int core_h = core_bot - core_top, core_w = core_right - core_left;
-                const int tile_y0 = core_top - HALO, tile_x0 = core_left - HALO;
-                const float norm_cy = float(core_top + core_bot) * 0.5f / float(h);
-                const float norm_cx = float(core_left + core_right) * 0.5f / float(w);
+        const int seam_copy = std::min(seam_rows, std::max(0, band_y0 - in_y0));
+        if (seam_copy > 0) {
+            const int src_row = std::max(0, seam_rows - seam_copy);
+            std::memcpy(band_in.data(), seam_prev64.data() + std::size_t(src_row) * row_floats,
+                        std::size_t(seam_copy) * row_floats * sizeof(float));
+        }
+        const int tail_rows = in_h - seam_copy;
+        if (tail_rows > 0) {
+            std::memcpy(band_in.data() + std::size_t(seam_copy) * row_floats,
+                        rgb + std::size_t(in_y0 + seam_copy) * row_floats,
+                        std::size_t(tail_rows) * row_floats * sizeof(float));
+        }
 
-                // Load Green 64x64 patch first and compute g_mean
-                double g_mean = 0.0;
-                for (int r = 0; r < FFT_N; ++r) {
-                    const int gy = detail::reflect_clamp(tile_y0 + r, h);
-                    const int sy = std::max(0, std::min(strip_bot - strip_top - 1, gy - strip_top));
-                    const float* srow = strip.data() + std::size_t(sy) * w * 3;
-                    const std::size_t roff = std::size_t(r) * FFT_N;
-                    for (int c = 0; c < FFT_N; ++c) {
-                        const int gx = detail::reflect_clamp(tile_x0 + c, w);
-                        const float gv = srow[gx * 3 + 1];
-                        tw.rg[roff + c] = gv;
-                        g_mean += double(gv);
-                    }
+        std::fill_n(band_dec.data(), std::size_t(band_h) * row_floats, 0.0f);
+        std::fill_n(band_tact.data(), std::size_t(nr_band) * nc_pou, 0.0f);
+
+        auto accum_pou_orig = [&](int tile_y0, int tile_x0) {
+            for (int r = 0; r < FFT_N; ++r) {
+                const int gy = tile_y0 + r;
+                if (gy < band_y0 || gy >= band_y0 + band_h) continue;
+                const float wy = pou_w[r];
+                const int sy = std::clamp(gy - in_y0, 0, in_h - 1);
+                const float* srow = band_in.data() + std::size_t(sy) * row_floats;
+                float* drow = band_dec.data() + std::size_t(gy - band_y0) * row_floats;
+                for (int c = 0; c < FFT_N; ++c) {
+                    const int gx = tile_x0 + c;
+                    if (gx < 0 || gx >= w) continue;
+                    const float wgt = wy * pou_w[c];
+                    drow[gx * 3 + 0] += wgt * srow[gx * 3 + 0];
+                    drow[gx * 3 + 1] += wgt * srow[gx * 3 + 1];
+                    drow[gx * 3 + 2] += wgt * srow[gx * 3 + 2];
                 }
-                g_mean /= double(FFT_N * FFT_N);
+            }
+        };
 
-                // Forward 2D FFT on Green first for bokeh/noise early-out
-                for (int r = 0; r < FFT_N; ++r) {
-                    float reg[64], img[64]{};
-                    const std::size_t roff = std::size_t(r) * FFT_N;
-                    std::copy_n(tw.rg + roff, FFT_N, reg);
-                    detail::fft64_complex(reg, img, false);
-                    std::copy_n(reg, FFT_N, tw.fg_re + roff);
-                    std::copy_n(img, FFT_N, tw.fg_im + roff);
-                }
-                auto col_fft = [&](float* f_re, float* f_im, bool inv) {
-                    for (int kx = 0; kx < FFT_N; ++kx) {
-                        for (int ky = 0; ky < FFT_N; ++ky) {
-                            tw.col_re[ky] = f_re[std::size_t(ky) * FFT_N + kx];
-                            tw.col_im[ky] = f_im[std::size_t(ky) * FFT_N + kx];
-                        }
-                        detail::fft64_complex(tw.col_re, tw.col_im, inv);
-                        for (int ky = 0; ky < FFT_N; ++ky) {
-                            f_re[std::size_t(ky) * FFT_N + kx] = tw.col_re[ky];
-                            f_im[std::size_t(ky) * FFT_N + kx] = tw.col_im[ky];
-                        }
-                    }
-                };
-                col_fft(tw.fg_re, tw.fg_im, false);
+        for (int py = 0; py < 2; ++py) {
+            for (int px = 0; px < 2; ++px) {
+                const int pr_cnt = (nr_band - py + 1) / 2;
+                const int pc_cnt = (nc_pou - px + 1) / 2;
+                const int p_tot = pr_cnt * pc_cnt;
+                if (p_tot <= 0) continue;
+                detail::run(p_tot, execution, [&](int f, int l) {
+                    auto tw_ptr = std::make_unique<TileWork>();
+                    TileWork& tw = *tw_ptr;
+                    for (int idx_p = f; idx_p < l; ++idx_p) {
+                        const int tr_loc = py + 2 * (idx_p / pc_cnt);
+                        const int tc = px + 2 * (idx_p % pc_cnt);
+                        const int tr = qb0 + tr_loc;
+                        const int tile_y0 = tr * STEP - STEP;
+                        const int tile_x0 = tc * STEP - STEP;
+                        const int box_top = std::clamp(tile_y0 + 12, 0, h - 1);
+                        const int box_bot = std::clamp(tile_y0 + 52, box_top + 1, h);
+                        const int box_left = std::clamp(tile_x0 + 12, 0, w - 1);
+                        const int box_right = std::clamp(tile_x0 + 52, box_left + 1, w);
+                        const int eff_full_h = (opts.full_h > 0) ? opts.full_h : h;
+                        const float norm_cy = (float(opts.origin_y) + float(box_top + box_bot) * 0.5f) / float(eff_full_h);
+                        const float norm_cx = float(box_left + box_right) * 0.5f / float(w);
 
-                double hf_sum = 0.0, b_sum[3]{};
-                int hf_cnt = 0, b_cnt[3]{};
-                for (int ky = 0; ky < FFT_N; ++ky) {
-                    const int sy = (ky <= 32) ? ky : (ky - 64);
-                    for (int kx = 0; kx < FFT_N; ++kx) {
-                        const int sx = (kx <= 32) ? kx : (kx - 64);
-                        const int r2 = sy * sy + sx * sx;
-                        if (r2 == 0) continue;
-                        const std::size_t idx = std::size_t(ky) * FFT_N + kx;
-                        const double p = double(tw.fg_re[idx]) * tw.fg_re[idx] + double(tw.fg_im[idx]) * tw.fg_im[idx];
-                        if (r2 >= 36 && r2 <= 400) {
-                            hf_sum += p;
-                            ++hf_cnt;
-                        }
-                        const int b = (r2 <= 36) ? 0 : ((r2 <= 196) ? 1 : 2);
-                        b_sum[b] += p;
-                        ++b_cnt[b];
-                    }
-                }
-                const float var_g = noise.variance(float(g_mean));
-                const float p_hf = hf_cnt > 0 ? float(hf_sum / double(hf_cnt)) : 0.0f;
-                const float p_nse = float(FFT_N * FFT_N) * var_g;
-                const float g_bokeh_spec = opts.is_astro ? 1.0f : detail::clamp01((p_hf - 2.0f * p_nse) / (2.0f * p_nse + 1e-12f));
-                const float alpha = str * g_bokeh_spec;
-
-                float focus_gate_max = 1.0f;
-                float tile_n_eff = opts.n_eff_burst;
-                float tile_phi = 1.0f;
-                const bool has_half_grid = (opts.focus_h > 0 && opts.focus_w > 0);
-                const bool has_focus = (opts.focus_half != nullptr && has_half_grid && !opts.is_astro);
-                const float f_scale_y = has_half_grid ? (float(opts.focus_h) / float(h)) : 0.0f;
-                const float f_scale_x = has_half_grid ? (float(opts.focus_w) / float(w)) : 0.0f;
-                if (has_half_grid && (has_focus || opts.n_eff_half != nullptr || opts.phi_half != nullptr)) {
-                    if (has_focus) focus_gate_max = 0.0f;
-                    double ne_sum = 0.0, ph_sum = 0.0;
-                    int hm_cnt = 0;
-                    const int fy0 = std::max(0, int(std::floor((float(core_top) + 0.5f) * f_scale_y - 0.5f)));
-                    const int fy1 = std::min(opts.focus_h - 1, int(std::floor((float(core_bot - 1) + 0.5f) * f_scale_y - 0.5f)) + 1);
-                    const int fx0 = std::max(0, int(std::floor((float(core_left) + 0.5f) * f_scale_x - 0.5f)));
-                    const int fx1 = std::min(opts.focus_w - 1, int(std::floor((float(core_right - 1) + 0.5f) * f_scale_x - 0.5f)) + 1);
-                    for (int fy_i = fy0; fy_i <= fy1; ++fy_i) {
-                        const std::size_t h_roff = std::size_t(fy_i) * opts.focus_w;
-                        for (int fx_i = fx0; fx_i <= fx1; ++fx_i) {
-                            if (has_focus) {
-                                focus_gate_max = std::max(focus_gate_max, detail::clamp01((opts.focus_half[h_roff + fx_i] - 0.02f) / 0.12f));
-                            }
-                            if (opts.n_eff_half) ne_sum += double(opts.n_eff_half[h_roff + fx_i]);
-                            if (opts.phi_half) ph_sum += double(opts.n_eff_half ? opts.phi_half[h_roff + fx_i] : opts.phi_half[h_roff + fx_i]);
-                            ++hm_cnt;
-                        }
-                    }
-                    if (hm_cnt > 0) {
-                        if (opts.n_eff_half) tile_n_eff = float(ne_sum / double(hm_cnt));
-                        if (opts.phi_half) tile_phi = float(ph_sum / double(hm_cnt));
-                    }
-                }
-                const float mf_snr_gate = detail::clamp01((tile_n_eff - 1.05f) * (1.0f / 2.95f)) *
-                    ((opts.out_scale == 2 && opts.phi_half != nullptr) ? detail::clamp01(tile_phi * (1.0f / 0.35f)) : 1.0f);
-                const float eff_shelf_k = opts.photo_shelf_k * mf_snr_gate;
-                if (str * focus_gate_max <= 1e-4f) {
-                    stat.samples += std::size_t(core_h) * core_w * 3;
-                    continue;
-                }
-
-                // Load R/B 64x64 patch and run packed R + i*B 2D FFT so each channel uses its own spectral SNR
-                double r_acc = 0.0, b_acc = 0.0;
-                for (int r = 0; r < FFT_N; ++r) {
-                    const int gy = detail::reflect_clamp(tile_y0 + r, h);
-                    const int sy = std::max(0, std::min(strip_bot - strip_top - 1, gy - strip_top));
-                    const float* srow = strip.data() + std::size_t(sy) * w * 3;
-                    const std::size_t roff = std::size_t(r) * FFT_N;
-                    float re1[64], im1[64];
-                    for (int c = 0; c < FFT_N; ++c) {
-                        const int gx = detail::reflect_clamp(tile_x0 + c, w);
-                        const float rv = srow[gx * 3 + 0];
-                        const float bv = srow[gx * 3 + 2];
-                        tw.rr[roff + c] = rv;
-                        tw.rb[roff + c] = bv;
-                        r_acc += double(rv);
-                        b_acc += double(bv);
-                        re1[c] = rv;
-                        im1[c] = bv;
-                    }
-                    detail::fft64_complex(re1, im1, false);
-                    tw.fr_re[roff] = re1[0]; tw.fr_im[roff] = 0.0f;
-                    tw.fb_re[roff] = im1[0]; tw.fb_im[roff] = 0.0f;
-                    for (int k = 1; k < FFT_N; ++k) {
-                        const int kc = FFT_N - k;
-                        tw.fr_re[roff + k] = 0.5f * (re1[k] + re1[kc]);
-                        tw.fr_im[roff + k] = 0.5f * (im1[k] - im1[kc]);
-                        tw.fb_re[roff + k] = 0.5f * (im1[k] + im1[kc]);
-                        tw.fb_im[roff + k] = 0.5f * (re1[kc] - re1[k]);
-                    }
-                }
-                col_fft(tw.fr_re, tw.fr_im, false);
-                col_fft(tw.fb_re, tw.fb_im, false);
-
-                double hf_sum_c[3] = {0.0, hf_sum, 0.0};
-                double b_sum_c[3][3] = {{0, 0, 0}, {b_sum[0], b_sum[1], b_sum[2]}, {0, 0, 0}};
-                for (int ky = 0; ky < FFT_N; ++ky) {
-                    const int sy = (ky <= 32) ? ky : (ky - 64);
-                    for (int kx = 0; kx < FFT_N; ++kx) {
-                        const int sx = (kx <= 32) ? kx : (kx - 64);
-                        const int r2 = sy * sy + sx * sx;
-                        if (r2 == 0) continue;
-                        const std::size_t idx = std::size_t(ky) * FFT_N + kx;
-                        const double pr = double(tw.fr_re[idx]) * tw.fr_re[idx] + double(tw.fr_im[idx]) * tw.fr_im[idx];
-                        const double pb = double(tw.fb_re[idx]) * tw.fb_re[idx] + double(tw.fb_im[idx]) * tw.fb_im[idx];
-                        if (r2 >= 36 && r2 <= 400) {
-                            hf_sum_c[0] += pr;
-                            hf_sum_c[2] += pb;
-                        }
-                        const int bb = (r2 <= 36) ? 0 : ((r2 <= 196) ? 1 : 2);
-                        b_sum_c[0][bb] += pr;
-                        b_sum_c[2][bb] += pb;
-                    }
-                }
-                const float wb_r_snr = std::max(0.25f, opts.wb_r);
-                const float wb_b_snr = std::max(0.25f, opts.wb_b);
-                const double wbr2_d = double(wb_r_snr) * double(wb_r_snr);
-                const double wbb2_d = double(wb_b_snr) * double(wb_b_snr);
-                hf_sum_c[0] *= wbr2_d;
-                hf_sum_c[2] *= wbb2_d;
-                for (int bb = 0; bb < 3; ++bb) {
-                    b_sum_c[0][bb] *= wbr2_d;
-                    b_sum_c[2][bb] *= wbb2_d;
-                }
-                const float r_mean = float(r_acc * (1.0 / 4096.0));
-                const float b_mean = float(b_acc * (1.0 / 4096.0));
-                const float p_nse_c[3] = {
-                    float(FFT_N * FFT_N) * noise.variance(r_mean * wb_r_snr),
-                    p_nse,
-                    float(FFT_N * FFT_N) * noise.variance(b_mean * wb_b_snr)
-                };
-                float alpha_c[3] = {0.0f, alpha, 0.0f};
-                for (int ch = 0; ch < 3; ch += 2) {
-                    const float phf_c = hf_cnt > 0 ? float(hf_sum_c[ch] / double(hf_cnt)) : 0.0f;
-                    const float bok_c = opts.is_astro ? 1.0f : detail::clamp01((phf_c - 2.0f * p_nse_c[ch]) / (2.0f * p_nse_c[ch] + 1e-12f));
-                    alpha_c[ch] = str * bok_c;
-                }
-                const float alpha_max = std::max(alpha_c[1], std::max(alpha_c[0], alpha_c[2]));
-                if (alpha_max * focus_gate_max <= 1e-4f) {
-                    stat.samples += std::size_t(core_h) * core_w * 3;
-                    continue;
-                }
-
-                // Interpolate 3-channel PSF parameters for active tile (respecting per-tile .nlens field-hull mask)
-                const bool tile_use_primary = (opts.nlens_tile_mask == nullptr) ||
-                                              (opts.nlens_tile_mask[std::size_t(tr) * nc + tc] != 0);
-                const std::vector<OpticalZone3Ch>& active_zones = tile_use_primary ? zones : fb_zones;
-                float sig_maj = (opts.out_scale == 2 ? opts.psf_sigma_2x : 0.5f * opts.psf_sigma_2x);
-                float sig_min = sig_maj, ang = 0.0f;
-                float sig_rgb[3] = {sig_maj, sig_maj, sig_maj};
-                std::vector<float> z_wgt(active_zones.size(), 0.0f);
-                bool use_complex_otf = tile_use_primary && !active_zones.empty();
-                if (!active_zones.empty()) {
-                    double sw = 0.0, smaj = 0.0, smin = 0.0, sc2 = 0.0, ss2 = 0.0;
-                    double sc_ch[3] = {};
-                    for (std::size_t zi = 0; zi < active_zones.size(); ++zi) {
-                        const auto& z = active_zones[zi];
-                        if (!z.otf_re64 || !z.otf_im64) use_complex_otf = false;
-                        const float dx = norm_cx - z.cx, dy = norm_cy - z.cy;
-                        const double wz = 1.0 / (double(dx * dx + dy * dy) + 0.04);
-                        z_wgt[zi] = float(wz);
-                        sw += wz;
-                        smaj += wz * double(z.sigma_major_px);
-                        smin += wz * double(z.sigma_minor_px);
-                        sc2 += wz * std::cos(2.0 * double(z.angle_rad));
-                        ss2 += wz * std::sin(2.0 * double(z.angle_rad));
-                        for (int k = 0; k < 3; ++k) {
-                            const float scv = (z.sigma_rgb_px[k] > 0.0f) ? z.sigma_rgb_px[k] : z.sigma_major_px;
-                            sc_ch[k] += wz * double(scv);
-                        }
-                    }
-                    const double invw = 1.0 / sw;
-                    for (float& zw : z_wgt) zw *= float(invw);
-                    sig_maj = float(smaj * invw);
-                    sig_min = float(smin * invw);
-                    ang = 0.5f * float(std::atan2(ss2, sc2));
-                    for (int k = 0; k < 3; ++k) sig_rgb[k] = float(sc_ch[k] * invw);
-                } else if (!tile_use_primary && opts.olpf_mode == 0 && opts.psf_sigma_2x <= 0.0f) {
-                    stat.samples += std::size_t(core_h) * core_w * 3;
-                    continue;
-                }
-                const float s_g_ref = std::max(0.01f, sig_rgb[1]);
-                const float ratio_r = sig_rgb[0] / s_g_ref;
-                const float ratio_b = sig_rgb[2] / s_g_ref;
-                auto eff_var = [&](float sc) -> std::pair<float, float> {
-                    const float sr_maj = sig_maj * sc, sr_min = sig_min * sc;
-                    return {
-                        std::max(0.0f, sr_maj * sr_maj - sig_tgt * sig_tgt),
-                        std::max(0.0f, sr_min * sr_min - sig_tgt * sig_tgt)
-                    };
-                };
-                const auto [vg_maj2, vg_min2] = eff_var(1.0f);
-                const auto [vr_maj2, vr_min2] = eff_var(ratio_r);
-                const auto [vb_maj2, vb_min2] = eff_var(ratio_b);
-
-                // Smooth C1 log-radial regularization + A9 complex safety disk Wiener restoration (per channel)
-                const float reg_mul = std::max(0.25f, opts.m5a_gamma);
-                float lambda_bc[3][3]{};
-                for (int ch = 0; ch < 3; ++ch) {
-                    const float phf_ch = (hf_cnt > 0) ? float(hf_sum_c[ch] / double(hf_cnt)) : 0.0f;
-                    for (int b = 0; b < 3; ++b) {
-                        const float pb = (b_cnt[b] > 0) ? float(b_sum_c[ch][b] / double(b_cnt[b])) : phf_ch;
-                        const float snr_b = detail::clamp01((pb - p_nse_c[ch]) / (10.0f * p_nse_c[ch] + 1e-12f));
-                        lambda_bc[ch][b] = (0.045f + (0.065f + 0.025f * float(b)) * (1.0f - snr_b)) * reg_mul;
-                    }
-                }
-                const float cs = std::cos(ang), sn = std::sin(ang);
-                const float olpf_c0 = (opts.olpf_mode == 1) ? 0.45f : ((opts.olpf_mode == 2) ? 0.15f : 1.0f);
-                const float olpf_d = (opts.olpf_mode == 1 ? 0.48f : 0.55f) * float(opts.out_scale);
-                const bool eff_inc_pix_ap = tile_use_primary && opts.includes_pix_ap;
-                const bool apply_pix_sinc = !eff_inc_pix_ap && (use_complex_otf || active_zones.empty());
-                const float pix_scale = (use_complex_otf ? 0.50f : 0.41f) * float(opts.out_scale);
-                const float r_disk_c[3] = {
-                    alpha_c[0] * std::max(0.0f, max_boost - 1.0f),
-                    alpha_c[1] * std::max(0.0f, max_boost - 1.0f),
-                    alpha_c[2] * std::max(0.0f, max_boost - 1.0f)
-                };
-                auto sinc_1 = [](float t) noexcept -> float {
-                    const float at = std::fabs(t);
-                    return (at > 1e-4f) ? (std::sin(at) / at) : (1.0f - (1.0f / 6.0f) * at * at);
-                };
-                auto eval_a9_wiener = [&](float a_ch, float r_dsk, float h_re, float h_im, float lam, float t_sh, float& out_wr, float& out_wi) noexcept {
-                    const float h2 = h_re * h_re + h_im * h_im;
-                    const float denom = std::max(1e-12f, h2 + lam);
-                    const float w_raw_re = (h_re * t_sh + lam) / denom;
-                    const float w_raw_im = (-h_im * t_sh) / denom;
-                    float dw_re = a_ch * (w_raw_re - 1.0f);
-                    float dw_im = a_ch * w_raw_im;
-                    const float dw_mag = std::sqrt(dw_re * dw_re + dw_im * dw_im);
-                    if (dw_mag > r_dsk && dw_mag > 1e-12f) {
-                        const float sc = r_dsk / dw_mag;
-                        dw_re *= sc;
-                        dw_im *= sc;
-                    }
-                    out_wr = 1.0f + dw_re;
-                    out_wi = dw_im;
-                };
-                auto apply_a9_complex = [&](int ch, float& f_re, float& f_im, float h_re, float h_im, float lam, float t_shelf) noexcept {
-                    if (alpha_c[ch] <= 1e-5f) return;
-                    float wr = 1.0f, wi = 0.0f;
-                    eval_a9_wiener(alpha_c[ch], r_disk_c[ch], h_re, h_im, lam, 1.0f, wr, wi);
-                    if (t_shelf > 1.00001f) {
-                        float w1_r = 1.0f, w1_i = 0.0f;
-                        eval_a9_wiener(alpha_c[ch], r_disk_c[ch], h_re, h_im, lam, t_shelf, w1_r, w1_i);
-                        const float dr = w1_r - wr, di = w1_i - wi;
-                        const float w0_sq = std::max(1e-12f, wr * wr + wi * wi);
-                        // d_rel = (W1 - W0) / W0; enforce |W0 + g(W1 - W0)|^2 <= (1 + b_rel)|W0|^2 (b_rel=0.1995 -> <= +0.79 dB)
-                        const float rel_r = (dr * wr + di * wi) / w0_sq;
-                        const float rel_i = (di * wr - dr * wi) / w0_sq;
-                        const float a_sq = rel_r * rel_r + rel_i * rel_i;
-                        constexpr float b_rel = 0.1995f;
-                        float g_step = 1.0f;
-                        if (a_sq > 1e-12f && (2.0f * rel_r + a_sq) > b_rel) {
-                            const float disc = std::max(0.0f, rel_r * rel_r + a_sq * b_rel);
-                            g_step = std::clamp((-rel_r + std::sqrt(disc)) / a_sq, 0.0f, 1.0f);
-                        }
-                        wr += g_step * dr;
-                        wi += g_step * di;
-                    }
-                    const float nr_v = f_re * wr - f_im * wi;
-                    const float ni_v = f_re * wi + f_im * wr;
-                    f_re = nr_v;
-                    f_im = ni_v;
-                };
-                auto interp_lam = [&](int ch, float lr) noexcept -> float {
-                    if (lr <= 4.615121f) {
-                        const float tl = detail::clamp01((lr - 2.833213f) * (1.0f / 1.781908f));
-                        return lambda_bc[ch][0] + (tl * tl * (3.0f - 2.0f * tl)) * (lambda_bc[ch][1] - lambda_bc[ch][0]);
-                    }
-                    const float tl = detail::clamp01((lr - 4.615121f) * (1.0f / 1.378840f));
-                    return lambda_bc[ch][1] + (tl * tl * (3.0f - 2.0f * tl)) * (lambda_bc[ch][2] - lambda_bc[ch][1]);
-                };
-
-                for (int ky = 0; ky < FFT_N; ++ky) {
-                    const int sy = (ky <= 32) ? ky : (ky - 64);
-                    const float u = float(double(sy) * two_pi_over_n);
-                    for (int kx = 0; kx < FFT_N; ++kx) {
-                        const int sx = (kx <= 32) ? kx : (kx - 64);
-                        const int r2 = sy * sy + sx * sx;
-                        if (r2 == 0) continue;
-                        const float lr = std::log(1.0f + float(r2));
-                        const float lam_r = interp_lam(0, lr);
-                        const float lam_g = interp_lam(1, lr);
-                        const float lam_b = interp_lam(2, lr);
-                        const float v = float(double(sx) * two_pi_over_n);
-                        const float w_rad = std::sqrt(u * u + v * v);
-                        float t_shelf = 1.0f;
-                        if (eff_shelf_k > 0.0f) {
-                            float dir_g = 1.0f;
-                            if (opts.out_scale == 2 && w_rad > 1.5707963f) {
-                                float ang_f = std::atan2(std::fabs(u), std::fabs(v));
-                                if (u * v < 0.0f) ang_f = 3.14159265f - ang_f;
-                                const int sec = int(std::floor((ang_f + 0.3926991f) * (1.0f / 0.7853982f))) & 3;
-                                dir_g = detail::clamp01(opts.dir_ident_gate[sec]);
-                            }
-                            const float ts = detail::clamp01((w_rad - 0.376991f) * (1.0f / 1.822124f));
-                            const float sb = std::sin(3.14159265f * ts);
-                            t_shelf = 1.0f + (eff_shelf_k * dir_g) * sb * sb;
-                        }
-                        const float h_olpf = (opts.olpf_mode == 0) ? 1.0f
-                            : (olpf_c0 + (1.0f - olpf_c0) * 0.5f * (std::cos(u * olpf_d) + std::cos(v * olpf_d)));
-                        const float h_pix = apply_pix_sinc ? std::max(0.0f, sinc_1(u * pix_scale) * sinc_1(v * pix_scale)) : 1.0f;
-                        const std::size_t idx = std::size_t(ky) * FFT_N + kx;
-
-                        float hr_re = 0.0f, hr_im = 0.0f, hg_re = 0.0f, hg_im = 0.0f, hb_re = 0.0f, hb_im = 0.0f;
-                        if (use_complex_otf) {
-                            for (std::size_t zi = 0; zi < active_zones.size(); ++zi) {
-                                const float zw = z_wgt[zi];
-                                const float* zre = active_zones[zi].otf_re64;
-                                const float* zim = active_zones[zi].otf_im64;
-                                hr_re += zw * zre[0 * 4096 + idx]; hr_im += zw * zim[0 * 4096 + idx];
-                                hg_re += zw * zre[1 * 4096 + idx]; hg_im += zw * zim[1 * 4096 + idx];
-                                hb_re += zw * zre[2 * 4096 + idx]; hb_im += zw * zim[2 * 4096 + idx];
-                            }
-                            const float mod_ap = h_olpf * h_pix;
-                            const float tgt_inv = std::exp(0.5f * (u * u + v * v) * sig_tgt * sig_tgt);
-                            auto scale_rel = [&](float& re_c, float& im_c) {
-                                re_c *= mod_ap; im_c *= mod_ap;
-                                const float mag = std::sqrt(re_c * re_c + im_c * im_c);
-                                const float s_rel = (mag > 1e-5f) ? std::min(tgt_inv, 1.0f / mag) : tgt_inv;
-                                re_c *= s_rel; im_c *= s_rel;
-                            };
-                            scale_rel(hr_re, hr_im);
-                            scale_rel(hg_re, hg_im);
-                            scale_rel(hb_re, hb_im);
-                        } else {
-                            const float ur = cs * v + sn * u;
-                            const float vr = -sn * v + cs * u;
-                            const float ur2 = ur * ur, vr2 = vr * vr;
-                            const float mod_ap = h_olpf * h_pix;
-                            hg_re = std::exp(-0.5f * (ur2 * vg_maj2 + vr2 * vg_min2)) * mod_ap;
-                            hr_re = std::exp(-0.5f * (ur2 * vr_maj2 + vr2 * vr_min2)) * mod_ap;
-                            hb_re = std::exp(-0.5f * (ur2 * vb_maj2 + vr2 * vb_min2)) * mod_ap;
-                        }
-                        apply_a9_complex(0, tw.fr_re[idx], tw.fr_im[idx], hr_re, hr_im, lam_r, t_shelf);
-                        apply_a9_complex(1, tw.fg_re[idx], tw.fg_im[idx], hg_re, hg_im, lam_g, t_shelf);
-                        apply_a9_complex(2, tw.fb_re[idx], tw.fb_im[idx], hb_re, hb_im, lam_b, t_shelf);
-                    }
-                }
-
-                // Inverse 2D FFT (packed R+iB + G)
-                col_fft(tw.fr_re, tw.fr_im, true);
-                col_fft(tw.fg_re, tw.fg_im, true);
-                col_fft(tw.fb_re, tw.fb_im, true);
-
-                // Per-channel WB-scaled A10 4-direction ridge/valley overshoot clamp (prevents cross-channel G->R/B bleed)
-                const int r_core_beg = HALO;
-                const int r_core_end = HALO + core_h;
-                const int c_core_end = HALO + core_w;
-                const float* src3[3] = {tw.rr, tw.rg, tw.rb};
-                const float wb_r_eff = std::max(1e-4f, opts.wb_r);
-                const float wb_b_eff = std::max(1e-4f, opts.wb_b);
-                const float wb3[3] = {wb_r_eff, 1.0f, wb_b_eff};
-                const float inv_wb3[3] = {1.0f / wb_r_eff, 1.0f, 1.0f / wb_b_eff};
-                auto eval_prom_ch = [&](const float* pl, float wb_c, std::size_t pi, float& out_p, float& out_v) noexcept {
-                    const float y0 = pl[pi] * wb_c;
-                    const float yh0 = pl[pi - 1] * wb_c, yh1 = pl[pi + 1] * wb_c;
-                    const float yv0 = pl[pi - FFT_N] * wb_c, yv1 = pl[pi + FFT_N] * wb_c;
-                    const float yd0 = pl[pi - FFT_N - 1] * wb_c, yd1 = pl[pi + FFT_N + 1] * wb_c;
-                    const float ya0 = pl[pi - FFT_N + 1] * wb_c, ya1 = pl[pi + FFT_N - 1] * wb_c;
-                    const float p_h = std::min(y0 - yh0, y0 - yh1), v_h = std::min(yh0 - y0, yh1 - y0);
-                    const float p_v = std::min(y0 - yv0, y0 - yv1), v_v = std::min(yv0 - y0, yv1 - y0);
-                    const float p_d = std::min(y0 - yd0, y0 - yd1), v_d = std::min(yd0 - y0, yd1 - y0);
-                    const float p_a = std::min(y0 - ya0, y0 - ya1), v_a = std::min(ya0 - y0, ya1 - y0);
-                    out_p = std::max(0.0f, std::max(std::max(p_h, p_v), std::max(p_d, p_a)));
-                    out_v = std::max(0.0f, std::max(std::max(v_h, v_v), std::max(v_d, v_a)));
-                };
-
-                constexpr float inv_n2 = 1.0f / float(FFT_N * FFT_N);
-                for (int r = r_core_beg; r < r_core_end; ++r) {
-                    const int gy = tile_y0 + r;
-                    const std::size_t roff = std::size_t(r) * FFT_N;
-                    float re1[64], im1[64], re2[64], im2[64];
-                    for (int k = 0; k < FFT_N; ++k) {
-                        re1[k] = tw.fr_re[roff + k] - tw.fb_im[roff + k];
-                        im1[k] = tw.fr_im[roff + k] + tw.fb_re[roff + k];
-                        re2[k] = tw.fg_re[roff + k];
-                        im2[k] = tw.fg_im[roff + k];
-                    }
-                    detail::fft64_complex(re1, im1, true);
-                    detail::fft64_complex(re2, im2, true);
-
-                    const float* frow0 = nullptr, *frow1 = nullptr;
-                    float fy_t = 0.0f;
-                    if (has_focus) {
-                        const float fy_c = std::max(0.0f, std::min(float(opts.focus_h - 1), (float(gy) + 0.5f) * f_scale_y - 0.5f));
-                        const int fy0 = int(fy_c), fy1 = std::min(opts.focus_h - 1, fy0 + 1);
-                        fy_t = fy_c - float(fy0);
-                        frow0 = opts.focus_half + std::size_t(fy0) * opts.focus_w;
-                        frow1 = opts.focus_half + std::size_t(fy1) * opts.focus_w;
-                    }
-
-                    float* dst_row = rgb + std::size_t(gy) * w * 3;
-                    for (int c = HALO; c < c_core_end; ++c) {
-                        const int gx = tile_x0 + c;
-                        const std::size_t pi = roff + c;
-                        const float o[3] = {tw.rr[pi], tw.rg[pi], tw.rb[pi]};
-                        const float d[3] = {re1[c] * inv_n2, re2[c] * inv_n2, im1[c] * inv_n2};
-
-                        float g_focus = 1.0f;
-                        if (has_focus) {
-                            const float fx_c = std::max(0.0f, std::min(float(opts.focus_w - 1), (float(gx) + 0.5f) * f_scale_x - 0.5f));
-                            const int fx0 = int(fx_c), fx1 = std::min(opts.focus_w - 1, fx0 + 1);
-                            const float fx_t = fx_c - float(fx0);
-                            const float fv = (1.0f - fy_t) * ((1.0f - fx_t) * frow0[fx0] + fx_t * frow0[fx1]) +
-                                               fy_t * ((1.0f - fx_t) * frow1[fx0] + fx_t * frow1[fx1]);
-                            g_focus = detail::clamp01((fv - 0.02f) / 0.12f);
-                        }
-
-                        float t_hl = 1.0f;
-                        if (opts.sat0 < 1.0e5f) {
-                            const float pk = std::max(o[1], std::max(o[0] * wb_r_eff, o[2] * wb_b_eff));
-                            if (pk > 0.88f * opts.sat0) {
-                                const float th = detail::clamp01((pk - 0.88f * opts.sat0) / std::max(1e-5f, 0.10f * opts.sat0));
-                                t_hl = 1.0f - th * th * (3.0f - 2.0f * th);
+                        double g_mean = 0.0;
+                        for (int r = 0; r < FFT_N; ++r) {
+                            const int gy = detail::reflect_clamp(tile_y0 + r, h);
+                            const int sy = std::clamp(gy - in_y0, 0, in_h - 1);
+                            const float* srow = band_in.data() + std::size_t(sy) * row_floats;
+                            const std::size_t roff = std::size_t(r) * FFT_N;
+                            for (int c = 0; c < FFT_N; ++c) {
+                                const int gx = detail::reflect_clamp(tile_x0 + c, w);
+                                const float gv = srow[gx * 3 + 1];
+                                tw.rg[roff + c] = gv;
+                                g_mean += double(gv);
                             }
                         }
+                        g_mean /= double(FFT_N * FFT_N);
 
-                        const std::size_t pm = roff + (c - 1), pp = roff + (c + 1);
-                        const std::size_t ru = roff - FFT_N + c, rd = roff + FFT_N + c;
-                        const float hl_mul = t_hl * t_hl;
-                        float delta_wb[3] = {}, lo_wb[3] = {}, hi_wb[3] = {}, sig_wb[3] = {};
-                        for (int k = 0; k < 3; ++k) {
-                            const float wbk = wb3[k];
-                            const float vc = src3[k][pi];
-                            const float v0_wb = vc * wbk;
-                            const float gx_d = 0.5f * (src3[k][pp] - src3[k][pm]) * wbk;
-                            const float gy_d = 0.5f * (src3[k][rd] - src3[k][ru]) * wbk;
-                            const float lx_d = 0.5f * (src3[k][pp] - 2.0f * vc + src3[k][pm]) * wbk;
-                            const float ly_d = 0.5f * (src3[k][rd] - 2.0f * vc + src3[k][ru]) * wbk;
-                            const float energy_wb = gx_d * gx_d + gy_d * gy_d + 0.5f * (lx_d * lx_d + ly_d * ly_d);
-                            const float var_wb = noise.variance(v0_wb);
-                            const float gate_k = g_focus * (std::max(0.0f, energy_wb - 2.4f * var_wb) / (energy_wb + 5.5f * var_wb + 1e-12f));
-                            const float sig_k = std::sqrt(var_wb);
-                            const float sig_dk = 1.2247449f * sig_k;
-                            sig_wb[k] = sig_k;
-
-                            float p0 = 0.0f, v0 = 0.0f;
-                            eval_prom_ch(src3[k], wbk, pi, p0, v0);
-                            float mn3 = v0_wb, mx3 = v0_wb, nb_p = 0.0f, nb_v = 0.0f;
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                const std::size_t nr_off = std::size_t(r + dy) * FFT_N;
-                                for (int dx = -1; dx <= 1; ++dx) {
-                                    if (dy == 0 && dx == 0) continue;
-                                    const std::size_t npi = nr_off + (c + dx);
-                                    const float nv_wb = src3[k][npi] * wbk;
-                                    mn3 = std::min(mn3, nv_wb);
-                                    mx3 = std::max(mx3, nv_wb);
-                                    float pn = 0.0f, vn = 0.0f;
-                                    eval_prom_ch(src3[k], wbk, npi, pn, vn);
-                                    nb_p = std::max(nb_p, pn);
-                                    nb_v = std::max(nb_v, vn);
+                        for (int r = 0; r < FFT_N; ++r) {
+                            float reg[64], img[64]{};
+                            const std::size_t roff = std::size_t(r) * FFT_N;
+                            std::copy_n(tw.rg + roff, FFT_N, reg);
+                            detail::fft64_complex(reg, img, false);
+                            std::copy_n(reg, FFT_N, tw.fg_re + roff);
+                            std::copy_n(img, FFT_N, tw.fg_im + roff);
+                        }
+                        auto col_fft = [&](float* f_re, float* f_im, bool inv) {
+                            for (int kx = 0; kx < FFT_N; ++kx) {
+                                for (int ky = 0; ky < FFT_N; ++ky) {
+                                    tw.col_re[ky] = f_re[std::size_t(ky) * FFT_N + kx];
+                                    tw.col_im[ky] = f_im[std::size_t(ky) * FFT_N + kx];
+                                }
+                                detail::fft64_complex(tw.col_re, tw.col_im, inv);
+                                for (int ky = 0; ky < FFT_N; ++ky) {
+                                    f_re[std::size_t(ky) * FFT_N + kx] = tw.col_re[ky];
+                                    f_im[std::size_t(ky) * FFT_N + kx] = tw.col_im[ky];
                                 }
                             }
-                            float lk = 0.0f, hk = 0.0f;
-                            if (p0 > 2.5f * sig_dk && v0 <= 1.5f * sig_dk) {
-                                lk = 0.0f;
-                                hk = 0.36f * p0 + 1.5f * sig_k;
-                            } else if (v0 > 2.5f * sig_dk && p0 <= 1.5f * sig_dk) {
-                                lk = -(0.36f * v0 + 1.5f * sig_k);
-                                hk = 0.0f;
-                            } else {
-                                lk = (mn3 - v0_wb) - 0.5f * sig_k;
-                                hk = (mx3 - v0_wb) + 0.5f * sig_k;
-                                if (nb_p > 3.0f * sig_dk && v0 <= 2.5f * sig_dk) lk = std::max(lk, -0.15f * sig_k);
-                                if (nb_v > 3.0f * sig_dk && p0 <= 2.5f * sig_dk) hk = std::min(hk, 0.15f * sig_k);
-                            }
-                            lo_wb[k] = lk;
-                            hi_wb[k] = hk;
-                            delta_wb[k] = std::clamp(gate_k * hl_mul * ((d[k] - vc) * wbk), lk, hk);
-                        }
-
-                        float mr = 0.0f, mg = 0.0f, mb = 0.0f, mn3_y = 1e30f, mx3_y = -1e30f;
-                        float p_rw[9], p_gw[9], p_bw[9];
-                        int p_idx = 0;
-                        for (int dy = -1; dy <= 1; ++dy) {
-                            const std::size_t nr_off = std::size_t(r + dy) * FFT_N;
-                            for (int dx = -1; dx <= 1; ++dx) {
-                                const std::size_t npi = nr_off + (c + dx);
-                                const float rw = src3[0][npi] * wb3[0];
-                                const float gw = src3[1][npi];
-                                const float bw = src3[2][npi] * wb3[2];
-                                const float yw = 0.25f * (rw + 2.0f * gw + bw);
-                                p_rw[p_idx] = rw; p_gw[p_idx] = gw; p_bw[p_idx] = bw; ++p_idx;
-                                mr += rw; mg += gw; mb += bw;
-                                mn3_y = std::min(mn3_y, yw);
-                                mx3_y = std::max(mx3_y, yw);
-                            }
-                        }
-                        constexpr float inv9 = 1.0f / 9.0f;
-                        mr *= inv9; mg *= inv9; mb *= inv9;
-                        float vr = 0.0f, vg = 0.0f, vb = 0.0f, crg = 0.0f, cbg = 0.0f;
-                        for (int q = 0; q < 9; ++q) {
-                            const float drq = p_rw[q] - mr, dgq = p_gw[q] - mg, dbq = p_bw[q] - mb;
-                            vr += drq * drq; vg += dgq * dgq; vb += dbq * dbq;
-                            crg += drq * dgq; cbg += dbq * dgq;
-                        }
-                        vr *= inv9; vg *= inv9; vb *= inv9; crg *= inv9; cbg *= inv9;
-                        const float var_g_nse = sig_wb[1] * sig_wb[1];
-                        float w_neut = 0.0f;
-                        if (vg > 2.5f * var_g_nse) {
-                            const float corr_min = std::min(crg, cbg) / std::max(1e-12f, vg);
-                            const float ratio_max = std::max(vr, vb) / std::max(1e-12f, vg);
-                            w_neut = detail::clamp01((corr_min - 0.50f) * 4.0f) *
-                                     detail::clamp01((2.20f - ratio_max) * (1.0f / 0.60f));
-                        } else {
-                            const float base_v = vg + var_g_nse;
-                            w_neut = detail::clamp01((3.5f * base_v - std::max(vr, vb)) / std::max(1e-12f, 1.5f * base_v));
-                        }
-                        if (w_neut > 1e-5f) {
-                            const float c_lim = (0.08f * std::max(0.0f, mx3_y - mn3_y) + 0.75f * sig_wb[1]) * hl_mul;
-                            const float dcr_n = std::clamp(delta_wb[0] - delta_wb[1], -c_lim, c_lim);
-                            const float dcb_n = std::clamp(delta_wb[2] - delta_wb[1], -c_lim, c_lim);
-                            const float dr_n = (lo_wb[0] <= hi_wb[0]) ? std::clamp(delta_wb[1] + dcr_n, lo_wb[0], hi_wb[0]) : delta_wb[0];
-                            const float db_n = (lo_wb[2] <= hi_wb[2]) ? std::clamp(delta_wb[1] + dcb_n, lo_wb[2], hi_wb[2]) : delta_wb[2];
-                            delta_wb[0] += w_neut * (dr_n - delta_wb[0]);
-                            delta_wb[2] += w_neut * (db_n - delta_wb[2]);
-                        }
-
-                        const float out_rgb[3] = {
-                            o[0] + delta_wb[0] * inv_wb3[0],
-                            o[1] + delta_wb[1],
-                            o[2] + delta_wb[2] * inv_wb3[2]
                         };
-                        for (int k = 0; k < 3; ++k) {
-                            dst_row[gx * 3 + k] = out_rgb[k];
-                            const double upd = double(out_rgb[k]) - double(o[k]);
-                            stat.rms_update += upd * upd;
-                            if (upd != 0.0) ++stat.changed;
-                            ++stat.samples;
+                        col_fft(tw.fg_re, tw.fg_im, false);
+
+                        double hf_sum = 0.0, b_sum[3]{};
+                        int hf_cnt = 0, b_cnt[3]{};
+                        for (int ky = 0; ky < FFT_N; ++ky) {
+                            const int sy = (ky <= 32) ? ky : (ky - 64);
+                            for (int kx = 0; kx < FFT_N; ++kx) {
+                                const int sx = (kx <= 32) ? kx : (kx - 64);
+                                const int r2 = sy * sy + sx * sx;
+                                if (r2 == 0) continue;
+                                const std::size_t idx = std::size_t(ky) * FFT_N + kx;
+                                const double p = double(tw.fg_re[idx]) * tw.fg_re[idx] + double(tw.fg_im[idx]) * tw.fg_im[idx];
+                                if (r2 >= 36 && r2 <= 400) { hf_sum += p; ++hf_cnt; }
+                                const int bb = (r2 <= 36) ? 0 : ((r2 <= 196) ? 1 : 2);
+                                b_sum[bb] += p;
+                                ++b_cnt[bb];
+                            }
                         }
+                        const float var_g = noise.variance(float(g_mean));
+                        const float p_hf = hf_cnt > 0 ? float(hf_sum / double(hf_cnt)) : 0.0f;
+                        const float p_nse = float(FFT_N * FFT_N) * var_g;
+                        const float g_bokeh_spec = opts.is_astro ? 1.0f : detail::clamp01((p_hf - 2.0f * p_nse) / (2.0f * p_nse + 1e-12f));
+                        const float alpha = str * g_bokeh_spec;
+
+                        float focus_gate_max = 1.0f;
+                        float tile_n_eff = opts.n_eff_burst;
+                        float tile_phi = 1.0f;
+                        const bool has_half_grid = (opts.focus_h > 0 && opts.focus_w > 0);
+                        const bool has_focus = (opts.focus_half != nullptr && has_half_grid && !opts.is_astro);
+                        const float f_scale_y = has_half_grid ? (float(opts.focus_h) / float(h)) : 0.0f;
+                        const float f_scale_x = has_half_grid ? (float(opts.focus_w) / float(w)) : 0.0f;
+                        if (has_half_grid && (has_focus || opts.n_eff_half != nullptr || opts.phi_half != nullptr)) {
+                            if (has_focus) focus_gate_max = 0.0f;
+                            double ne_sum = 0.0, ph_sum = 0.0;
+                            int hm_cnt = 0;
+                            const int fy0 = std::max(0, int(std::floor((float(box_top) + 0.5f) * f_scale_y - 0.5f)));
+                            const int fy1 = std::min(opts.focus_h - 1, int(std::floor((float(box_bot - 1) + 0.5f) * f_scale_y - 0.5f)) + 1);
+                            const int fx0 = std::max(0, int(std::floor((float(box_left) + 0.5f) * f_scale_x - 0.5f)));
+                            const int fx1 = std::min(opts.focus_w - 1, int(std::floor((float(box_right - 1) + 0.5f) * f_scale_x - 0.5f)) + 1);
+                            for (int fy_i = fy0; fy_i <= fy1; ++fy_i) {
+                                const std::size_t h_roff = std::size_t(fy_i) * opts.focus_w;
+                                for (int fx_i = fx0; fx_i <= fx1; ++fx_i) {
+                                    if (has_focus) focus_gate_max = std::max(focus_gate_max, detail::clamp01((opts.focus_half[h_roff + fx_i] - 0.02f) / 0.12f));
+                                    if (opts.n_eff_half) ne_sum += double(opts.n_eff_half[h_roff + fx_i]);
+                                    if (opts.phi_half) ph_sum += double(opts.phi_half[h_roff + fx_i]);
+                                    ++hm_cnt;
+                                }
+                            }
+                            if (hm_cnt > 0) {
+                                if (opts.n_eff_half) tile_n_eff = float(ne_sum / double(hm_cnt));
+                                if (opts.phi_half) tile_phi = float(ph_sum / double(hm_cnt));
+                            }
+                        }
+                        const float mf_snr_gate = detail::clamp01((tile_n_eff - 1.05f) * (1.0f / 2.95f)) *
+                            ((opts.out_scale == 2 && opts.phi_half != nullptr) ? detail::clamp01(tile_phi * (1.0f / 0.35f)) : 1.0f);
+                        const float eff_shelf_k = opts.photo_shelf_k * mf_snr_gate;
+                        if (str * focus_gate_max <= 1e-4f) {
+                            band_tact[std::size_t(tr_loc) * nc_pou + tc] = 0.0f;
+                            accum_pou_orig(tile_y0, tile_x0);
+                            continue;
+                        }
+
+                        double r_acc = 0.0, b_acc = 0.0;
+                        for (int r = 0; r < FFT_N; ++r) {
+                            const int gy = detail::reflect_clamp(tile_y0 + r, h);
+                            const int sy = std::clamp(gy - in_y0, 0, in_h - 1);
+                            const float* srow = band_in.data() + std::size_t(sy) * row_floats;
+                            const std::size_t roff = std::size_t(r) * FFT_N;
+                            float re1[64], im1[64];
+                            for (int c = 0; c < FFT_N; ++c) {
+                                const int gx = detail::reflect_clamp(tile_x0 + c, w);
+                                const float rv = srow[gx * 3 + 0], bv = srow[gx * 3 + 2];
+                                tw.rr[roff + c] = rv;
+                                tw.rb[roff + c] = bv;
+                                r_acc += double(rv);
+                                b_acc += double(bv);
+                                re1[c] = rv;
+                                im1[c] = bv;
+                            }
+                            detail::fft64_complex(re1, im1, false);
+                            tw.fr_re[roff] = re1[0]; tw.fr_im[roff] = 0.0f;
+                            tw.fb_re[roff] = im1[0]; tw.fb_im[roff] = 0.0f;
+                            for (int k = 1; k < FFT_N; ++k) {
+                                const int kc = FFT_N - k;
+                                tw.fr_re[roff + k] = 0.5f * (re1[k] + re1[kc]);
+                                tw.fr_im[roff + k] = 0.5f * (im1[k] - im1[kc]);
+                                tw.fb_re[roff + k] = 0.5f * (im1[k] + im1[kc]);
+                                tw.fb_im[roff + k] = 0.5f * (re1[kc] - re1[k]);
+                            }
+                        }
+                        col_fft(tw.fr_re, tw.fr_im, false);
+                        col_fft(tw.fb_re, tw.fb_im, false);
+
+                        double hf_sum_c[3] = {0.0, hf_sum, 0.0};
+                        double b_sum_c[3][3] = {{0, 0, 0}, {b_sum[0], b_sum[1], b_sum[2]}, {0, 0, 0}};
+                        for (int ky = 0; ky < FFT_N; ++ky) {
+                            const int sy = (ky <= 32) ? ky : (ky - 64);
+                            for (int kx = 0; kx < FFT_N; ++kx) {
+                                const int sx = (kx <= 32) ? kx : (kx - 64);
+                                const int r2 = sy * sy + sx * sx;
+                                if (r2 == 0) continue;
+                                const std::size_t idx = std::size_t(ky) * FFT_N + kx;
+                                const double pr = double(tw.fr_re[idx]) * tw.fr_re[idx] + double(tw.fr_im[idx]) * tw.fr_im[idx];
+                                const double pb = double(tw.fb_re[idx]) * tw.fb_re[idx] + double(tw.fb_im[idx]) * tw.fb_im[idx];
+                                if (r2 >= 36 && r2 <= 400) { hf_sum_c[0] += pr; hf_sum_c[2] += pb; }
+                                const int bb = (r2 <= 36) ? 0 : ((r2 <= 196) ? 1 : 2);
+                                b_sum_c[0][bb] += pr;
+                                b_sum_c[2][bb] += pb;
+                            }
+                        }
+                        const float wb_r_snr = std::max(0.25f, opts.wb_r);
+                        const float wb_b_snr = std::max(0.25f, opts.wb_b);
+                        const double wbr2_d = double(wb_r_snr) * double(wb_r_snr);
+                        const double wbb2_d = double(wb_b_snr) * double(wb_b_snr);
+                        hf_sum_c[0] *= wbr2_d;
+                        hf_sum_c[2] *= wbb2_d;
+                        for (int bb = 0; bb < 3; ++bb) {
+                            b_sum_c[0][bb] *= wbr2_d;
+                            b_sum_c[2][bb] *= wbb2_d;
+                        }
+                        const float r_mean = float(r_acc * (1.0 / 4096.0));
+                        const float b_mean = float(b_acc * (1.0 / 4096.0));
+                        const float p_nse_c[3] = {
+                            float(FFT_N * FFT_N) * noise.variance(r_mean * wb_r_snr),
+                            p_nse,
+                            float(FFT_N * FFT_N) * noise.variance(b_mean * wb_b_snr)
+                        };
+                        float alpha_c[3] = {0.0f, alpha, 0.0f};
+                        if (alpha_c[1] * focus_gate_max <= 1e-4f) alpha_c[1] = 0.0f;
+                        for (int ch = 0; ch < 3; ch += 2) {
+                            const float phf_c = hf_cnt > 0 ? float(hf_sum_c[ch] / double(hf_cnt)) : 0.0f;
+                            const float bok_c = opts.is_astro ? 1.0f : detail::clamp01((phf_c - 2.0f * p_nse_c[ch]) / (2.0f * p_nse_c[ch] + 1e-12f));
+                            alpha_c[ch] = str * bok_c;
+                            if (alpha_c[ch] * focus_gate_max <= 1e-4f) alpha_c[ch] = 0.0f;
+                        }
+                        const float alpha_max = std::max(alpha_c[1], std::max(alpha_c[0], alpha_c[2]));
+                        if (alpha_max * focus_gate_max <= 1e-4f) {
+                            band_tact[std::size_t(tr_loc) * nc_pou + tc] = 0.0f;
+                            accum_pou_orig(tile_y0, tile_x0);
+                            continue;
+                        }
+
+                        const int tr40 = std::clamp(opts.origin_y + (box_top + box_bot) / 2, 0, eff_full_h - 1) / 40;
+                        const int tc40 = std::clamp((box_left + box_right) / 2, 0, w - 1) / 40;
+                        const bool tile_use_primary = (opts.nlens_tile_mask == nullptr) ||
+                                                      (opts.nlens_tile_mask[std::size_t(tr40) * nc_40 + tc40] != 0);
+                        const std::vector<OpticalZone3Ch>& active_zones = tile_use_primary ? zones : fb_zones;
+                        float sig_maj = psf_sigma_tile, sig_min = sig_maj, ang = 0.0f;
+                        float sig_rgb[3] = {sig_maj, sig_maj, sig_maj};
+                        std::vector<float> z_wgt(active_zones.size(), 0.0f);
+                        bool use_complex_otf = tile_use_primary && !active_zones.empty();
+                        if (!active_zones.empty()) {
+                            double sw = 0.0, smaj = 0.0, smin = 0.0, sc2 = 0.0, ss2 = 0.0;
+                            double sc_ch[3] = {};
+                            for (std::size_t zi = 0; zi < active_zones.size(); ++zi) {
+                                const auto& z = active_zones[zi];
+                                if (!z.otf_re64 || !z.otf_im64) use_complex_otf = false;
+                                const float dx = norm_cx - z.cx, dy = norm_cy - z.cy;
+                                const double wz = 1.0 / (double(dx * dx + dy * dy) + 0.04);
+                                z_wgt[zi] = float(wz);
+                                sw += wz;
+                                smaj += wz * double(z.sigma_major_px);
+                                smin += wz * double(z.sigma_minor_px);
+                                sc2 += wz * std::cos(2.0 * double(z.angle_rad));
+                                ss2 += wz * std::sin(2.0 * double(z.angle_rad));
+                                for (int k = 0; k < 3; ++k) {
+                                    const float scv = (z.sigma_rgb_px[k] > 0.0f) ? z.sigma_rgb_px[k] : z.sigma_major_px;
+                                    sc_ch[k] += wz * double(scv);
+                                }
+                            }
+                            const double invw = 1.0 / sw;
+                            for (float& zw : z_wgt) zw *= float(invw);
+                            sig_maj = float(smaj * invw);
+                            sig_min = float(smin * invw);
+                            ang = 0.5f * float(std::atan2(ss2, sc2));
+                            for (int k = 0; k < 3; ++k) sig_rgb[k] = float(sc_ch[k] * invw);
+                        } else if (!tile_use_primary && opts.olpf_mode == 0 && opts.psf_sigma_2x <= 0.0f) {
+                            band_tact[std::size_t(tr_loc) * nc_pou + tc] = 0.0f;
+                            accum_pou_orig(tile_y0, tile_x0);
+                            continue;
+                        }
+                        const float s_g_ref = std::max(0.01f, sig_rgb[1]);
+                        const float ratio_r = sig_rgb[0] / s_g_ref, ratio_b = sig_rgb[2] / s_g_ref;
+                        auto eff_var = [&](float sc) -> std::pair<float, float> {
+                            const float sr_maj = sig_maj * sc, sr_min = sig_min * sc;
+                            return {std::max(0.0f, sr_maj * sr_maj - sig_tgt * sig_tgt),
+                                    std::max(0.0f, sr_min * sr_min - sig_tgt * sig_tgt)};
+                        };
+                        const auto [vg_maj2, vg_min2] = eff_var(1.0f);
+                        const auto [vr_maj2, vr_min2] = eff_var(ratio_r);
+                        const auto [vb_maj2, vb_min2] = eff_var(ratio_b);
+
+                        const float reg_mul = std::max(0.25f, opts.m5a_gamma);
+                        float lambda_bc[3][3]{};
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const float phf_ch = (hf_cnt > 0) ? float(hf_sum_c[ch] / double(hf_cnt)) : 0.0f;
+                            for (int bb = 0; bb < 3; ++bb) {
+                                const float pb = (b_cnt[bb] > 0) ? float(b_sum_c[ch][bb] / double(b_cnt[bb])) : phf_ch;
+                                const float snr_b = detail::clamp01((pb - p_nse_c[ch]) / (10.0f * p_nse_c[ch] + 1e-12f));
+                                lambda_bc[ch][bb] = (0.045f + (0.065f + 0.025f * float(bb)) * (1.0f - snr_b)) * reg_mul;
+                            }
+                        }
+                        const float cs = std::cos(ang), sn = std::sin(ang);
+                        const float olpf_c0 = (opts.olpf_mode == 1) ? 0.45f : ((opts.olpf_mode == 2) ? 0.15f : 1.0f);
+                        const float olpf_d = (opts.olpf_mode == 1 ? 0.48f : 0.55f) * float(opts.out_scale);
+                        const bool eff_inc_pix_ap = tile_use_primary && opts.includes_pix_ap;
+                        const bool apply_pix_sinc = !eff_inc_pix_ap &&
+                            (use_complex_otf || (active_zones.empty() && (opts.photo_shelf_k > 0.0f || opts.m5a_alpha > 0.0f)));
+                        if (!use_complex_otf && !apply_pix_sinc && eff_shelf_k <= 1e-5f && opts.olpf_mode == 0 &&
+                            vg_maj2 <= 1e-6f && vr_maj2 <= 1e-6f && vb_maj2 <= 1e-6f) {
+                            band_tact[std::size_t(tr_loc) * nc_pou + tc] = 0.0f;
+                            accum_pou_orig(tile_y0, tile_x0);
+                            continue;
+                        }
+                        const float pix_scale = (use_complex_otf ? 0.50f : 0.41f) * float(opts.out_scale);
+                        const float r_disk_c[3] = {
+                            alpha_c[0] * std::max(0.0f, max_boost - 1.0f),
+                            alpha_c[1] * std::max(0.0f, max_boost - 1.0f),
+                            alpha_c[2] * std::max(0.0f, max_boost - 1.0f)
+                        };
+                        auto sinc_1 = [](float t) noexcept -> float {
+                            const float at = std::fabs(t);
+                            return (at > 1e-4f) ? (std::sin(at) / at) : (1.0f - (1.0f / 6.0f) * at * at);
+                        };
+                        auto apply_a9_complex = [&](int ch, float& f_re, float& f_im, float h_re, float h_im, float lam, float biharm, float t_shelf) noexcept {
+                            if (alpha_c[ch] <= 1e-5f) return;
+                            float wr = 1.0f, wi = 0.0f;
+                            heraw_m5b::eval_bounded_dc_wiener(alpha_c[ch], r_disk_c[ch], h_re, h_im, lam, 0.02f * lam, biharm, 1.0f, wr, wi);
+                            if (t_shelf > 1.00001f) {
+                                float w1_r = 1.0f, w1_i = 0.0f;
+                                heraw_m5b::eval_bounded_dc_wiener(alpha_c[ch], r_disk_c[ch], h_re, h_im, lam, 0.02f * lam, biharm, t_shelf, w1_r, w1_i);
+                                const float dr = w1_r - wr, di = w1_i - wi;
+                                const float w0_sq = std::max(1e-12f, wr * wr + wi * wi);
+                                const float rel_r = (dr * wr + di * wi) / w0_sq;
+                                const float rel_i = (di * wr - dr * wi) / w0_sq;
+                                const float a_sq = rel_r * rel_r + rel_i * rel_i;
+                                float g_step = 1.0f;
+                                if (a_sq > 1e-12f && (2.0f * rel_r + a_sq) > 0.1995f) {
+                                    const float disc = std::max(0.0f, rel_r * rel_r + 0.1995f * a_sq);
+                                    g_step = std::clamp((-rel_r + std::sqrt(disc)) / a_sq, 0.0f, 1.0f);
+                                }
+                                wr += g_step * dr;
+                                wi += g_step * di;
+                                const float w_mag = std::sqrt(wr * wr + wi * wi);
+                                if (w_mag > heraw_m5b::kWienerMaxGain) {
+                                    const float sc = heraw_m5b::kWienerMaxGain / w_mag;
+                                    wr *= sc; wi *= sc;
+                                }
+                            }
+                            const float nr_v = f_re * wr - f_im * wi;
+                            const float ni_v = f_re * wi + f_im * wr;
+                            f_re = nr_v;
+                            f_im = ni_v;
+                        };
+                        auto interp_lam = [&](int ch, float lr) noexcept -> float {
+                            if (lr <= 4.615121f) {
+                                const float tl = detail::clamp01((lr - 2.833213f) * (1.0f / 1.781908f));
+                                return lambda_bc[ch][0] + (tl * tl * (3.0f - 2.0f * tl)) * (lambda_bc[ch][1] - lambda_bc[ch][0]);
+                            }
+                            const float tl = detail::clamp01((lr - 4.615121f) * (1.0f / 1.378840f));
+                            return lambda_bc[ch][1] + (tl * tl * (3.0f - 2.0f * tl)) * (lambda_bc[ch][2] - lambda_bc[ch][1]);
+                        };
+
+                        for (int ky = 0; ky < FFT_N; ++ky) {
+                            const int sy = (ky <= 32) ? ky : (ky - 64);
+                            const float u = float(double(sy) * two_pi_over_n);
+                            for (int kx = 0; kx < FFT_N; ++kx) {
+                                const int sx = (kx <= 32) ? kx : (kx - 64);
+                                const int r2 = sy * sy + sx * sx;
+                                if (r2 == 0) continue;
+                                const float lr = std::log(1.0f + float(r2));
+                                const float lam_r = interp_lam(0, lr), lam_g = interp_lam(1, lr), lam_b = interp_lam(2, lr);
+                                const float v = float(double(sx) * two_pi_over_n);
+                                const float w2_rad = u * u + v * v;
+                                const float w_rad = std::sqrt(w2_rad);
+                                const float biharm = w2_rad * w2_rad * (1.0f / 64.0f);
+                                float t_shelf = 1.0f;
+                                if (eff_shelf_k > 0.0f) {
+                                    float dir_g = 1.0f;
+                                    if (opts.out_scale == 2 && w_rad > 1.5707963f) {
+                                        float ang_f = std::atan2(std::fabs(u), std::fabs(v));
+                                        if (u * v < 0.0f) ang_f = 3.14159265f - ang_f;
+                                        const int sec = int(std::floor((ang_f + 0.3926991f) * (1.0f / 0.7853982f))) & 3;
+                                        dir_g = detail::clamp01(opts.dir_ident_gate[sec]);
+                                    }
+                                    const float ts = detail::clamp01((w_rad - 0.376991f) * (1.0f / 1.822124f));
+                                    const float sb = std::sin(3.14159265f * ts);
+                                    t_shelf = 1.0f + (eff_shelf_k * dir_g) * sb * sb;
+                                }
+                                const float h_olpf = (opts.olpf_mode == 0) ? 1.0f
+                                    : (olpf_c0 + (1.0f - olpf_c0) * 0.5f * (std::cos(u * olpf_d) + std::cos(v * olpf_d)));
+                                const float h_pix_raw = std::max(0.0f, sinc_1(u * pix_scale) * sinc_1(v * pix_scale));
+                                const float h_pix = apply_pix_sinc ? heraw_m5b::eval_remaining_pix_aperture(h_pix_raw, opts.m5a_alpha) : 1.0f;
+                                const std::size_t idx = std::size_t(ky) * FFT_N + kx;
+
+                                float hr_re = 0.0f, hr_im = 0.0f, hg_re = 0.0f, hg_im = 0.0f, hb_re = 0.0f, hb_im = 0.0f;
+                                if (use_complex_otf) {
+                                    for (std::size_t zi = 0; zi < active_zones.size(); ++zi) {
+                                        const float zw = z_wgt[zi];
+                                        const float* zre = active_zones[zi].otf_re64;
+                                        const float* zim = active_zones[zi].otf_im64;
+                                        hr_re += zw * zre[0 * 4096 + idx]; hr_im += zw * zim[0 * 4096 + idx];
+                                        hg_re += zw * zre[1 * 4096 + idx]; hg_im += zw * zim[1 * 4096 + idx];
+                                        hb_re += zw * zre[2 * 4096 + idx]; hb_im += zw * zim[2 * 4096 + idx];
+                                    }
+                                    if (eff_inc_pix_ap && opts.m5a_alpha > 0.0f) {
+                                        const float hp_emp = std::max(0.0f, sinc_1(u * 0.50f * float(opts.out_scale)) * sinc_1(v * 0.50f * float(opts.out_scale)));
+                                        heraw_m5b::eval_empirical_rem_transfer(hr_re, hr_im, hp_emp, opts.m5a_alpha, hr_re, hr_im);
+                                        heraw_m5b::eval_empirical_rem_transfer(hg_re, hg_im, hp_emp, opts.m5a_alpha, hg_re, hg_im);
+                                        heraw_m5b::eval_empirical_rem_transfer(hb_re, hb_im, hp_emp, opts.m5a_alpha, hb_re, hb_im);
+                                    }
+                                    const float mod_ap = h_olpf * h_pix;
+                                    const float tgt_inv = std::exp(0.5f * w2_rad * sig_tgt * sig_tgt);
+                                    auto scale_rel = [&](float& re_c, float& im_c) {
+                                        re_c *= mod_ap; im_c *= mod_ap;
+                                        const float mag = std::sqrt(re_c * re_c + im_c * im_c);
+                                        const float s_rel = (mag > 1e-5f) ? std::min(tgt_inv, 1.0f / mag) : tgt_inv;
+                                        re_c *= s_rel; im_c *= s_rel;
+                                    };
+                                    scale_rel(hr_re, hr_im);
+                                    scale_rel(hg_re, hg_im);
+                                    scale_rel(hb_re, hb_im);
+                                } else {
+                                    const float ur = cs * v + sn * u, vr = -sn * v + cs * u;
+                                    const float ur2 = ur * ur, vr2 = vr * vr;
+                                    const float mod_ap = h_olpf * h_pix;
+                                    hg_re = std::exp(-0.5f * (ur2 * vg_maj2 + vr2 * vg_min2)) * mod_ap;
+                                    hr_re = std::exp(-0.5f * (ur2 * vr_maj2 + vr2 * vr_min2)) * mod_ap;
+                                    hb_re = std::exp(-0.5f * (ur2 * vb_maj2 + vr2 * vb_min2)) * mod_ap;
+                                }
+                                apply_a9_complex(0, tw.fr_re[idx], tw.fr_im[idx], hr_re, hr_im, lam_r, biharm, t_shelf);
+                                apply_a9_complex(1, tw.fg_re[idx], tw.fg_im[idx], hg_re, hg_im, lam_g, biharm, t_shelf);
+                                apply_a9_complex(2, tw.fb_re[idx], tw.fb_im[idx], hb_re, hb_im, lam_b, biharm, t_shelf);
+                            }
+                        }
+
+                        col_fft(tw.fr_re, tw.fr_im, true);
+                        col_fft(tw.fg_re, tw.fg_im, true);
+                        col_fft(tw.fb_re, tw.fb_im, true);
+
+                        constexpr float inv_n2 = 1.0f / float(FFT_N * FFT_N);
+                        for (int r = 0; r < FFT_N; ++r) {
+                            const int gy = tile_y0 + r;
+                            if (gy < band_y0 || gy >= band_y0 + band_h) continue;
+                            const float wy = pou_w[r];
+                            const std::size_t roff = std::size_t(r) * FFT_N;
+                            float re1[64], im1[64], re2[64], im2[64];
+                            for (int k = 0; k < FFT_N; ++k) {
+                                re1[k] = tw.fr_re[roff + k] - tw.fb_im[roff + k];
+                                im1[k] = tw.fr_im[roff + k] + tw.fb_re[roff + k];
+                                re2[k] = tw.fg_re[roff + k];
+                                im2[k] = tw.fg_im[roff + k];
+                            }
+                            detail::fft64_complex(re1, im1, true);
+                            detail::fft64_complex(re2, im2, true);
+                            float* drow = band_dec.data() + std::size_t(gy - band_y0) * row_floats;
+                            for (int c = 0; c < FFT_N; ++c) {
+                                const int gx = tile_x0 + c;
+                                if (gx < 0 || gx >= w) continue;
+                                const float wgt = wy * pou_w[c];
+                                drow[gx * 3 + 0] += wgt * (re1[c] * inv_n2);
+                                drow[gx * 3 + 1] += wgt * (re2[c] * inv_n2);
+                                drow[gx * 3 + 2] += wgt * (im1[c] * inv_n2);
+                            }
+                        }
+                        band_tact[std::size_t(tr_loc) * nc_pou + tc] = alpha_max;
+                    }
+                });
+            }
+        }
+
+        // Stage B2: Observation-domain normal-ray Hermite CERT_BS + A10 clamp on continuous PoU Wiener field
+        const float wb_r_eff = std::max(1e-4f, opts.wb_r);
+        const float wb_b_eff = std::max(1e-4f, opts.wb_b);
+        const float wb3[3] = {wb_r_eff, 1.0f, wb_b_eff};
+        const float inv_wb3[3] = {1.0f / wb_r_eff, 1.0f, 1.0f / wb_b_eff};
+        const bool has_half_grid = (opts.focus_h > 0 && opts.focus_w > 0);
+        const bool has_focus = (opts.focus_half != nullptr && has_half_grid && !opts.is_astro);
+        const float f_scale_y = has_half_grid ? (float(opts.focus_h) / float(h)) : 0.0f;
+        const float f_scale_x = has_half_grid ? (float(opts.focus_w) / float(w)) : 0.0f;
+
+        auto read_in = [&](int gy_g, int gx_g, int ch) noexcept -> float {
+            const int ry = detail::reflect_clamp(gy_g, h);
+            const int rx = detail::reflect_clamp(gx_g, w);
+            const int sy = std::clamp(ry - in_y0, 0, in_h - 1);
+            return band_in[(std::size_t(sy) * w + rx) * 3 + ch];
+        };
+        auto sample_lum_in = [&](int gy_base, int gx_base, float dy_f, float dx_f) noexcept -> float {
+            const float fy_fl = std::floor(dy_f), fx_fl = std::floor(dx_f);
+            int y0 = gy_base + int(fy_fl), x0 = gx_base + int(fx_fl);
+            float ty = dy_f - fy_fl, tx = dx_f - fx_fl;
+            int y1 = y0 + 1, x1 = x0 + 1;
+            if (y0 < 0) { y0 = 0; y1 = 0; ty = 0.0f; }
+            else if (y0 >= h - 1) { y0 = h - 1; y1 = h - 1; ty = 0.0f; }
+            if (x0 < 0) { x0 = 0; x1 = 0; tx = 0.0f; }
+            else if (x0 >= w - 1) { x0 = w - 1; x1 = w - 1; tx = 0.0f; }
+            auto yw_at = [&](int ry, int rx) noexcept -> float {
+                const int sy = std::clamp(ry - in_y0, 0, in_h - 1);
+                const float* p = band_in.data() + (std::size_t(sy) * w + rx) * 3;
+                return 0.25f * (p[0] * wb_r_eff + 2.0f * p[1] + p[2] * wb_b_eff);
+            };
+            return (1.0f - ty) * ((1.0f - tx) * yw_at(y0, x0) + tx * yw_at(y0, x1)) +
+                   ty * ((1.0f - tx) * yw_at(y1, x0) + tx * yw_at(y1, x1));
+        };
+        auto eval_prom_ch = [&](int ch, float wbk, int gy_g, int gx_g, float& out_p, float& out_v) noexcept {
+            const float y0 = read_in(gy_g, gx_g, ch) * wbk;
+            const float yh0 = read_in(gy_g, gx_g - 1, ch) * wbk, yh1 = read_in(gy_g, gx_g + 1, ch) * wbk;
+            const float yv0 = read_in(gy_g - 1, gx_g, ch) * wbk, yv1 = read_in(gy_g + 1, gx_g, ch) * wbk;
+            const float yd0 = read_in(gy_g - 1, gx_g - 1, ch) * wbk, yd1 = read_in(gy_g + 1, gx_g + 1, ch) * wbk;
+            const float ya0 = read_in(gy_g - 1, gx_g + 1, ch) * wbk, ya1 = read_in(gy_g + 1, gx_g - 1, ch) * wbk;
+            const float p_h = std::min(y0 - yh0, y0 - yh1), v_h = std::min(yh0 - y0, yh1 - y0);
+            const float p_v = std::min(y0 - yv0, y0 - yv1), v_v = std::min(yv0 - y0, yv1 - y0);
+            const float p_d = std::min(y0 - yd0, y0 - yd1), v_d = std::min(yd0 - y0, yd1 - y0);
+            const float p_a = std::min(y0 - ya0, y0 - ya1), v_a = std::min(ya0 - y0, ya1 - y0);
+            out_p = std::max(0.0f, std::max(std::max(p_h, p_v), std::max(p_d, p_a)));
+            out_v = std::max(0.0f, std::max(std::max(v_h, v_v), std::max(v_d, v_a)));
+        };
+        auto eval_prom_ch_r12 = [&](int ch, float wbk, int gy_g, int gx_g, float& out_p, float& out_v) noexcept {
+            const float y0 = read_in(gy_g, gx_g, ch) * wbk;
+            const float yh0_1 = read_in(gy_g, gx_g - 1, ch) * wbk, yh1_1 = read_in(gy_g, gx_g + 1, ch) * wbk;
+            const float yv0_1 = read_in(gy_g - 1, gx_g, ch) * wbk, yv1_1 = read_in(gy_g + 1, gx_g, ch) * wbk;
+            const float yd0_1 = read_in(gy_g - 1, gx_g - 1, ch) * wbk, yd1_1 = read_in(gy_g + 1, gx_g + 1, ch) * wbk;
+            const float ya0_1 = read_in(gy_g - 1, gx_g + 1, ch) * wbk, ya1_1 = read_in(gy_g + 1, gx_g - 1, ch) * wbk;
+            const float p_h1 = std::min(y0 - yh0_1, y0 - yh1_1), v_h1 = std::min(yh0_1 - y0, yh1_1 - y0);
+            const float p_v1 = std::min(y0 - yv0_1, y0 - yv1_1), v_v1 = std::min(yv0_1 - y0, yv1_1 - y0);
+            const float p_d1 = std::min(y0 - yd0_1, y0 - yd1_1), v_d1 = std::min(yd0_1 - y0, yd1_1 - y0);
+            const float p_a1 = std::min(y0 - ya0_1, y0 - ya1_1), v_a1 = std::min(ya0_1 - y0, ya1_1 - y0);
+            out_p = std::max(0.0f, std::max(std::max(p_h1, p_v1), std::max(p_d1, p_a1)));
+            out_v = std::max(0.0f, std::max(std::max(v_h1, v_v1), std::max(v_d1, v_a1)));
+
+            const float yh0_2 = read_in(gy_g, gx_g - 2, ch) * wbk, yh1_2 = read_in(gy_g, gx_g + 2, ch) * wbk;
+            const float yv0_2 = read_in(gy_g - 2, gx_g, ch) * wbk, yv1_2 = read_in(gy_g + 2, gx_g, ch) * wbk;
+            const float yd0_2 = read_in(gy_g - 2, gx_g - 2, ch) * wbk, yd1_2 = read_in(gy_g + 2, gx_g + 2, ch) * wbk;
+            const float ya0_2 = read_in(gy_g - 2, gx_g + 2, ch) * wbk, ya1_2 = read_in(gy_g + 2, gx_g - 2, ch) * wbk;
+            const float p_h2 = (p_h1 > 0.0f) ? std::min(4.0f * p_h1, std::max(0.0f, std::min(y0 - yh0_2, y0 - yh1_2))) : 0.0f;
+            const float p_v2 = (p_v1 > 0.0f) ? std::min(4.0f * p_v1, std::max(0.0f, std::min(y0 - yv0_2, y0 - yv1_2))) : 0.0f;
+            const float p_d2 = (p_d1 > 0.0f) ? std::min(4.0f * p_d1, std::max(0.0f, std::min(y0 - yd0_2, y0 - yd1_2))) : 0.0f;
+            const float p_a2 = (p_a1 > 0.0f) ? std::min(4.0f * p_a1, std::max(0.0f, std::min(y0 - ya0_2, y0 - ya1_2))) : 0.0f;
+            const float v_h2 = (v_h1 > 0.0f) ? std::min(4.0f * v_h1, std::max(0.0f, std::min(yh0_2 - y0, yh1_2 - y0))) : 0.0f;
+            const float v_v2 = (v_v1 > 0.0f) ? std::min(4.0f * v_v1, std::max(0.0f, std::min(yv0_2 - y0, yv1_2 - y0))) : 0.0f;
+            const float v_d2 = (v_d1 > 0.0f) ? std::min(4.0f * v_d1, std::max(0.0f, std::min(yd0_2 - y0, yd1_2 - y0))) : 0.0f;
+            const float v_a2 = (v_a1 > 0.0f) ? std::min(4.0f * v_a1, std::max(0.0f, std::min(ya0_2 - y0, ya1_2 - y0))) : 0.0f;
+            out_p = std::max(out_p, std::max(std::max(p_h2, p_v2), std::max(p_d2, p_a2)));
+            out_v = std::max(out_v, std::max(std::max(v_h2, v_v2), std::max(v_d2, v_a2)));
+        };
+        auto sstep_c1 = [](float a, float b, float x) noexcept -> float {
+            if (b <= a) return (x >= b) ? 1.0f : 0.0f;
+            const float t = detail::clamp01((x - a) / (b - a));
+            return t * t * (3.0f - 2.0f * t);
+        };
+
+        std::vector<StageStats> row_stats(band_h);
+        detail::run(band_h, execution, [&](int r0, int r1) {
+            for (int gy_loc = r0; gy_loc < r1; ++gy_loc) {
+                auto& stat = row_stats[gy_loc];
+                const int gy = band_y0 + gy_loc;
+                const int qy = gy_loc / STEP;
+                const float* frow0 = nullptr, *frow1 = nullptr;
+                float fy_t = 0.0f;
+                if (has_focus) {
+                    const float fy_c = std::clamp((float(gy) + 0.5f) * f_scale_y - 0.5f, 0.0f, float(opts.focus_h - 1));
+                    const int fy0 = int(fy_c), fy1 = std::min(opts.focus_h - 1, fy0 + 1);
+                    fy_t = fy_c - float(fy0);
+                    frow0 = opts.focus_half + std::size_t(fy0) * opts.focus_w;
+                    frow1 = opts.focus_half + std::size_t(fy1) * opts.focus_w;
+                }
+                const float* in_row = band_in.data() + std::size_t(std::clamp(gy - in_y0, 0, in_h - 1)) * row_floats;
+                const float* dec_row = band_dec.data() + std::size_t(gy_loc) * row_floats;
+                for (int gx = 0; gx < w; ++gx) {
+                    const int qx = gx / STEP;
+                    const bool any_act =
+                        (band_tact[std::size_t(qy) * nc_pou + qx] > 1e-4f) ||
+                        (band_tact[std::size_t(qy) * nc_pou + std::min(nc_pou - 1, qx + 1)] > 1e-4f) ||
+                        (band_tact[std::size_t(std::min(nr_band - 1, qy + 1)) * nc_pou + qx] > 1e-4f) ||
+                        (band_tact[std::size_t(std::min(nr_band - 1, qy + 1)) * nc_pou + std::min(nc_pou - 1, qx + 1)] > 1e-4f);
+                    const float o[3] = {in_row[gx * 3 + 0], in_row[gx * 3 + 1], in_row[gx * 3 + 2]};
+                    if (!any_act) {
+                        stat.samples += 3;
+                        continue;
+                    }
+                    float d[3] = {dec_row[gx * 3 + 0], dec_row[gx * 3 + 1], dec_row[gx * 3 + 2]};
+
+                    if (!opts.is_astro && psf_sigma_tile >= 0.40f && h >= 36 && w >= 36) {
+                        auto lum_nb = [&](int yy, int xx) noexcept -> float {
+                            return 0.25f * (read_in(yy, xx, 0) * wb_r_eff + 2.0f * read_in(yy, xx, 1) + read_in(yy, xx, 2) * wb_b_eff);
+                        };
+                        const float y_c0 = 0.25f * (o[0] * wb_r_eff + 2.0f * o[1] + o[2] * wb_b_eff);
+                        const float y_l = lum_nb(gy, gx - 1), y_r = lum_nb(gy, gx + 1);
+                        const float y_u = lum_nb(gy - 1, gx), y_d = lum_nb(gy + 1, gx);
+                        const float y_ul = lum_nb(gy - 1, gx - 1), y_ur = lum_nb(gy - 1, gx + 1);
+                        const float y_dl = lum_nb(gy + 1, gx - 1), y_dr = lum_nb(gy + 1, gx + 1);
+                        const float gx_y = 0.5f * (y_r - y_l), gy_y = 0.5f * (y_d - y_u);
+                        const float hxx = 0.5f * (y_r - 2.0f * y_c0 + y_l);
+                        const float hyy = 0.5f * (y_d - 2.0f * y_c0 + y_u);
+                        const float hxy = 0.125f * (y_dr - y_dl - y_ur + y_ul);
+                        const float txx = gx_y * gx_y + hxx * hxx + hxy * hxy;
+                        const float txy = gx_y * gy_y + (hxx + hyy) * hxy;
+                        const float tyy = gy_y * gy_y + hxy * hxy + hyy * hyy;
+                        const float df_t = txx - tyy;
+                        const float disc_t = std::sqrt(std::max(0.0f, df_t * df_t + 4.0f * txy * txy));
+                        const float feat2 = 0.5f * (txx + tyy + disc_t);
+                        const float yp_c0 = std::max(0.0f, y_c0);
+                        const float var_y = std::max(1e-12f, noise.variance(yp_c0) * 0.375f);
+                        const float g2_thr = std::max(25.0f * var_y, 1e-4f * yp_c0 * yp_c0 + 1e-12f);
+                        if (feat2 > g2_thr) {
+                            const float vx_t = (df_t >= 0.0f) ? (df_t + disc_t) : (2.0f * txy);
+                            const float vy_t = (df_t >= 0.0f) ? (2.0f * txy) : (disc_t - df_t);
+                            const float inv_vn = 1.0f / std::sqrt(std::max(1e-20f, vx_t * vx_t + vy_t * vy_t));
+                            const float nx = vx_t * inv_vn, ny = vy_t * inv_vn;
+                            float y_ray[heraw_m5b::kRayLen];
+                            for (int k_r = 0; k_r < heraw_m5b::kRayLen; ++k_r) {
+                                const float t_r = float(k_r - 16);
+                                y_ray[k_r] = sample_lum_in(gy, gx, t_r * ny, t_r * nx);
+                            }
+                            float g_qual_b2 = 0.0f;
+                            const float dy_cert = heraw_m5b::eval_stage_b2_ray_delta_f32(
+                                y_ray, std::sqrt(var_y), psf_sigma_tile, opts.out_scale, str, &g_qual_b2);
+                            if (g_qual_b2 > 0.0f) {
+                                const float t_g2 = detail::clamp01((feat2 - g2_thr) / g2_thr);
+                                const float w_b2 = std::min(0.95f, 0.38f * g_qual_b2) * (t_g2 * t_g2 * (3.0f - 2.0f * t_g2));
+                                const float dy_w = 0.25f * ((d[0] - o[0]) * wb_r_eff + 2.0f * (d[1] - o[1]) + (d[2] - o[2]) * wb_b_eff);
+                                const float adj_wb = w_b2 * (dy_cert - dy_w);
+                                d[0] += adj_wb * inv_wb3[0];
+                                d[1] += adj_wb;
+                                d[2] += adj_wb * inv_wb3[2];
+                            }
+                        }
+                    }
+
+                    float g_focus = 1.0f;
+                    if (has_focus) {
+                        const float fx_c = std::clamp((float(gx) + 0.5f) * f_scale_x - 0.5f, 0.0f, float(opts.focus_w - 1));
+                        const int fx0 = int(fx_c), fx1 = std::min(opts.focus_w - 1, fx0 + 1);
+                        const float fx_t = fx_c - float(fx0);
+                        const float fv = (1.0f - fy_t) * ((1.0f - fx_t) * frow0[fx0] + fx_t * frow0[fx1]) +
+                                           fy_t * ((1.0f - fx_t) * frow1[fx0] + fx_t * frow1[fx1]);
+                        g_focus = detail::clamp01((fv - 0.02f) / 0.12f);
+                    }
+
+                    float t_hl = 1.0f;
+                    if (opts.sat0 < 1.0e5f) {
+                        const float pk = std::max(o[1], std::max(o[0] * wb_r_eff, o[2] * wb_b_eff));
+                        if (pk > 0.88f * opts.sat0) {
+                            const float th = detail::clamp01((pk - 0.88f * opts.sat0) / std::max(1e-5f, 0.10f * opts.sat0));
+                            t_hl = 1.0f - th * th * (3.0f - 2.0f * th);
+                        }
+                    }
+
+                    const float hl_mul = t_hl * t_hl;
+                    float delta_wb[3] = {}, lo_wb[3] = {}, hi_wb[3] = {}, sig_wb[3] = {};
+                    for (int k = 0; k < 3; ++k) {
+                        const float wbk = wb3[k];
+                        const float vc = o[k];
+                        const float v0_wb = vc * wbk;
+                        float p0 = 0.0f, v0 = 0.0f;
+                        eval_prom_ch_r12(k, wbk, gy, gx, p0, v0);
+                        const float vm_x = read_in(gy, gx - 1, k), vp_x = read_in(gy, gx + 1, k);
+                        const float vm_y = read_in(gy - 1, gx, k), vp_y = read_in(gy + 1, gx, k);
+                        const float gx_d = 0.5f * (vp_x - vm_x) * wbk;
+                        const float gy_d = 0.5f * (vp_y - vm_y) * wbk;
+                        const float lx_d = 0.5f * (vp_x - 2.0f * vc + vm_x) * wbk;
+                        const float ly_d = 0.5f * (vp_y - 2.0f * vc + vm_y) * wbk;
+                        const float energy_wb = gx_d * gx_d + gy_d * gy_d + 0.5f * (lx_d * lx_d + ly_d * ly_d + p0 * p0 + v0 * v0);
+                        const float var_wb = noise.variance(v0_wb);
+                        const float gate_k = g_focus * (std::max(0.0f, energy_wb - 2.4f * var_wb) / (energy_wb + 5.5f * var_wb + 1e-12f));
+                        const float sig_k = std::sqrt(var_wb);
+                        const float sig_dk = std::max(1.2247449f * sig_k, 1e-4f * std::max(1e-3f, std::fabs(v0_wb)));
+                        sig_wb[k] = sig_k;
+
+                        float mn3 = v0_wb, mx3 = v0_wb, nb_p = 0.0f, nb_v = 0.0f;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                if (dy == 0 && dx == 0) continue;
+                                const float nv_wb = read_in(gy + dy, gx + dx, k) * wbk;
+                                mn3 = std::min(mn3, nv_wb);
+                                mx3 = std::max(mx3, nv_wb);
+                                float pn = 0.0f, vn = 0.0f;
+                                eval_prom_ch(k, wbk, gy + dy, gx + dx, pn, vn);
+                                nb_p = std::max(nb_p, pn);
+                                nb_v = std::max(nb_v, vn);
+                            }
+                        }
+                        const float w_pk = sstep_c1(1.8f * sig_dk, 3.0f * sig_dk, p0) * (1.0f - sstep_c1(1.0f * sig_dk, 2.0f * sig_dk, v0));
+                        const float w_vl = sstep_c1(1.8f * sig_dk, 3.0f * sig_dk, v0) * (1.0f - sstep_c1(1.0f * sig_dk, 2.0f * sig_dk, p0));
+                        const float w_nb_p = sstep_c1(2.2f * sig_dk, 3.6f * sig_dk, nb_p) * (1.0f - sstep_c1(1.8f * sig_dk, 3.0f * sig_dk, v0));
+                        const float w_nb_v = sstep_c1(2.2f * sig_dk, 3.6f * sig_dk, nb_v) * (1.0f - sstep_c1(1.8f * sig_dk, 3.0f * sig_dk, p0));
+                        const float lk_base = (1.0f - w_nb_v) * (mn3 - v0_wb) - (1.0f - 0.85f * (w_nb_p + w_nb_v - w_nb_p * w_nb_v)) * 0.5f * sig_k;
+                        const float hk_base = (1.0f - w_nb_p) * (mx3 - v0_wb) + (1.0f - 0.85f * (w_nb_p + w_nb_v - w_nb_p * w_nb_v)) * 0.5f * sig_k;
+                        const float hk_pk = 1.65f * p0 + 1.5f * sig_k;
+                        const float lk_vl = -std::min(1.65f * v0, std::max(0.0f, v0_wb)) - 1.5f * sig_k;
+                        const float w_sum = std::max(1.0f, w_pk + w_vl);
+                        const float a_pk = w_pk / w_sum, a_vl = w_vl / w_sum;
+                        const float a_bs = std::max(0.0f, 1.0f - a_pk - a_vl);
+                        const float lk = a_bs * lk_base + a_vl * lk_vl;
+                        const float hk = a_bs * hk_base + a_pk * hk_pk;
+                        lo_wb[k] = lk;
+                        hi_wb[k] = hk;
+                        delta_wb[k] = std::clamp(gate_k * hl_mul * ((d[k] - vc) * wbk), lk, hk);
+                    }
+
+                    float mr = 0.0f, mg = 0.0f, mb = 0.0f, mn3_y = 1e30f, mx3_y = -1e30f;
+                    float p_rw[9], p_gw[9], p_bw[9];
+                    int p_idx = 0;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const float rw = read_in(gy + dy, gx + dx, 0) * wb3[0];
+                            const float gw = read_in(gy + dy, gx + dx, 1);
+                            const float bw = read_in(gy + dy, gx + dx, 2) * wb3[2];
+                            const float yw = 0.25f * (rw + 2.0f * gw + bw);
+                            p_rw[p_idx] = rw; p_gw[p_idx] = gw; p_bw[p_idx] = bw; ++p_idx;
+                            mr += rw; mg += gw; mb += bw;
+                            mn3_y = std::min(mn3_y, yw);
+                            mx3_y = std::max(mx3_y, yw);
+                        }
+                    }
+                    constexpr float inv9 = 1.0f / 9.0f;
+                    mr *= inv9; mg *= inv9; mb *= inv9;
+                    float vr = 0.0f, vg = 0.0f, vb = 0.0f, crg = 0.0f, cbg = 0.0f;
+                    for (int q = 0; q < 9; ++q) {
+                        const float drq = p_rw[q] - mr, dgq = p_gw[q] - mg, dbq = p_bw[q] - mb;
+                        vr += drq * drq; vg += dgq * dgq; vb += dbq * dbq;
+                        crg += drq * dgq; cbg += dbq * dgq;
+                    }
+                    vr *= inv9; vg *= inv9; vb *= inv9; crg *= inv9; cbg *= inv9;
+                    const float var_g_nse = sig_wb[1] * sig_wb[1];
+                    const float corr_min = std::min(crg, cbg) / std::max(1e-12f, vg);
+                    const float ratio_max = std::max(vr, vb) / std::max(1e-12f, vg);
+                    const float w_neut_edge = detail::clamp01((corr_min - 0.50f) * 4.0f) *
+                                              detail::clamp01((2.20f - ratio_max) * (1.0f / 0.60f));
+                    const float base_v = vg + var_g_nse;
+                    const float w_neut_flat = detail::clamp01((3.5f * base_v - std::max(vr, vb)) / std::max(1e-12f, 1.5f * base_v));
+                    const float t_vg = sstep_c1(1.8f * var_g_nse, 3.6f * var_g_nse, vg);
+                    const float w_neut = w_neut_flat + t_vg * (w_neut_edge - w_neut_flat);
+                    if (w_neut > 1e-5f) {
+                        const float c_lim = (0.08f * std::max(0.0f, mx3_y - mn3_y) + 0.75f * sig_wb[1]) * hl_mul;
+                        const float dcr_n = std::clamp(delta_wb[0] - delta_wb[1], -c_lim, c_lim);
+                        const float dcb_n = std::clamp(delta_wb[2] - delta_wb[1], -c_lim, c_lim);
+                        const float dr_n = (lo_wb[0] <= hi_wb[0]) ? std::clamp(delta_wb[1] + dcr_n, lo_wb[0], hi_wb[0]) : delta_wb[0];
+                        const float db_n = (lo_wb[2] <= hi_wb[2]) ? std::clamp(delta_wb[1] + dcb_n, lo_wb[2], hi_wb[2]) : delta_wb[2];
+                        delta_wb[0] += w_neut * (dr_n - delta_wb[0]);
+                        delta_wb[2] += w_neut * (db_n - delta_wb[2]);
+                    }
+
+                    const float out_rgb[3] = {
+                        o[0] + delta_wb[0] * inv_wb3[0],
+                        o[1] + delta_wb[1],
+                        o[2] + delta_wb[2] * inv_wb3[2]
+                    };
+                    float* dst_row = rgb + std::size_t(gy) * row_floats;
+                    for (int k = 0; k < 3; ++k) {
+                        dst_row[gx * 3 + k] = out_rgb[k];
+                        const double upd = double(out_rgb[k]) - double(o[k]);
+                        stat.rms_update += upd * upd;
+                        if (upd != 0.0) ++stat.changed;
+                        ++stat.samples;
                     }
                 }
             }
         });
+
+        const int keep_old = std::max(0, std::min(seam_rows, 64 - band_h));
+        if (keep_old > 0) {
+            std::memmove(seam_prev64.data(),
+                         seam_prev64.data() + std::size_t(seam_rows - keep_old) * row_floats,
+                         std::size_t(keep_old) * row_floats * sizeof(float));
+        }
+        const int copy_cur = std::min(64 - keep_old, band_h);
+        const int src_in_y = std::clamp(band_y0 + band_h - copy_cur - in_y0, 0, in_h - copy_cur);
+        std::memcpy(seam_prev64.data() + std::size_t(keep_old) * row_floats,
+                    band_in.data() + std::size_t(src_in_y) * row_floats,
+                    std::size_t(copy_cur) * row_floats * sizeof(float));
+        seam_rows = keep_old + copy_cur;
+
+        for (const auto& s : row_stats) detail::add_stats(result, s);
     }
 
     // Optional astro bright-star pedestal-shifted damped Poisson ML refinement (2 passes)
@@ -6385,9 +7881,8 @@ inline StageStats terminal_optical_deconvolve(
         std::copy_n(cur.data(), std::size_t(h) * w * 3, rgb);
     }
 
-    for (const auto& s : tile_stats) detail::add_stats(result, s);
     result.rms_update = std::sqrt(result.rms_update / std::max<std::size_t>(1, result.samples));
-    result.peak_scratch_bytes = strip.size() * sizeof(float) + sizeof(TileWork);
+    result.peak_scratch_bytes = (band_in.size() + band_dec.size() + band_tact.size() + seam_prev64.size()) * sizeof(float) + sizeof(TileWork);
     result.iterations = 1;
     return result;
 }

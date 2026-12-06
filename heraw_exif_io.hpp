@@ -3,6 +3,8 @@
 // Pure 7-bit ASCII C++20 header.
 #pragma once
 
+#include "heraw_version.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -113,6 +115,7 @@ struct ExifBundle {
     std::vector<RawTagItem> gps_keep;
     std::string orig_software;
     int subsec_ms = 0;
+    float iso = 0.0f;
     double fp_x_res = 0.0;
     double fp_y_res = 0.0;
     int fp_res_unit = 0;
@@ -121,6 +124,52 @@ struct ExifBundle {
     std::string body_serial;
     heraw_focus::FocusTelemetry focus_meta;
 };
+
+static inline uint32_t resolve_exif_iso_u32(
+    uint32_t iso_34855,
+    uint32_t sens_34864,
+    uint32_t sos_34865,
+    uint32_t rei_34866,
+    uint32_t iso_34867
+) noexcept {
+    if (iso_34855 > 0u && iso_34855 < 65535u) {
+        return iso_34855;
+    }
+    switch (sens_34864) {
+        case 1u:
+            if (sos_34865 > 0u) return sos_34865;
+            break;
+        case 2u:
+            if (rei_34866 > 0u) return rei_34866;
+            break;
+        case 3u:
+            if (iso_34867 > 0u) return iso_34867;
+            break;
+        case 4u:
+            if (rei_34866 > 0u) return rei_34866;
+            if (sos_34865 > 0u) return sos_34865;
+            break;
+        case 5u:
+            if (iso_34867 > 0u) return iso_34867;
+            if (sos_34865 > 0u) return sos_34865;
+            break;
+        case 6u:
+            if (rei_34866 > 0u) return rei_34866;
+            if (iso_34867 > 0u) return iso_34867;
+            break;
+        case 7u:
+            if (rei_34866 > 0u) return rei_34866;
+            if (iso_34867 > 0u) return iso_34867;
+            if (sos_34865 > 0u) return sos_34865;
+            break;
+        default:
+            break;
+    }
+    if (rei_34866 > 0u) return rei_34866;
+    if (iso_34867 > 0u) return iso_34867;
+    if (sos_34865 > 0u) return sos_34865;
+    return iso_34855;
+}
 
 struct MakerNoteLocation {
     uint64_t tiff_base = 0;
@@ -637,8 +686,13 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
                     out.exif_keep.push_back(make_rational_tag(33437, num, 100u));
                 }
                 if (meta.iso > 0u) {
+                    out.iso = static_cast<float>(meta.iso);
                     out.exif_keep.push_back(make_u16_tag(
                         34855, static_cast<uint16_t>(std::min<uint32_t>(meta.iso, 65535u))));
+                    if (meta.iso >= 65535u) {
+                        out.exif_keep.push_back(make_u16_tag(34864, 2u));
+                        out.exif_keep.push_back(make_u32_tag(34866, meta.iso));
+                    }
                 }
                 if (meta.focal_length_mm > 0.0f) {
                     uint32_t num = std::max<uint32_t>(
@@ -722,6 +776,12 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
     double fp_x_res = 0.0, fp_y_res = 0.0;
     bool has_tag_37382 = false, has_tag_37386 = false;
     uint32_t tag_37382_num = 0, tag_37382_den = 1;
+    uint32_t iso_34855 = 0u, sens_34864 = 0u, sos_34865 = 0u, rei_34866 = 0u, iso_34867 = 0u;
+    auto read_u32_iso = [&](const RawTagItem& it) -> uint32_t {
+        if (it.type == 3 && it.data.size() >= 2) return rd_u16(it.data.data(), false);
+        if (it.type == 4 && it.data.size() >= 4) return rd_u32(it.data.data(), false);
+        return 0u;
+    };
 
     auto sanitize_serial = [](std::string s) -> std::string {
         size_t b = 0;
@@ -765,12 +825,27 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
             fp_res_unit = read_u32_tag(it);
         } else if (it.tag == 41989 && src_focal_35mm <= 0.0f) {
             src_focal_35mm = static_cast<float>(read_u32_tag(it));
+        } else if (it.tag == 34855 && iso_34855 == 0u) {
+            iso_34855 = read_u32_iso(it);
+        } else if (it.tag == 34864 && sens_34864 == 0u) {
+            sens_34864 = read_u32_iso(it);
+        } else if (it.tag == 34865 && sos_34865 == 0u) {
+            sos_34865 = read_u32_iso(it);
+        } else if (it.tag == 34866 && rei_34866 == 0u) {
+            rei_34866 = read_u32_iso(it);
+        } else if (it.tag == 34867 && iso_34867 == 0u) {
+            iso_34867 = read_u32_iso(it);
         }
     }
     for (const auto& it : raw_exif) {
         uint32_t rn = 0, rd = 1;
         if (it.tag == 40962 && raw_w_1x == 0) raw_w_1x = read_u32_tag(it);
         else if (it.tag == 40963 && raw_h_1x == 0) raw_h_1x = read_u32_tag(it);
+        else if (it.tag == 34855) iso_34855 = read_u32_iso(it);
+        else if (it.tag == 34864) sens_34864 = read_u32_iso(it);
+        else if (it.tag == 34865) sos_34865 = read_u32_iso(it);
+        else if (it.tag == 34866) rei_34866 = read_u32_iso(it);
+        else if (it.tag == 34867) iso_34867 = read_u32_iso(it);
         else if (it.tag == 37386 && read_rat_tag(it, rn, rd)) {
             has_tag_37386 = (rn > 0u);
             if (rn > 0u) src_focal_mm = static_cast<float>(rn) / static_cast<float>(rd);
@@ -792,6 +867,10 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
             tag_37382_num = rn;
             tag_37382_den = rd;
         }
+    }
+    const uint32_t resolved_iso = resolve_exif_iso_u32(iso_34855, sens_34864, sos_34865, rei_34866, iso_34867);
+    if (resolved_iso > 0u) {
+        out.iso = static_cast<float>(resolved_iso);
     }
     out.fp_x_res = fp_x_res;
     out.fp_y_res = fp_y_res;
@@ -844,6 +923,10 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
             case 296: case 306: case 315: case 33432: case 50735:
                 out.ifd0_keep.push_back(std::move(it));
                 break;
+            case 34855: case 34864: case 34865: case 34866: case 34867:
+            case 41486: case 41487: case 41488:
+                upsert_tag(out.exif_keep, std::move(it));
+                break;
             default:
                 break;
         }
@@ -859,12 +942,7 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
             out.subsec_ms = v;
         }
         if (it.tag == 37500 || it.tag == 40965 || it.tag == 41730 || it.tag == 41492) continue;
-        if ((it.tag == 41486 || it.tag == 41487) && it.type == 5 && it.data.size() >= 8) {
-            uint32_t num = rd_u32(it.data.data(), false);
-            uint32_t den = rd_u32(it.data.data() + 4, false);
-            if (num < 0x7FFFFFFFu && den > 0) wr_le32(it.data.data(), num * 2u);
-        }
-        out.exif_keep.push_back(std::move(it));
+        upsert_tag(out.exif_keep, std::move(it));
     }
 
     if (!has_tag_37386 && out.focus_meta.focal_nom_mm > 0.5f) {
@@ -885,7 +963,8 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
 }
 
 static inline void read_raw_quick_exif(
-    const std::string& raw_path, int& out_subsec_ms, float& out_focus_m, std::string* out_serial = nullptr
+    const std::string& raw_path, int& out_subsec_ms, float& out_focus_m,
+    std::string* out_serial = nullptr, float* out_iso = nullptr
 ) {
 #ifdef HERAW_HAS_WVDC
     if (heraw_wvdc::is_nev_path(raw_path)) {
@@ -894,6 +973,7 @@ static inline void read_raw_quick_exif(
             out_subsec_ms = wp.subsec_ms;
             out_focus_m = wp.focus_is_infinity ? 1000000.0f : wp.focus_distance_m;
             if (out_serial) out_serial->clear();
+            if (out_iso) *out_iso = wp.iso;
             return;
         }
     }
@@ -902,6 +982,7 @@ static inline void read_raw_quick_exif(
     out_subsec_ms = ex.subsec_ms;
     out_focus_m = ex.focus_meta.valid ? (ex.focus_meta.is_infinity ? 1000000.0f : ex.focus_meta.distance_m) : 0.0f;
     if (out_serial) *out_serial = ex.body_serial;
+    if (out_iso) *out_iso = ex.iso;
 }
 
 static inline int read_raw_subsec_ms(const std::string& raw_path) {
@@ -926,6 +1007,45 @@ static inline void swap_exif_focal_plane_xy(ExifBundle& ex) {
     } else if (fy) {
         fy->tag = 41486;
     }
+}
+
+static inline ExifBundle scaled_exif_for_pitch(
+    const ExifBundle& base, uint32_t scale_num, uint32_t scale_den = 1u
+) {
+    ExifBundle out = base;
+    if ((scale_num == scale_den) || scale_num == 0u || scale_den == 0u) return out;
+    const double scale_ratio = static_cast<double>(scale_num) / static_cast<double>(scale_den);
+    if (out.fp_x_res > 0.0) out.fp_x_res *= scale_ratio;
+    if (out.fp_y_res > 0.0) out.fp_y_res *= scale_ratio;
+    auto gcd64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        while (b != 0u) {
+            const uint64_t t = a % b;
+            a = b;
+            b = t;
+        }
+        return a > 0u ? a : 1u;
+    };
+    for (auto& it : out.exif_keep) {
+        if ((it.tag == 41486 || it.tag == 41487) && it.type == 5 && it.data.size() >= 8) {
+            const uint64_t num0 = rd_u32(it.data.data(), false);
+            const uint64_t den0 = rd_u32(it.data.data() + 4, false);
+            if (num0 == 0u || den0 == 0u) continue;
+            uint64_t n = num0 * static_cast<uint64_t>(scale_num);
+            uint64_t d = den0 * static_cast<uint64_t>(scale_den);
+            const uint64_t g = gcd64(n, d);
+            n /= g;
+            d /= g;
+            while ((n > 0xFFFFFFFFULL || d > 0xFFFFFFFFULL) && n > 1u && d > 1u) {
+                n = (n + 1u) >> 1;
+                d = std::max<uint64_t>(1u, (d + 1u) >> 1);
+            }
+            if (n <= 0xFFFFFFFFULL && d >= 1u && d <= 0xFFFFFFFFULL) {
+                wr_le32(it.data.data(), static_cast<uint32_t>(n));
+                wr_le32(it.data.data() + 4, static_cast<uint32_t>(d));
+            }
+        }
+    }
+    return out;
 }
 
 static uint32_t append_serialized_ifd(std::vector<uint8_t>& blob, std::vector<RawTagItem> items) {
@@ -2397,7 +2517,10 @@ static bool write_dng14_rggb_ex(
     upsert_tag(ifd0, make_u16_tag(274, flip_to_orient(flip)));
     upsert_tag(ifd0, make_u16_tag(277, is_lin3 ? 3u : 1u));
     upsert_tag(ifd0, make_u16_tag(284, 1u));
-    upsert_software_tags(ifd0, src_ex, sw_stamp);
+    const std::string eff_sw_stamp = (mode == RawDngMode::DNG_FP16 && sw_stamp.empty())
+        ? std::string("NijiN.LiteBurstSuite " NIJIN_VERSION)
+        : sw_stamp;
+    upsert_software_tags(ifd0, src_ex, eff_sw_stamp);
 
     if (!is_lin3) {
         { RawTagItem t{33421, 3, 2, std::vector<uint8_t>(4)}; wr_le16(t.data.data(), 2); wr_le16(t.data.data()+2, 2); upsert_tag(ifd0, t); }
@@ -2769,5 +2892,1784 @@ static bool write_dng14_rggb_ex(
     }
     return finish_output(fp, write_ok, tmp_path, path, rm_file, replace_file);
 }
+
+// ============================================================================
+// Rev.3.3 §1.3B: Addressable TIFF/DNG Strip & Tile Band Reader + Header-First Direct Writers
+// ============================================================================
+static inline bool decode_ljpeg_sof3_tile_u16(
+    const uint8_t* data, size_t len, int exp_samples, std::vector<uint16_t>& out_u16
+) {
+    if (!data || len < 16 || exp_samples <= 0) return false;
+    if (data[0] != 0xFFu || data[1] != 0xD8u) return false;
+
+    struct HuffDec {
+        bool valid = false;
+        int32_t maxcode[17]{};
+        int32_t valptr[17]{};
+        uint8_t huffval[256]{};
+        int16_t fast_sym[512]{};
+        uint8_t fast_len[512]{};
+    };
+    HuffDec htabs[4]{};
+
+    auto rd_be16 = [](const uint8_t* p) noexcept -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+    };
+
+    int bits_P = 0, jh = 0, jw = 0, Nf = 0;
+    uint8_t comp_ids[4]{};
+    uint8_t comp_td[4]{};
+    int Ss = 1, Al = 0;
+    int restart_interval = 0;
+    size_t scan_pos = 0;
+    bool got_sof3 = false, got_sos = false;
+
+    size_t pos = 2;
+    while (pos < len) {
+        if (data[pos] != 0xFFu) { ++pos; continue; }
+        while (pos < len && data[pos] == 0xFFu) ++pos;
+        if (pos >= len) return false;
+        const uint8_t mk = data[pos++];
+        if (mk == 0xD9u) break;
+        if (mk == 0x00u || mk == 0x01u || (mk >= 0xD0u && mk <= 0xD8u)) continue;
+        if (pos + 2 > len) return false;
+        const uint16_t seg_len = rd_be16(data + pos);
+        if (seg_len < 2 || pos + seg_len > len) return false;
+        const uint8_t* sp = data + pos + 2;
+        const size_t slen = static_cast<size_t>(seg_len) - 2u;
+        pos += seg_len;
+
+        if (mk == 0xC4u) {
+            size_t hp = 0;
+            while (hp < slen) {
+                if (hp + 17 > slen) return false;
+                const uint8_t tc_th = sp[hp++];
+                if ((tc_th >> 4) != 0u) return false;
+                const int th = tc_th & 0x0Fu;
+                if (th < 0 || th >= 4) return false;
+                uint8_t bits[17]{};
+                int total = 0;
+                for (int l = 1; l <= 16; ++l) {
+                    bits[l] = sp[hp++];
+                    total += bits[l];
+                }
+                if (total < 0 || total > 256 || hp + static_cast<size_t>(total) > slen) return false;
+                HuffDec& ht = htabs[th];
+                ht = HuffDec{};
+                for (int i = 0; i < 512; ++i) { ht.fast_sym[i] = -1; ht.fast_len[i] = 0; }
+                for (int i = 0; i < total; ++i) ht.huffval[i] = sp[hp++];
+
+                int code = 0, k = 0;
+                for (int l = 1; l <= 16; ++l) {
+                    if (bits[l] == 0) {
+                        ht.maxcode[l] = -1;
+                    } else {
+                        ht.valptr[l] = k - code;
+                        for (int j = 0; j < bits[l]; ++j) {
+                            const uint8_t sym = ht.huffval[k++];
+                            if (l <= 9) {
+                                const int pad = 9 - l;
+                                const int base = code << pad;
+                                for (int f = 0; f < (1 << pad); ++f) {
+                                    ht.fast_sym[base + f] = static_cast<int16_t>(sym);
+                                    ht.fast_len[base + f] = static_cast<uint8_t>(l);
+                                }
+                            }
+                            ++code;
+                        }
+                        ht.maxcode[l] = code - 1;
+                    }
+                    code <<= 1;
+                }
+                ht.valid = true;
+            }
+        } else if (mk == 0xC3u) {
+            if (slen < 6) return false;
+            bits_P = sp[0];
+            jh = rd_be16(sp + 1);
+            jw = rd_be16(sp + 3);
+            Nf = sp[5];
+            if (bits_P < 2 || bits_P > 16 || jh <= 0 || jw <= 0 || Nf < 1 || Nf > 4) return false;
+            if (slen < static_cast<size_t>(6 + 3 * Nf)) return false;
+            for (int c = 0; c < Nf; ++c) {
+                comp_ids[c] = sp[6 + 3 * c];
+                const uint8_t hv = sp[6 + 3 * c + 1];
+                if (hv != 0x11u) return false; // Require H=1, V=1 lossless CFA component grid
+            }
+            got_sof3 = true;
+        } else if (mk == 0xDDu) {
+            if (slen < 2) return false;
+            restart_interval = rd_be16(sp);
+        } else if (mk == 0xDAu) {
+            if (!got_sof3 || slen < 4) return false;
+            const int Ns = sp[0];
+            if (Ns != Nf || slen < static_cast<size_t>(1 + 2 * Ns + 3)) return false;
+            for (int c = 0; c < Ns; ++c) {
+                const uint8_t cid = sp[1 + 2 * c];
+                const uint8_t td = sp[1 + 2 * c + 1] >> 4;
+                if (td >= 4u) return false;
+                int match = -1;
+                for (int k = 0; k < Nf; ++k) if (comp_ids[k] == cid) { match = k; break; }
+                if (match < 0) match = c;
+                comp_td[match] = td;
+            }
+            Ss = sp[1 + 2 * Ns];
+            Al = sp[3 + 2 * Ns] & 0x0Fu;
+            if (Ss < 1 || Ss > 7 || bits_P - Al < 1) return false;
+            scan_pos = pos;
+            got_sos = true;
+            break;
+        }
+    }
+
+    if (!got_sof3 || !got_sos) return false;
+    if (static_cast<int64_t>(jh) * static_cast<int64_t>(jw) * static_cast<int64_t>(Nf) != static_cast<int64_t>(exp_samples)) {
+        return false;
+    }
+    for (int c = 0; c < Nf; ++c) {
+        if (!htabs[comp_td[c]].valid) return false;
+    }
+
+    out_u16.resize(static_cast<size_t>(exp_samples));
+    uint64_t bit_buf = 0;
+    int bit_cnt = 0;
+    size_t bp = scan_pos;
+    bool hit_marker = false;
+
+    auto fill_bits = [&](int need) noexcept {
+        while (bit_cnt < need) {
+            if (hit_marker || bp >= len) {
+                bit_buf = (bit_buf << 8) | 0xFFu;
+                bit_cnt += 8;
+                continue;
+            }
+            const uint8_t b = data[bp++];
+            if (b == 0xFFu) {
+                if (bp < len && data[bp] == 0x00u) {
+                    ++bp;
+                    bit_buf = (bit_buf << 8) | 0xFFu;
+                    bit_cnt += 8;
+                } else {
+                    --bp;
+                    hit_marker = true;
+                }
+            } else {
+                bit_buf = (bit_buf << 8) | b;
+                bit_cnt += 8;
+            }
+        }
+    };
+
+    auto decode_diff = [&](const HuffDec& ht, int32_t& out_d) noexcept -> bool {
+        fill_bits(16);
+        const int peek9 = static_cast<int>((bit_buf >> (bit_cnt - 9)) & 0x1FFu);
+        int sym = ht.fast_sym[peek9];
+        int clen = ht.fast_len[peek9];
+        if (sym < 0) {
+            const int peek16 = static_cast<int>((bit_buf >> (bit_cnt - 16)) & 0xFFFFu);
+            clen = 10;
+            while (clen <= 16) {
+                const int code = peek16 >> (16 - clen);
+                if (code <= ht.maxcode[clen]) {
+                    const int idx = code + ht.valptr[clen];
+                    if (idx < 0 || idx >= 256) return false;
+                    sym = ht.huffval[idx];
+                    break;
+                }
+                ++clen;
+            }
+            if (clen > 16) return false;
+        }
+        bit_cnt -= clen;
+        if (sym == 0) {
+            out_d = 0;
+            return true;
+        }
+        if (sym == 16) {
+            out_d = 32768;
+            return true;
+        }
+        if (sym < 0 || sym > 15) return false;
+        fill_bits(sym);
+        const uint32_t v = static_cast<uint32_t>((bit_buf >> (bit_cnt - sym)) & ((1ULL << sym) - 1ULL));
+        bit_cnt -= sym;
+        if ((v & (1u << (sym - 1))) == 0u) {
+            out_d = static_cast<int32_t>(v) - static_cast<int32_t>((1u << sym) - 1u);
+        } else {
+            out_d = static_cast<int32_t>(v);
+        }
+        return true;
+    };
+
+    const int stride_s = jw * Nf;
+    const int32_t init_pred = 1 << (bits_P - Al - 1);
+    int mcu_since_rst = 0;
+    int rst_row0 = 0;
+    uint16_t* const dst = out_u16.data();
+
+    for (int jr = 0; jr < jh; ++jr) {
+        for (int jc = 0; jc < jw; ++jc) {
+            if (restart_interval > 0 && mcu_since_rst == restart_interval) {
+                bit_buf = 0;
+                bit_cnt = 0;
+                hit_marker = false;
+                while (bp < len && data[bp] != 0xFFu) ++bp;
+                while (bp < len && data[bp] == 0xFFu) ++bp;
+                if (bp < len && data[bp] >= 0xD0u && data[bp] <= 0xD7u) ++bp;
+                mcu_since_rst = 0;
+                rst_row0 = jr;
+            }
+            const int base = jr * stride_s + jc * Nf;
+            for (int c = 0; c < Nf; ++c) {
+                int32_t diff = 0;
+                if (!decode_diff(htabs[comp_td[c]], diff)) return false;
+                const int idx = base + c;
+                int32_t pred = init_pred;
+                const bool first_row = (jr == rst_row0);
+                if (first_row && jc == 0) {
+                    pred = init_pred;
+                } else if (first_row) {
+                    pred = dst[idx - Nf] >> Al;
+                } else if (jc == 0) {
+                    pred = dst[idx - stride_s] >> Al;
+                } else {
+                    const int32_t Ra = dst[idx - Nf] >> Al;
+                    const int32_t Rb = dst[idx - stride_s] >> Al;
+                    const int32_t Rc = dst[idx - stride_s - Nf] >> Al;
+                    switch (Ss) {
+                        case 1: pred = Ra; break;
+                        case 2: pred = Rb; break;
+                        case 3: pred = Rc; break;
+                        case 4: pred = Ra + Rb - Rc; break;
+                        case 5: pred = Ra + ((Rb - Rc) >> 1); break;
+                        case 6: pred = Rb + ((Ra - Rc) >> 1); break;
+                        case 7: default: pred = (Ra + Rb) >> 1; break;
+                    }
+                }
+                const uint16_t s_val = static_cast<uint16_t>((pred + diff) & 0xFFFFu);
+                dst[idx] = static_cast<uint16_t>(s_val << Al);
+            }
+            ++mcu_since_rst;
+        }
+    }
+    return true;
+}
+
+class TiffStripBandReader {
+public:
+    bool valid = false;
+    bool big_endian = false;
+    bool is_tiled = false;
+    int raw_w = 0;
+    int raw_h = 0;
+    int rows_per_strip = 0;
+    int tile_w = 0;
+    int tile_h = 0;
+    int tiles_across = 0;
+    int sample_format = 1;
+    int bits_per_sample = 16;
+    float fp_white_level = 1.0f;
+    bool has_fp_black = false;
+    int fp_black_rows = 1;
+    int fp_black_cols = 1;
+    float fp_black_vals[36]{};
+    int fp_active_top = 0;
+    int fp_active_left = 0;
+    int fp_active_bottom = 0;
+    int fp_active_right = 0;
+    bool has_active_area = false;
+    bool has_default_crop = false;
+    bool has_black_delta_hv = false;
+    bool is_dng = false;
+    bool has_nijin_extended_provenance = false;
+    float ifd_shutter_s = 0.0f;
+    float ifd_aperture = 0.0f;
+    float ifd_iso = 0.0f;
+    uint16_t compression = 1;
+    uint16_t predictor = 1;
+    std::string path;
+    std::vector<uint64_t> strip_offsets;
+    std::vector<uint64_t> strip_counts;
+    std::vector<uint16_t> lin_lut;
+
+    static inline float decode_ieee_f16_bits(uint16_t h) noexcept {
+        const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (e == 0u) {
+            if (m == 0u) {
+                bits = s;
+            } else {
+                e = 1u;
+                while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                bits = s | ((e + 112u) << 23) | (m << 13);
+            }
+        } else if (e == 31u) {
+            bits = s | 0x7F800000u | (m << 13);
+        } else {
+            bits = s | ((e + 112u) << 23) | (m << 13);
+        }
+        return std::bit_cast<float>(bits);
+    }
+
+    static inline uint16_t encode_ieee_f16_bits(float val) noexcept {
+        if (!std::isfinite(val)) return 0u;
+        const uint32_t b = std::bit_cast<uint32_t>(val);
+        const uint16_t sign = static_cast<uint16_t>((b >> 16) & 0x8000u);
+        const int exp32 = static_cast<int>((b >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = b & 0x7FFFFFu;
+        if (exp32 >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+        if (exp32 <= 0) {
+            if (exp32 < -10) return sign;
+            mant |= 0x800000u;
+            const int sh = 14 - exp32;
+            const uint32_t half_m = (mant + (1u << (sh - 1))) >> sh;
+            return static_cast<uint16_t>(sign | half_m);
+        }
+        const uint32_t round_m = mant + 0x00001000u;
+        if (round_m & 0x00800000u) {
+            if (exp32 + 1 >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+            return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp32 + 1) << 10));
+        }
+        return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp32) << 10) | static_cast<uint16_t>(round_m >> 13));
+    }
+
+    float sample_fp_black(int r_abs, int c_abs) const noexcept {
+        if (!has_fp_black) return 0.0f;
+        const int r_act = r_abs - fp_active_top;
+        const int c_act = c_abs - fp_active_left;
+        const int rr = ((r_act % fp_black_rows) + fp_black_rows) % fp_black_rows;
+        const int cc = ((c_act % fp_black_cols) + fp_black_cols) % fp_black_cols;
+        return fp_black_vals[rr * fp_black_cols + cc];
+    }
+
+    bool open_probe(const std::string& file_path) {
+        valid = false;
+        is_tiled = false;
+        sample_format = 1;
+        bits_per_sample = 16;
+        fp_white_level = 1.0f;
+        has_fp_black = false;
+        fp_black_rows = 1;
+        fp_black_cols = 1;
+        fp_active_top = 0;
+        fp_active_left = 0;
+        fp_active_bottom = 0;
+        fp_active_right = 0;
+        has_active_area = false;
+        has_default_crop = false;
+        has_black_delta_hv = false;
+        is_dng = false;
+        has_nijin_extended_provenance = false;
+        ifd_shutter_s = 0.0f;
+        ifd_aperture = 0.0f;
+        ifd_iso = 0.0f;
+        std::memset(fp_black_vals, 0, sizeof(fp_black_vals));
+        path = file_path;
+        strip_offsets.clear();
+        strip_counts.clear();
+        lin_lut.clear();
+        FILE* fp = heraw_wvdc::open_rb_utf8(file_path);
+        if (!fp) return false;
+        struct FCloseGuard { FILE* f; ~FCloseGuard() { if (f) std::fclose(f); } } fg{fp};
+        if (std::fseek(fp, 0, SEEK_END) != 0) return false;
+        const long flen = std::ftell(fp);
+        if (flen < 16) return false;
+        const uint64_t file_sz = static_cast<uint64_t>(flen);
+        std::rewind(fp);
+        uint8_t hdr[8]{};
+        if (std::fread(hdr, 1, 8, fp) != 8) return false;
+        if (hdr[0] == 'I' && hdr[1] == 'I') big_endian = false;
+        else if (hdr[0] == 'M' && hdr[1] == 'M') big_endian = true;
+        else return false;
+        if (rd_u16(hdr + 2, big_endian) != 42u) return false;
+        const uint32_t ifd0 = rd_u32(hdr + 4, big_endian);
+        if (ifd0 < 8u || ifd0 + 2u > file_sz) return false;
+
+        std::vector<uint32_t> cand_ifds = {ifd0};
+        uint32_t probe_iso_34855 = 0u, probe_sens_34864 = 0u, probe_sos_34865 = 0u, probe_rei_34866 = 0u, probe_iso_34867 = 0u;
+        auto read_u32_vec = [&](uint16_t tp, uint32_t cnt, const uint8_t val_bytes[4], std::vector<uint64_t>& out) -> bool {
+            out.clear();
+            if (cnt == 0 || cnt > 65536u) return false;
+            const size_t elem_sz = (tp == 3u) ? 2u : ((tp == 4u) ? 4u : 0u);
+            if (elem_sz == 0u) return false;
+            const uint64_t tot = static_cast<uint64_t>(cnt) * elem_sz;
+            std::vector<uint8_t> buf(static_cast<size_t>(tot));
+            if (tot <= 4u) {
+                std::memcpy(buf.data(), val_bytes, static_cast<size_t>(tot));
+            } else {
+                const uint32_t off = rd_u32(val_bytes, big_endian);
+                if (static_cast<uint64_t>(off) + tot > file_sz) return false;
+                const long save = std::ftell(fp);
+                if (std::fseek(fp, static_cast<long>(off), SEEK_SET) != 0) return false;
+                if (std::fread(buf.data(), 1, static_cast<size_t>(tot), fp) != static_cast<size_t>(tot)) return false;
+                std::fseek(fp, save, SEEK_SET);
+            }
+            out.resize(cnt);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                out[i] = (tp == 3u)
+                    ? static_cast<uint64_t>(rd_u16(buf.data() + 2u * i, big_endian))
+                    : static_cast<uint64_t>(rd_u32(buf.data() + 4u * i, big_endian));
+            }
+            return true;
+        };
+
+        int best_area = 0;
+        bool ifd0_nijin_sw = false;
+        bool ifd0_dng = false;
+        for (size_t qi = 0; qi < cand_ifds.size() && qi < 16u; ++qi) {
+            const uint32_t off = cand_ifds[qi];
+            if (off < 8u || static_cast<uint64_t>(off) + 2u > file_sz) continue;
+            if (std::fseek(fp, static_cast<long>(off), SEEK_SET) != 0) continue;
+            uint8_t nb[2]{};
+            if (std::fread(nb, 1, 2, fp) != 2) continue;
+            const uint16_t nent = rd_u16(nb, big_endian);
+            if (nent == 0 || nent > 512u || static_cast<uint64_t>(off) + 2u + 12ULL * nent > file_sz) continue;
+            std::vector<uint8_t> ents(static_cast<size_t>(nent) * 12u);
+            if (std::fread(ents.data(), 1, ents.size(), fp) != ents.size()) continue;
+
+            int w = 0, h = 0, rps = 0, spp = 1, bps = 0, sfmt = 1, tw = 0, th = 0;
+            float wl_val = 0.0f;
+            bool got_bl = false, got_bl_dim = false;
+            int bl_r = 1, bl_c = 1;
+            bool got_act = false, got_def_crop = false, got_bl_delta = false, ifd_dng = false, ifd_nijin_sw = false;
+            int act_t = 0, act_l = 0, act_b = 0, act_r = 0;
+            std::vector<float> bl_vec;
+            uint16_t comp = 1, pred = 1;
+            bool has_tiles = false;
+            std::vector<uint64_t> soffs, scnts, toffs, tcnts, subifds, ltbl64;
+            auto read_float_vec = [&](uint16_t tp, uint32_t cnt, const uint8_t val_bytes[4], std::vector<float>& out) -> bool {
+                out.clear();
+                if (cnt == 0 || cnt > 64u) return false;
+                size_t esz = 0;
+                if (tp == 3u || tp == 8u) esz = 2u;
+                else if (tp == 4u || tp == 9u || tp == 11u) esz = 4u;
+                else if (tp == 5u || tp == 10u || tp == 12u) esz = 8u;
+                else return false;
+                const uint64_t tot = static_cast<uint64_t>(cnt) * esz;
+                std::vector<uint8_t> buf(static_cast<size_t>(tot));
+                if (tot <= 4u) {
+                    std::memcpy(buf.data(), val_bytes, static_cast<size_t>(tot));
+                } else {
+                    const uint32_t voff = rd_u32(val_bytes, big_endian);
+                    if (static_cast<uint64_t>(voff) + tot > file_sz) return false;
+                    const long save = std::ftell(fp);
+                    if (std::fseek(fp, static_cast<long>(voff), SEEK_SET) != 0) return false;
+                    if (std::fread(buf.data(), 1, static_cast<size_t>(tot), fp) != static_cast<size_t>(tot)) return false;
+                    std::fseek(fp, save, SEEK_SET);
+                }
+                out.resize(cnt, 0.0f);
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint8_t* p = buf.data() + static_cast<size_t>(k) * esz;
+                    double dv = 0.0;
+                    if (tp == 3u) dv = static_cast<double>(rd_u16(p, big_endian));
+                    else if (tp == 8u) dv = static_cast<double>(static_cast<int16_t>(rd_u16(p, big_endian)));
+                    else if (tp == 4u) dv = static_cast<double>(rd_u32(p, big_endian));
+                    else if (tp == 9u) dv = static_cast<double>(static_cast<int32_t>(rd_u32(p, big_endian)));
+                    else if (tp == 5u) {
+                        const uint32_t num = rd_u32(p, big_endian), den = rd_u32(p + 4, big_endian);
+                        dv = (den > 0u) ? (static_cast<double>(num) / static_cast<double>(den)) : 0.0;
+                    } else if (tp == 10u) {
+                        const int32_t num = static_cast<int32_t>(rd_u32(p, big_endian));
+                        const int32_t den = static_cast<int32_t>(rd_u32(p + 4, big_endian));
+                        dv = (den != 0) ? (static_cast<double>(num) / static_cast<double>(den)) : 0.0;
+                    } else if (tp == 11u) {
+                        const uint32_t fb = rd_u32(p, big_endian);
+                        dv = static_cast<double>(std::bit_cast<float>(fb));
+                    } else if (tp == 12u) {
+                        const uint64_t hi = rd_u32(p, big_endian), lo = rd_u32(p + 4, big_endian);
+                        const uint64_t db = big_endian ? ((hi << 32) | lo) : ((lo << 32) | hi);
+                        dv = std::bit_cast<double>(db);
+                    }
+                    out[k] = std::isfinite(dv) ? static_cast<float>(dv) : 0.0f;
+                }
+                return true;
+            };
+            for (uint16_t i = 0; i < nent; ++i) {
+                const uint8_t* ep = ents.data() + static_cast<size_t>(i) * 12u;
+                const uint16_t tag = rd_u16(ep, big_endian);
+                const uint16_t tp  = rd_u16(ep + 2, big_endian);
+                const uint32_t cnt = rd_u32(ep + 4, big_endian);
+                auto scalar_v = [&]() -> uint32_t {
+                    if (tp == 3u) return rd_u16(ep + 8, big_endian);
+                    if (tp == 4u) return rd_u32(ep + 8, big_endian);
+                    return 0u;
+                };
+                if (tag == 256u) w = static_cast<int>(scalar_v());
+                else if (tag == 257u) h = static_cast<int>(scalar_v());
+                else if (tag == 258u) {
+                    std::vector<uint64_t> bv;
+                    if (read_u32_vec(tp, cnt, ep + 8, bv) && !bv.empty()) bps = static_cast<int>(bv[0]);
+                } else if (tag == 259u) comp = static_cast<uint16_t>(scalar_v());
+                else if (tag == 273u) read_u32_vec(tp, cnt, ep + 8, soffs);
+                else if (tag == 277u) spp = static_cast<int>(scalar_v());
+                else if (tag == 278u) rps = static_cast<int>(scalar_v());
+                else if (tag == 279u) read_u32_vec(tp, cnt, ep + 8, scnts);
+                else if (tag == 305u && tp == 2u && cnt > 0u && cnt <= 4096u) {
+                    std::string sw_s(static_cast<size_t>(cnt), '\0');
+                    bool sw_ok = false;
+                    if (cnt <= 4u) {
+                        std::memcpy(sw_s.data(), ep + 8, static_cast<size_t>(cnt));
+                        sw_ok = true;
+                    } else {
+                        const uint32_t soff = rd_u32(ep + 8, big_endian);
+                        if (static_cast<uint64_t>(soff) + cnt <= file_sz) {
+                            const long save = std::ftell(fp);
+                            if (std::fseek(fp, static_cast<long>(soff), SEEK_SET) == 0 &&
+                                std::fread(sw_s.data(), 1, static_cast<size_t>(cnt), fp) == static_cast<size_t>(cnt)) {
+                                sw_ok = true;
+                            }
+                            std::fseek(fp, save, SEEK_SET);
+                        }
+                    }
+                    if (sw_ok && sw_s.find("NijiN.LiteBurstSuite") != std::string::npos) {
+                        ifd_nijin_sw = true;
+                        if (qi == 0u) ifd0_nijin_sw = true;
+                    }
+                }
+                else if (tag == 317u) pred = static_cast<uint16_t>(scalar_v());
+                else if (tag == 322u) { tw = static_cast<int>(scalar_v()); has_tiles = true; }
+                else if (tag == 323u) { th = static_cast<int>(scalar_v()); has_tiles = true; }
+                else if (tag == 324u) { read_u32_vec(tp, cnt, ep + 8, toffs); has_tiles = true; }
+                else if (tag == 325u) { read_u32_vec(tp, cnt, ep + 8, tcnts); has_tiles = true; }
+                else if (tag == 330u) {
+                    if (read_u32_vec(tp, cnt, ep + 8, subifds)) {
+                        for (uint64_t sv : subifds) if (sv >= 8u && sv < file_sz) cand_ifds.push_back(static_cast<uint32_t>(sv));
+                    }
+                } else if (tag == 339u) sfmt = static_cast<int>(scalar_v());
+                else if (tag == 33434u && cnt >= 1u) {
+                    std::vector<float> fv;
+                    if (read_float_vec(tp, cnt, ep + 8, fv) && !fv.empty() && fv[0] > 0.0f && ifd_shutter_s <= 0.0f) ifd_shutter_s = fv[0];
+                } else if (tag == 33437u && cnt >= 1u) {
+                    std::vector<float> fv;
+                    if (read_float_vec(tp, cnt, ep + 8, fv) && !fv.empty() && fv[0] > 0.0f && ifd_aperture <= 0.0f) ifd_aperture = fv[0];
+                } else if (tag == 34665u && cnt == 1u) {
+                    std::vector<uint64_t> ev;
+                    if (read_u32_vec(tp, cnt, ep + 8, ev) && !ev.empty() && ev[0] >= 8u && ev[0] < file_sz) {
+                        cand_ifds.push_back(static_cast<uint32_t>(ev[0]));
+                    }
+                } else if (tag == 34855u && cnt >= 1u) {
+                    std::vector<uint64_t> iv;
+                    if (read_u32_vec(tp, cnt, ep + 8, iv) && !iv.empty() && iv[0] > 0u) {
+                        probe_iso_34855 = static_cast<uint32_t>(std::min<uint64_t>(iv[0], 0xFFFFFFFFULL));
+                    } else {
+                        std::vector<float> fv;
+                        if (read_float_vec(tp, cnt, ep + 8, fv) && !fv.empty() && fv[0] > 0.0f) {
+                            probe_iso_34855 = static_cast<uint32_t>(std::lround(fv[0]));
+                        }
+                    }
+                } else if (tag == 34864u && cnt >= 1u) {
+                    const uint32_t sv = scalar_v();
+                    if (sv > 0u) probe_sens_34864 = sv;
+                } else if ((tag == 34865u || tag == 34866u || tag == 34867u) && cnt >= 1u) {
+                    std::vector<uint64_t> iv;
+                    uint32_t uv = 0u;
+                    if (read_u32_vec(tp, cnt, ep + 8, iv) && !iv.empty() && iv[0] > 0u) {
+                        uv = static_cast<uint32_t>(std::min<uint64_t>(iv[0], 0xFFFFFFFFULL));
+                    }
+                    if (uv > 0u) {
+                        if (tag == 34865u) probe_sos_34865 = uv;
+                        else if (tag == 34866u) probe_rei_34866 = uv;
+                        else probe_iso_34867 = uv;
+                    }
+                }
+                else if (tag == 50706u) {
+                    ifd_dng = true;
+                    if (qi == 0u) ifd0_dng = true;
+                } else if (tag == 50712u) read_u32_vec(tp, cnt, ep + 8, ltbl64);
+                else if (tag == 50713u && cnt == 2u) {
+                    std::vector<uint64_t> dv;
+                    if (read_u32_vec(tp, cnt, ep + 8, dv) && dv.size() == 2u && dv[0] >= 1u && dv[0] <= 6u && dv[1] >= 1u && dv[1] <= 6u) {
+                        bl_r = static_cast<int>(dv[0]);
+                        bl_c = static_cast<int>(dv[1]);
+                        got_bl_dim = true;
+                    }
+                } else if (tag == 50714u && cnt >= 1u) {
+                    if (read_float_vec(tp, cnt, ep + 8, bl_vec) && !bl_vec.empty()) got_bl = true;
+                } else if (tag == 50715u || tag == 50716u) {
+                    got_bl_delta = true;
+                } else if (tag == 50717u && cnt >= 1u) {
+                    std::vector<float> wfv;
+                    if (read_float_vec(tp, cnt, ep + 8, wfv) && !wfv.empty() && wfv[0] > 0.0f) wl_val = wfv[0];
+                } else if (tag == 50719u || tag == 50720u) {
+                    got_def_crop = true;
+                } else if (tag == 50829u && cnt == 4u) {
+                    std::vector<uint64_t> av;
+                    if (read_u32_vec(tp, cnt, ep + 8, av) && av.size() == 4u) {
+                        act_t = static_cast<int>(av[0]);
+                        act_l = static_cast<int>(av[1]);
+                        act_b = static_cast<int>(av[2]);
+                        act_r = static_cast<int>(av[3]);
+                        got_act = true;
+                    } else {
+                        std::vector<float> afv;
+                        if (read_float_vec(tp, cnt, ep + 8, afv) && afv.size() == 4u) {
+                            act_t = static_cast<int>(std::lround(afv[0]));
+                            act_l = static_cast<int>(std::lround(afv[1]));
+                            act_b = static_cast<int>(std::lround(afv[2]));
+                            act_r = static_cast<int>(std::lround(afv[3]));
+                            got_act = true;
+                        }
+                    }
+                }
+            }
+            if (rps <= 0) rps = h;
+            const bool comp_u16_ok = (sfmt == 1) && (
+                                 (comp == 7u && bps >= 8 && bps <= 16 && pred == 1u) ||
+                                 (comp == 8u && bps == 16 && (pred == 1u || pred == 2u)) ||
+                                 (comp == 1u && bps >= 10 && bps <= 16 && (pred == 1u || pred == 2u)));
+            const bool comp_f16_ok = (sfmt == 3 && (bps == 16 || bps == 32) && (comp == 1u || comp == 8u) &&
+                                 (pred == 1u || pred == 3u || pred == 34894u));
+            const size_t disk_bps_bytes = (sfmt == 3 && bps == 32) ? 4u : 2u;
+            auto commit_fp_meta = [&]() {
+                bits_per_sample = bps;
+                sample_format = sfmt;
+                fp_white_level = (wl_val > 0.0f) ? wl_val : 1.0f;
+                if (got_act && 0 <= act_t && act_t < act_b && act_b <= h &&
+                    0 <= act_l && act_l < act_r && act_r <= w) {
+                    fp_active_top = act_t;
+                    fp_active_left = act_l;
+                    fp_active_bottom = act_b;
+                    fp_active_right = act_r;
+                    has_active_area = true;
+                } else {
+                    fp_active_top = 0;
+                    fp_active_left = 0;
+                    fp_active_bottom = h;
+                    fp_active_right = w;
+                    has_active_area = false;
+                }
+                has_default_crop = got_def_crop;
+                has_black_delta_hv = got_bl_delta;
+                is_dng = (ifd0_dng || ifd_dng);
+                has_nijin_extended_provenance = (ifd0_nijin_sw || ifd_nijin_sw);
+                has_fp_black = got_bl;
+                if (got_bl) {
+                    if (!got_bl_dim) {
+                        if (bl_vec.size() == 4u) { bl_r = 2; bl_c = 2; }
+                        else if (bl_vec.size() == 36u) { bl_r = 6; bl_c = 6; }
+                        else { bl_r = 1; bl_c = 1; }
+                    }
+                    fp_black_rows = std::clamp(bl_r, 1, 6);
+                    fp_black_cols = std::clamp(bl_c, 1, 6);
+                    const size_t n_rep = static_cast<size_t>(fp_black_rows * fp_black_cols);
+                    for (size_t k = 0; k < n_rep; ++k) {
+                        fp_black_vals[k] = (k < bl_vec.size()) ? bl_vec[k] : bl_vec[0];
+                    }
+                }
+            };
+            if (w >= 64 && h >= 64 && spp == 1 && (comp_u16_ok || comp_f16_ok) && w * h > best_area) {
+                if (!has_tiles && !soffs.empty() && soffs.size() == scnts.size()) {
+                    const int n_exp = (h + rps - 1) / rps;
+                    const uint64_t min_c0 = (comp == 1u)
+                        ? static_cast<uint64_t>(std::min(h, rps)) * static_cast<uint64_t>(w) * disk_bps_bytes
+                        : 1ULL;
+                    if (static_cast<int>(soffs.size()) == n_exp && scnts[0] >= min_c0) {
+                        best_area = w * h;
+                        is_tiled = false;
+                        raw_w = w; raw_h = h;
+                        rows_per_strip = rps;
+                        tile_w = 0; tile_h = 0; tiles_across = 0;
+                        commit_fp_meta();
+                        compression = comp; predictor = pred;
+                        strip_offsets = std::move(soffs);
+                        strip_counts = std::move(scnts);
+                        lin_lut.resize(ltbl64.size());
+                        for (size_t i = 0; i < ltbl64.size(); ++i) lin_lut[i] = static_cast<uint16_t>(std::min<uint64_t>(65535u, ltbl64[i]));
+                        valid = true;
+                    }
+                } else if (has_tiles && tw >= 16 && th >= 8 && !toffs.empty() && toffs.size() == tcnts.size()) {
+                    const int ntx = (w + tw - 1) / tw;
+                    const int nty = (h + th - 1) / th;
+                    const uint64_t min_t0 = (comp == 1u)
+                        ? static_cast<uint64_t>(th) * static_cast<uint64_t>(tw) * disk_bps_bytes
+                        : 1ULL;
+                    if (static_cast<int>(toffs.size()) == ntx * nty && tcnts[0] >= min_t0) {
+                        best_area = w * h;
+                        is_tiled = true;
+                        raw_w = w; raw_h = h;
+                        rows_per_strip = th;
+                        tile_w = tw; tile_h = th; tiles_across = ntx;
+                        commit_fp_meta();
+                        compression = comp; predictor = pred;
+                        strip_offsets = std::move(toffs);
+                        strip_counts = std::move(tcnts);
+                        lin_lut.resize(ltbl64.size());
+                        for (size_t i = 0; i < ltbl64.size(); ++i) lin_lut[i] = static_cast<uint16_t>(std::min<uint64_t>(65535u, ltbl64[i]));
+                        valid = true;
+                    }
+                }
+            }
+        }
+        const uint32_t resolved_probe_iso = resolve_exif_iso_u32(
+            probe_iso_34855, probe_sens_34864, probe_sos_34865, probe_rei_34866, probe_iso_34867);
+        if (resolved_probe_iso > 0u) {
+            ifd_iso = static_cast<float>(resolved_probe_iso);
+        }
+        return valid;
+    }
+
+    bool scan_active_area_max_f32(float& maximum, uint64_t& io_bytes_read) const {
+        maximum = -std::numeric_limits<float>::infinity();
+        return sample_format == 3 &&
+            read_band_impl(fp_active_left, fp_active_top, 0, fp_active_bottom - fp_active_top,
+                           fp_active_right - fp_active_left, nullptr, io_bytes_read, &maximum);
+    }
+
+    bool read_band(
+        int active_left, int active_top, int sy0, int sub_H1, int W1,
+        uint16_t* dst_u16, uint64_t& io_bytes_read
+    ) const {
+        return read_band_impl(active_left, active_top, sy0, sub_H1, W1, dst_u16, io_bytes_read, nullptr);
+    }
+
+private:
+    bool read_band_impl(
+        int active_left, int active_top, int sy0, int sub_H1, int W1,
+        uint16_t* dst_u16, uint64_t& io_bytes_read, float* maximum
+    ) const {
+        if (!valid || (!dst_u16 && !maximum) || sub_H1 <= 0 || W1 <= 0) return false;
+        const int r_beg = active_top + sy0;
+        const int r_end = r_beg + sub_H1;
+        const int c_beg = active_left;
+        const int c_end = c_beg + W1;
+        if (c_beg < 0 || r_beg < 0 || c_end > raw_w || r_end > raw_h) return false;
+        FILE* fp = heraw_wvdc::open_rb_utf8(path);
+        if (!fp) return false;
+        struct FCloseGuard { FILE* f; ~FCloseGuard() { if (f) std::fclose(f); } } fg{fp};
+
+        std::vector<uint8_t> cbuf;
+        std::vector<uint16_t> sbuf;
+        auto decode_chunk = [&](uint64_t off, uint64_t cnt, int ch_h, int ch_w, int y, int x) -> bool {
+            if (cnt == 0 || cnt > (256ULL << 20)) return false;
+            const int n_samp = ch_h * ch_w;
+            const size_t raw_bytes = static_cast<size_t>(n_samp) * sizeof(uint16_t);
+            if (std::fseek(fp, static_cast<long>(off), SEEK_SET) != 0) return false;
+            if (compression == 7u) {
+                cbuf.resize(static_cast<size_t>(cnt));
+                if (std::fread(cbuf.data(), 1, static_cast<size_t>(cnt), fp) != static_cast<size_t>(cnt)) return false;
+                io_bytes_read += cnt;
+                if (!decode_ljpeg_sof3_tile_u16(cbuf.data(), cbuf.size(), n_samp, sbuf)) return false;
+                // Unswizzle 2x2 Bayer quad-interleaved SOF3 tiles (e.g. Sony Lossless ARW 4.0: jh = ch_h/2, jw = ch_w/2, Nf = 4)
+                for (size_t mp = 2; mp + 9 < cbuf.size(); ) {
+                    while (mp < cbuf.size() && cbuf[mp] != 0xFFu) ++mp;
+                    while (mp < cbuf.size() && cbuf[mp] == 0xFFu) ++mp;
+                    if (mp >= cbuf.size()) break;
+                    const uint8_t mk = cbuf[mp++];
+                    if (mk == 0xDAu || mk == 0xD9u) break;
+                    if (mk == 0xD8u || (mk >= 0xD0u && mk <= 0xD7u)) continue;
+                    if (mp + 2 > cbuf.size()) break;
+                    const size_t slen = (static_cast<size_t>(cbuf[mp]) << 8) | cbuf[mp + 1];
+                    if (slen < 2 || mp + slen > cbuf.size()) break;
+                    if (mk == 0xC3u && slen >= 8) {
+                        const int jh = (static_cast<int>(cbuf[mp + 3]) << 8) | cbuf[mp + 4];
+                        const int jw = (static_cast<int>(cbuf[mp + 5]) << 8) | cbuf[mp + 6];
+                        const int nf = cbuf[mp + 7];
+                        if (nf == 4 && jh * 2 == ch_h && jw * 2 == ch_w) {
+                            std::vector<uint16_t> unswiz(static_cast<size_t>(n_samp));
+                            for (int jr = 0; jr < jh; ++jr) {
+                                const uint16_t* sr = sbuf.data() + static_cast<size_t>(jr) * static_cast<size_t>(jw * 4);
+                                uint16_t* d0 = unswiz.data() + static_cast<size_t>(2 * jr) * static_cast<size_t>(ch_w);
+                                uint16_t* d1 = d0 + ch_w;
+                                for (int jc = 0; jc < jw; ++jc) {
+                                    d0[2 * jc]     = sr[4 * jc];
+                                    d0[2 * jc + 1] = sr[4 * jc + 1];
+                                    d1[2 * jc]     = sr[4 * jc + 2];
+                                    d1[2 * jc + 1] = sr[4 * jc + 3];
+                                }
+                            }
+                            sbuf.swap(unswiz);
+                        }
+                        break;
+                    }
+                    mp += slen;
+                }
+            } else if (compression == 1u || compression == 8u) {
+                const size_t elem_bytes = (sample_format == 3 && bits_per_sample == 32) ? 4u : 2u;
+                const size_t disk_bytes = static_cast<size_t>(n_samp) * elem_bytes;
+                std::vector<uint8_t> f32_raw;
+                if (elem_bytes == 4u) {
+                    f32_raw.resize(disk_bytes);
+                    if (compression == 1u) {
+                        if (cnt < disk_bytes) return false;
+                        if (std::fread(f32_raw.data(), 1, disk_bytes, fp) != disk_bytes) return false;
+                        io_bytes_read += disk_bytes;
+                    } else {
+                        cbuf.resize(static_cast<size_t>(cnt));
+                        if (std::fread(cbuf.data(), 1, static_cast<size_t>(cnt), fp) != static_cast<size_t>(cnt)) return false;
+                        io_bytes_read += cnt;
+                        uLongf dst_len = static_cast<uLongf>(disk_bytes);
+                        if (uncompress(reinterpret_cast<Bytef*>(f32_raw.data()), &dst_len, cbuf.data(), static_cast<uLong>(cnt)) != Z_OK ||
+                            dst_len != disk_bytes) {
+                            return false;
+                        }
+                    }
+                    if (!maximum) sbuf.resize(static_cast<size_t>(n_samp));
+                    const int r0 = maximum ? std::max(0, r_beg - y) : 0;
+                    const int r1 = maximum ? std::min(ch_h, r_end - y) : ch_h;
+                    const int c0 = maximum ? std::max(0, c_beg - x) : 0;
+                    const int c1 = maximum ? std::min(ch_w, c_end - x) : ch_w;
+                    auto emit = [&](int r, int c, uint32_t bits) {
+                        const float v = std::bit_cast<float>(bits);
+                        if (maximum) {
+                            if (std::isfinite(v)) *maximum = std::max(*maximum, v);
+                        } else {
+                            sbuf[static_cast<size_t>(r) * ch_w + c] = encode_ieee_f16_bits(v);
+                        }
+                    };
+                    if (predictor == 3u || predictor == 34894u) {
+                        const int delta_stride = (predictor == 34894u) ? 4 : 1;
+                        std::vector<uint8_t> rbytes(static_cast<size_t>(ch_w) * 4u);
+                        for (int r = r0; r < r1; ++r) {
+                            std::memcpy(rbytes.data(), f32_raw.data() + static_cast<size_t>(r) * static_cast<size_t>(ch_w) * 4u, rbytes.size());
+                            for (int i = delta_stride; i < ch_w * 4; ++i) {
+                                rbytes[static_cast<size_t>(i)] = static_cast<uint8_t>(
+                                    rbytes[static_cast<size_t>(i)] + rbytes[static_cast<size_t>(i - delta_stride)]);
+                            }
+                            for (int c = c0; c < c1; ++c) {
+                                const uint32_t fb =
+                                    (static_cast<uint32_t>(rbytes[static_cast<size_t>(c)]) << 24) |
+                                    (static_cast<uint32_t>(rbytes[static_cast<size_t>(ch_w + c)]) << 16) |
+                                    (static_cast<uint32_t>(rbytes[static_cast<size_t>(2 * ch_w + c)]) << 8) |
+                                    static_cast<uint32_t>(rbytes[static_cast<size_t>(3 * ch_w + c)]);
+                                emit(r, c, fb);
+                            }
+                        }
+                    } else {
+                        for (int r = r0; r < r1; ++r) {
+                            for (int c = c0; c < c1; ++c) {
+                                emit(r, c, rd_u32(f32_raw.data() + (static_cast<size_t>(r) * ch_w + c) * 4u, big_endian));
+                            }
+                        }
+                    }
+                    if (maximum) return true;
+                } else {
+                    if (compression == 1u) {
+                        if (cnt < raw_bytes) return false;
+                        sbuf.resize(static_cast<size_t>(n_samp));
+                        if (std::fread(sbuf.data(), 1, raw_bytes, fp) != raw_bytes) return false;
+                        io_bytes_read += raw_bytes;
+                    } else {
+                        cbuf.resize(static_cast<size_t>(cnt));
+                        if (std::fread(cbuf.data(), 1, static_cast<size_t>(cnt), fp) != static_cast<size_t>(cnt)) return false;
+                        io_bytes_read += cnt;
+                        sbuf.resize(static_cast<size_t>(n_samp));
+                        uLongf dst_len = static_cast<uLongf>(raw_bytes);
+                        if (uncompress(reinterpret_cast<Bytef*>(sbuf.data()), &dst_len, cbuf.data(), static_cast<uLong>(cnt)) != Z_OK ||
+                            dst_len != raw_bytes) {
+                            return false;
+                        }
+                    }
+                    if (sample_format == 3) {
+                        // Preserve exact signed/HDR IEEE binary16 words losslessly in uint16_t carrier!
+                        if (predictor == 3u || predictor == 34894u) {
+                            const int delta_stride = (predictor == 34894u) ? 2 : 1;
+                            std::vector<uint8_t> rbytes(static_cast<size_t>(ch_w) * 2u);
+                            uint8_t* raw_b = reinterpret_cast<uint8_t*>(sbuf.data());
+                            for (int r = 0; r < ch_h; ++r) {
+                                std::memcpy(rbytes.data(), raw_b + static_cast<size_t>(r) * static_cast<size_t>(ch_w) * 2u, rbytes.size());
+                                for (int i = delta_stride; i < ch_w * 2; ++i) {
+                                    rbytes[static_cast<size_t>(i)] = static_cast<uint8_t>(
+                                        rbytes[static_cast<size_t>(i)] + rbytes[static_cast<size_t>(i - delta_stride)]);
+                                }
+                                uint16_t* drow = sbuf.data() + static_cast<size_t>(r) * ch_w;
+                                for (int c = 0; c < ch_w; ++c) {
+                                    const uint16_t h16 = (static_cast<uint16_t>(rbytes[static_cast<size_t>(c)]) << 8) |
+                                                         static_cast<uint16_t>(rbytes[static_cast<size_t>(ch_w + c)]);
+                                    drow[c] = h16;
+                                }
+                            }
+                        } else {
+                            if (big_endian) {
+                                uint8_t* bp = reinterpret_cast<uint8_t*>(sbuf.data());
+                                for (size_t i = 0; i < raw_bytes; i += 2) std::swap(bp[i], bp[i + 1]);
+                            }
+                        }
+                        if (maximum) {
+                            for (int r = std::max(0, r_beg - y); r < std::min(ch_h, r_end - y); ++r) {
+                                for (int c = std::max(0, c_beg - x); c < std::min(ch_w, c_end - x); ++c) {
+                                    const float v = decode_ieee_f16_bits(sbuf[static_cast<size_t>(r) * ch_w + c]);
+                                    if (std::isfinite(v)) *maximum = std::max(*maximum, v);
+                                }
+                            }
+                            return true;
+                        }
+                        for (uint16_t& v : sbuf) {
+                            if ((v & 0x7C00u) == 0x7C00u) v = 0u;
+                        }
+                    } else {
+                        if (big_endian) {
+                            uint8_t* bp = reinterpret_cast<uint8_t*>(sbuf.data());
+                            for (size_t i = 0; i < raw_bytes; i += 2) std::swap(bp[i], bp[i + 1]);
+                        }
+                        if (predictor == 2u) {
+                            for (int r = 0; r < ch_h; ++r) {
+                                uint16_t* row = sbuf.data() + static_cast<size_t>(r) * ch_w;
+                                for (int c = 1; c < ch_w; ++c) row[c] = static_cast<uint16_t>(row[c] + row[c - 1]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                return false;
+            }
+            if (!lin_lut.empty()) {
+                const size_t lut_max = lin_lut.size() - 1u;
+                for (uint16_t& v : sbuf) v = lin_lut[std::min<size_t>(v, lut_max)];
+            }
+            return true;
+        };
+
+        if (is_tiled) {
+            const int ty_first = r_beg / tile_h;
+            const int ty_last  = (r_end - 1) / tile_h;
+            const int tx_first = c_beg / tile_w;
+            const int tx_last  = (c_end - 1) / tile_w;
+            for (int ty = ty_first; ty <= ty_last; ++ty) {
+                const int tr0 = ty * tile_h;
+                const int ov_r0 = std::max(r_beg, tr0);
+                const int ov_r1 = std::min(r_end, tr0 + tile_h);
+                for (int tx = tx_first; tx <= tx_last; ++tx) {
+                    const int ti = ty * tiles_across + tx;
+                    if (ti < 0 || static_cast<size_t>(ti) >= strip_offsets.size()) return false;
+                    const int tc0 = tx * tile_w;
+                    if (!decode_chunk(strip_offsets[static_cast<size_t>(ti)], strip_counts[static_cast<size_t>(ti)],
+                                      tile_h, tile_w, tr0, tc0)) {
+                        return false;
+                    }
+                    if (maximum) continue;
+                    const int ov_c0 = std::max(c_beg, tc0);
+                    const int ov_c1 = std::min(c_end, tc0 + tile_w);
+                    const size_t cp_w = static_cast<size_t>(ov_c1 - ov_c0);
+                    for (int r = ov_r0; r < ov_r1; ++r) {
+                        std::memcpy(
+                            dst_u16 + static_cast<size_t>(r - r_beg) * static_cast<size_t>(W1) + static_cast<size_t>(ov_c0 - c_beg),
+                            sbuf.data() + static_cast<size_t>(r - tr0) * static_cast<size_t>(tile_w) + static_cast<size_t>(ov_c0 - tc0),
+                            cp_w * sizeof(uint16_t));
+                    }
+                }
+            }
+            return true;
+        }
+
+        const int s_first = r_beg / rows_per_strip;
+        const int s_last  = (r_end - 1) / rows_per_strip;
+        for (int s = s_first; s <= s_last; ++s) {
+            if (s < 0 || static_cast<size_t>(s) >= strip_offsets.size()) return false;
+            const int sr0 = s * rows_per_strip;
+            const int sh  = std::min(raw_h - sr0, rows_per_strip);
+            const uint64_t off = strip_offsets[static_cast<size_t>(s)];
+            const uint64_t cnt = strip_counts[static_cast<size_t>(s)];
+
+            if (compression == 1u && sample_format == 1 && !big_endian && predictor == 1u && lin_lut.empty() &&
+                cnt >= static_cast<uint64_t>(sh) * static_cast<uint64_t>(raw_w) * sizeof(uint16_t)) {
+                const int ov0 = std::max(r_beg, sr0);
+                const int ov1 = std::min(r_end, sr0 + sh);
+                for (int r = ov0; r < ov1; ++r) {
+                    const uint64_t roff = off + (static_cast<uint64_t>(r - sr0) * static_cast<uint64_t>(raw_w) +
+                                                 static_cast<uint64_t>(active_left)) * sizeof(uint16_t);
+                    if (std::fseek(fp, static_cast<long>(roff), SEEK_SET) != 0) return false;
+                    const size_t rb = static_cast<size_t>(W1) * sizeof(uint16_t);
+                    if (std::fread(dst_u16 + static_cast<size_t>(r - r_beg) * W1, 1, rb, fp) != rb) return false;
+                    io_bytes_read += rb;
+                }
+                continue;
+            }
+
+            if (!decode_chunk(off, cnt, sh, raw_w, sr0, 0)) return false;
+            if (maximum) continue;
+            const int ov0 = std::max(r_beg, sr0);
+            const int ov1 = std::min(r_end, sr0 + sh);
+            for (int r = ov0; r < ov1; ++r) {
+                std::memcpy(
+                    dst_u16 + static_cast<size_t>(r - r_beg) * static_cast<size_t>(W1),
+                    sbuf.data() + static_cast<size_t>(r - sr0) * static_cast<size_t>(raw_w) + static_cast<size_t>(active_left),
+                    static_cast<size_t>(W1) * sizeof(uint16_t));
+            }
+        }
+        return true;
+    }
+};
+
+class IncrementalTiff16Writer {
+public:
+    std::string final_path;
+    std::string tmp_path;
+    FILE* fp = nullptr;
+    void (*rm_file)(const std::string&) = nullptr;
+    bool (*replace_file)(const std::string&, const std::string&) = nullptr;
+    int H = 0, W = 0, spp = 3;
+    int rows_per_strip = 32;
+    int n_strips = 0;
+    int cur_row = 0;
+    int cur_strip = 0;
+    bool compress_deflate = true;
+    bool hq_visual_lossy = false;
+    bool write_ok = false;
+    uint32_t ifd0_off = 0;
+    uint32_t exif_sub_off = 0;
+    uint32_t gps_sub_off = 0;
+    bool has_gps = false;
+    uint64_t cur_off = 0;
+    std::vector<uint8_t> meta;
+    std::vector<uint32_t> offs, cnts;
+    std::vector<uint16_t> q_g, q_rb, tube_g, tube_rb;
+    std::vector<uint16_t> pending_rows;
+    int pending_count = 0;
+
+    ~IncrementalTiff16Writer() {
+        if (fp) {
+            std::fclose(fp);
+            fp = nullptr;
+            if (rm_file && !tmp_path.empty()) rm_file(tmp_path);
+        }
+    }
+
+    bool open(
+        const std::string& path, int h_in, int w_in,
+        bool deflate_in, ColorSpaceMode cs_mode,
+        const ExifBundle& src_ex, const std::string& sw_stamp,
+        FILE* (*open_wb)(const std::string&),
+        void (*rm_fn)(const std::string&),
+        bool (*rep_fn)(const std::string&, const std::string&),
+        bool hq_lossy = false, double sig_eff_sq = 0.0, double g_eff = 0.0
+    ) {
+        final_path = path;
+        tmp_path = path + ".tmp";
+        rm_file = rm_fn;
+        replace_file = rep_fn;
+        H = h_in; W = w_in; spp = 3;
+        hq_visual_lossy = hq_lossy;
+        compress_deflate = hq_lossy ? true : deflate_in;
+        if (H <= 0 || W <= 0 || !open_wb || !rm_file || !replace_file) return false;
+        const uint64_t row_bytes = uint64_t(W) * 6ULL;
+        rows_per_strip = compress_deflate ? 32 : std::min(H, 256);
+        n_strips = 1 + (H - 1) / rows_per_strip;
+        if (!compress_deflate && row_bytes * uint64_t(H) > UINT32_MAX - 65536ULL) return false;
+
+        if (hq_visual_lossy) {
+            q_g.resize(65536); q_rb.resize(65536);
+            tube_g.resize(65536); tube_rb.resize(65536);
+            const double s2_use = (sig_eff_sq > 1e-12) ? sig_eff_sq : 2.5e-7;
+            const double ge_use = (g_eff > 1e-9) ? g_eff : 4.5e-5;
+            const bool is_adobe = (cs_mode == ColorSpaceMode::ADOBE_RGB);
+            q_g[0] = q_rb[0] = 0; tube_g[0] = tube_rb[0] = 0;
+            q_g[65535] = q_rb[65535] = 65535; tube_g[65535] = tube_rb[65535] = 0;
+            for (int i = 1; i < 65535; ++i) {
+                const double s = double(i) / 65535.0;
+                double u = 0.0, ds_du = 1.0;
+                if (is_adobe) {
+                    u = std::pow(s, 563.0 / 256.0);
+                    ds_du = (256.0 / 563.0) * std::pow(std::max(1e-7, u), -307.0 / 563.0);
+                } else if (s <= 0.04045) {
+                    u = s / 12.92;
+                    ds_du = 12.92;
+                } else {
+                    u = std::pow((s + 0.055) / 1.055, 2.4);
+                    ds_du = (1.055 / 2.4) * std::pow(std::max(1e-7, u), -1.4 / 2.4);
+                }
+                const double sig_code = 65535.0 * ds_du * std::sqrt(s2_use + ge_use * u);
+                const double sh_t = std::max(0.0, std::min(1.0, (s - 0.025) / 0.055));
+                const int max_g = 16 + int(48.0 * sh_t);
+                const double tgt = std::max(16.0, std::min(double(max_g), 1.15 * sig_code));
+                const int st_g = static_cast<int>(std::bit_floor(static_cast<uint32_t>(std::clamp(int(tgt), 16, 64))));
+                const int max_rb = (s < 0.04) ? 32 : 128;
+                const int st_rb = std::min(max_rb, st_g << 1);
+                auto q_step = [](int v, int st) -> uint16_t {
+                    const int q = (v + (st >> 1)) & ~(st - 1);
+                    return (uint16_t)std::max(0, std::min(65535, q));
+                };
+                q_g[i] = q_step(i, st_g);
+                q_rb[i] = q_step(i, st_rb);
+                tube_g[i] = (uint16_t)(st_g - (st_g >> 3));
+                tube_rb[i] = (uint16_t)(st_rb - (st_rb >> 3));
+            }
+        }
+
+        std::vector<RawTagItem> ifd0 = src_ex.ifd0_keep;
+        upsert_tag(ifd0, make_u32_tag(256, (uint32_t)W));
+        upsert_tag(ifd0, make_u32_tag(257, (uint32_t)H));
+        {
+            RawTagItem bps{258, 3, 3u, std::vector<uint8_t>(6)};
+            for (int c = 0; c < 3; ++c) wr_le16(bps.data.data() + c * 2, 16);
+            upsert_tag(ifd0, std::move(bps));
+        }
+        upsert_tag(ifd0, make_u16_tag(259, compress_deflate ? 8u : 1u));
+        upsert_tag(ifd0, make_u16_tag(262, 2u));
+        upsert_tag(ifd0, make_u16_tag(274, 1u));
+        upsert_tag(ifd0, make_u16_tag(277, 3u));
+        upsert_tag(ifd0, make_u32_tag(278, (uint32_t)rows_per_strip));
+        upsert_tag(ifd0, make_u16_tag(284, 1u));
+        if (compress_deflate) upsert_tag(ifd0, make_u16_tag(317, 2u));
+        upsert_software_tags(ifd0, src_ex, sw_stamp);
+        if (cs_mode == ColorSpaceMode::ADOBE_RGB) {
+            upsert_tag(ifd0, RawTagItem{34675, 7, (uint32_t)kAdobeRgbIccProfile.size(),
+                std::vector<uint8_t>(kAdobeRgbIccProfile.begin(), kAdobeRgbIccProfile.end())});
+        }
+        upsert_tag(ifd0, RawTagItem{273, 4, (uint32_t)n_strips, std::vector<uint8_t>((size_t)n_strips * 4, 0)});
+        upsert_tag(ifd0, RawTagItem{279, 4, (uint32_t)n_strips, std::vector<uint8_t>((size_t)n_strips * 4, 0)});
+
+        std::vector<RawTagItem> exif_tags = src_ex.exif_keep;
+        upsert_tag(exif_tags, make_u16_tag(40961, (cs_mode == ColorSpaceMode::SRGB) ? 1u : 65535u));
+        upsert_tag(exif_tags, make_u32_tag(40962, (uint32_t)W));
+        upsert_tag(exif_tags, make_u32_tag(40963, (uint32_t)H));
+        has_gps = !src_ex.gps_keep.empty();
+        upsert_tag(ifd0, make_u32_tag(34665, 0));
+        if (has_gps) upsert_tag(ifd0, make_u32_tag(34853, 0));
+
+        meta = {'I', 'I', 42, 0, 8, 0, 0, 0};
+        ifd0_off = append_serialized_ifd(meta, ifd0);
+        exif_sub_off = append_serialized_ifd(meta, exif_tags);
+        gps_sub_off = has_gps ? append_serialized_ifd(meta, src_ex.gps_keep) : 0;
+        if (!ifd0_off || !exif_sub_off || (has_gps && !gps_sub_off) || meta.size() > UINT32_MAX - 15ULL) return false;
+        while (meta.size() & 15u) meta.push_back(0);
+        cur_off = meta.size();
+        offs.assign((size_t)n_strips, 0u);
+        cnts.assign((size_t)n_strips, 0u);
+
+        fp = open_wb(tmp_path);
+        if (!fp) return false;
+        std::setvbuf(fp, nullptr, _IOFBF, 4 * 1024 * 1024);
+        write_ok = (std::fwrite(meta.data(), 1, meta.size(), fp) == meta.size());
+        cur_row = 0;
+        cur_strip = 0;
+        pending_count = 0;
+        pending_rows.clear();
+        return write_ok;
+    }
+
+    template <typename ParFn>
+    bool flush_complete_strips(const uint16_t* src_rows, int n_rows, int n_threads, ParFn&& par_rows) {
+        if (!fp || !write_ok || n_rows <= 0) return write_ok;
+        const int batch_strips = (n_rows + rows_per_strip - 1) / rows_per_strip;
+        if (!compress_deflate) {
+            for (int bs = 0; bs < batch_strips; ++bs) {
+                const int r0 = bs * rows_per_strip;
+                const int sh = std::min(n_rows - r0, rows_per_strip);
+                const uint64_t sz = uint64_t(sh) * uint64_t(W) * 6ULL;
+                if (cur_strip >= n_strips || sz > UINT32_MAX || cur_off + sz > UINT32_MAX) { write_ok = false; return false; }
+                if (std::fwrite(src_rows + size_t(r0) * W * 3, 1, size_t(sz), fp) != size_t(sz)) { write_ok = false; return false; }
+                offs[(size_t)cur_strip] = (uint32_t)cur_off;
+                cnts[(size_t)cur_strip] = (uint32_t)sz;
+                cur_off += sz;
+                ++cur_strip;
+            }
+            cur_row += n_rows;
+            return true;
+        }
+
+        struct CStrip { std::vector<uint8_t> data; };
+        std::vector<CStrip> cstrips((size_t)batch_strips);
+        std::atomic<bool> ok{true};
+        const int z_level = hq_visual_lossy ? 4 : 1;
+        par_rows(batch_strips, std::max(1, n_threads), [&](int s0, int s1, int) {
+            std::vector<uint16_t> pred_buf((size_t)rows_per_strip * (size_t)W * 3u);
+            z_stream zs{};
+            if (deflateInit(&zs, z_level) != Z_OK) { ok.store(false); return; }
+            struct ZEnd { z_stream& z; ~ZEnd() { deflateEnd(&z); } } z_end{zs};
+            for (int bs = s0; bs < s1; ++bs) {
+                if (!ok.load(std::memory_order_relaxed)) return;
+                const int r0 = bs * rows_per_strip;
+                const int sh = std::min(n_rows - r0, rows_per_strip);
+                for (int r = 0; r < sh; ++r) {
+                    const uint16_t* src_rgb = src_rows + (size_t)(r0 + r) * (size_t)W * 3u;
+                    uint16_t* dst = pred_buf.data() + (size_t)r * (size_t)W * 3u;
+                    if (hq_visual_lossy) {
+                        uint16_t prev[3] = {q_rb[src_rgb[0]], q_g[src_rgb[1]], q_rb[src_rgb[2]]};
+                        dst[0] = prev[0]; dst[1] = prev[1]; dst[2] = prev[2];
+                        for (int x = 1; x < W; ++x) {
+                            const uint16_t vr = src_rgb[x * 3 + 0], vg = src_rgb[x * 3 + 1], vb = src_rgb[x * 3 + 2];
+                            if (std::abs(int(vr) - int(prev[0])) <= int(tube_rb[vr])) dst[x * 3 + 0] = 0u;
+                            else { const uint16_t q = q_rb[vr]; dst[x * 3 + 0] = (uint16_t)(q - prev[0]); prev[0] = q; }
+                            if (std::abs(int(vg) - int(prev[1])) <= int(tube_g[vg])) dst[x * 3 + 1] = 0u;
+                            else { const uint16_t q = q_g[vg]; dst[x * 3 + 1] = (uint16_t)(q - prev[1]); prev[1] = q; }
+                            if (std::abs(int(vb) - int(prev[2])) <= int(tube_rb[vb])) dst[x * 3 + 2] = 0u;
+                            else { const uint16_t q = q_rb[vb]; dst[x * 3 + 2] = (uint16_t)(q - prev[2]); prev[2] = q; }
+                        }
+                    } else {
+                        dst[0] = src_rgb[0]; dst[1] = src_rgb[1]; dst[2] = src_rgb[2];
+                        const int n_s = W * 3;
+                        for (int c = 3; c < n_s; ++c) dst[c] = (uint16_t)(src_rgb[c] - src_rgb[c - 3]);
+                    }
+                }
+                const uLong src_b = (uLong)((size_t)sh * (size_t)W * 6u);
+                const uLong dst_b = compressBound(src_b);
+                cstrips[(size_t)bs].data.resize((size_t)dst_b);
+                if (deflateReset(&zs) != Z_OK) { ok.store(false); return; }
+                zs.next_in = reinterpret_cast<Bytef*>(pred_buf.data());
+                zs.avail_in = (uInt)src_b;
+                zs.next_out = reinterpret_cast<Bytef*>(cstrips[(size_t)bs].data.data());
+                zs.avail_out = (uInt)dst_b;
+                if (deflate(&zs, Z_FINISH) != Z_STREAM_END) { ok.store(false); return; }
+                cstrips[(size_t)bs].data.resize((size_t)zs.total_out);
+            }
+        }, 1);
+        if (!ok.load()) { write_ok = false; return false; }
+
+        for (int bs = 0; bs < batch_strips; ++bs) {
+            const uint64_t sz = cstrips[(size_t)bs].data.size();
+            if (cur_strip >= n_strips || sz > UINT32_MAX || cur_off + sz > UINT32_MAX) { write_ok = false; return false; }
+            if (std::fwrite(cstrips[(size_t)bs].data.data(), 1, (size_t)sz, fp) != (size_t)sz) { write_ok = false; return false; }
+            offs[(size_t)cur_strip] = (uint32_t)cur_off;
+            cnts[(size_t)cur_strip] = (uint32_t)sz;
+            cur_off += sz;
+            ++cur_strip;
+        }
+        cur_row += n_rows;
+        return true;
+    }
+
+    template <typename ParFn>
+    bool append_rows(const uint16_t* rgb_rows, int n_rows, int n_threads, ParFn&& par_rows) {
+        if (!fp || !write_ok || n_rows <= 0) return write_ok;
+        int off_r = 0;
+        if (pending_count > 0) {
+            const int need = rows_per_strip - pending_count;
+            const int take = std::min(need, n_rows);
+            pending_rows.resize((size_t)rows_per_strip * (size_t)W * 3u);
+            std::memcpy(pending_rows.data() + (size_t)pending_count * W * 3u, rgb_rows, (size_t)take * W * 3u * sizeof(uint16_t));
+            pending_count += take;
+            off_r += take;
+            if (pending_count == rows_per_strip) {
+                if (!flush_complete_strips(pending_rows.data(), rows_per_strip, n_threads, par_rows)) return false;
+                pending_count = 0;
+            }
+        }
+        const int rem = n_rows - off_r;
+        const int full_rows = (rem / rows_per_strip) * rows_per_strip;
+        if (full_rows > 0) {
+            if (!flush_complete_strips(rgb_rows + (size_t)off_r * W * 3u, full_rows, n_threads, par_rows)) return false;
+            off_r += full_rows;
+        }
+        const int tail = n_rows - off_r;
+        if (tail > 0) {
+            pending_rows.resize((size_t)rows_per_strip * (size_t)W * 3u);
+            std::memcpy(pending_rows.data(), rgb_rows + (size_t)off_r * W * 3u, (size_t)tail * W * 3u * sizeof(uint16_t));
+            pending_count = tail;
+        }
+        return write_ok;
+    }
+
+    template <typename ParFn>
+    bool finish(int n_threads, ParFn&& par_rows) {
+        if (!fp) return false;
+        if (write_ok && pending_count > 0) {
+            flush_complete_strips(pending_rows.data(), pending_count, n_threads, par_rows);
+            pending_count = 0;
+        }
+        if (write_ok && (cur_row != H || cur_strip != n_strips)) write_ok = false;
+        if (write_ok) {
+            const uint16_t n0 = rd_u16(meta.data() + ifd0_off, false);
+            for (uint16_t i = 0; i < n0; ++i) {
+                uint8_t* ep = meta.data() + ifd0_off + 2u + (size_t)i * 12u;
+                const uint16_t tg = rd_u16(ep, false);
+                if (tg == 34665) wr_le32(ep + 8, exif_sub_off);
+                else if (tg == 34853 && has_gps) wr_le32(ep + 8, gps_sub_off);
+                else if (tg == 273) {
+                    if (n_strips == 1) wr_le32(ep + 8, offs[0]);
+                    else {
+                        const uint32_t tbl_off = rd_u32(ep + 8, false);
+                        for (int s = 0; s < n_strips; ++s) wr_le32(meta.data() + tbl_off + 4 * s, offs[(size_t)s]);
+                    }
+                } else if (tg == 279) {
+                    if (n_strips == 1) wr_le32(ep + 8, cnts[0]);
+                    else {
+                        const uint32_t tbl_off = rd_u32(ep + 8, false);
+                        for (int s = 0; s < n_strips; ++s) wr_le32(meta.data() + tbl_off + 4 * s, cnts[(size_t)s]);
+                    }
+                }
+            }
+            if (std::fflush(fp) != 0 || std::fseek(fp, 0, SEEK_SET) != 0 ||
+                std::fwrite(meta.data(), 1, meta.size(), fp) != meta.size()) {
+                write_ok = false;
+            }
+        }
+        FILE* f_close = fp;
+        fp = nullptr;
+        pending_rows.clear();
+        pending_rows.shrink_to_fit();
+        return finish_output(f_close, write_ok, tmp_path, final_path, rm_file, replace_file);
+    }
+};
+
+class IncrementalTiledDng14Writer {
+public:
+    std::string final_path;
+    std::string tmp_path;
+    FILE* fp = nullptr;
+    void (*rm_file)(const std::string&) = nullptr;
+    bool (*replace_file)(const std::string&, const std::string&) = nullptr;
+    int H = 0, W = 0;
+    RawDngMode mode = RawDngMode::DNG_LOSSLESS;
+    uint16_t black_level_u16 = 2048;
+    bool is_lin3 = false;
+    bool use_tiles = true;
+    int TW = 256, TH = 256;
+    int ntx = 1, nty = 1, n_chunks = 1;
+    int cur_row = 0, cur_chunk = 0;
+    bool write_ok = false;
+    uint32_t ifd0_off = 0, exif_sub_off = 0, gps_sub_off = 0;
+    bool has_gps = false;
+    uint64_t cur_off = 0;
+    std::vector<uint8_t> meta;
+    std::vector<uint32_t> offs, cnts;
+    std::vector<uint16_t> enc_lut;
+    std::vector<float> pending_rgb;
+    int pending_rows = 0;
+
+    ~IncrementalTiledDng14Writer() {
+        if (fp) {
+            std::fclose(fp);
+            fp = nullptr;
+            if (rm_file && !tmp_path.empty()) rm_file(tmp_path);
+        }
+    }
+
+    bool open(
+        const std::string& path, int h_in, int w_in, RawDngMode mode_in,
+        double sig_eff_sq, double g_eff,
+        const std::string& make, const std::string& model,
+        const float wb[3], const double cam_xyz[3][3], int flip, double baseline_ev,
+        const ExifBundle& src_ex, const std::string& sw_stamp,
+        uint16_t (*flip_to_orient)(int),
+        FILE* (*open_wb)(const std::string&),
+        void (*rm_fn)(const std::string&),
+        bool (*rep_fn)(const std::string&, const std::string&),
+        uint16_t black_u16 = 2048
+    ) {
+        final_path = path;
+        tmp_path = path + ".tmp";
+        rm_file = rm_fn;
+        replace_file = rep_fn;
+        H = h_in; W = w_in;
+        mode = mode_in;
+        black_level_u16 = black_u16;
+        is_lin3 = (mode == RawDngMode::DNG_LINEAR);
+        if (H <= 0 || W <= 0 || !wb || !cam_xyz || !flip_to_orient || !open_wb || !rm_file || !replace_file) return false;
+        const uint64_t pixels = uint64_t(H) * uint64_t(W);
+        if (mode == RawDngMode::DNG_RAW && pixels > (UINT32_MAX - 65536ULL) / 2ULL) return false;
+
+        std::vector<RawTagItem> ifd0 = src_ex.ifd0_keep;
+        upsert_tag(ifd0, make_u32_tag(254, 0u));
+        upsert_tag(ifd0, make_u32_tag(256, (uint32_t)W));
+        upsert_tag(ifd0, make_u32_tag(257, (uint32_t)H));
+        if (is_lin3) {
+            RawTagItem bps{258, 3, 3, std::vector<uint8_t>(6)};
+            wr_le16(bps.data.data() + 0, 16); wr_le16(bps.data.data() + 2, 16); wr_le16(bps.data.data() + 4, 16);
+            upsert_tag(ifd0, std::move(bps));
+            upsert_tag(ifd0, make_u16_tag(262, 34892u));
+        } else {
+            upsert_tag(ifd0, make_u16_tag(258, 16u));
+            upsert_tag(ifd0, make_u16_tag(262, 32803u));
+        }
+        upsert_tag(ifd0, make_ascii_tag(271, make));
+        upsert_tag(ifd0, make_ascii_tag(272, model));
+        upsert_tag(ifd0, make_u16_tag(274, flip_to_orient(flip)));
+        upsert_tag(ifd0, make_u16_tag(277, is_lin3 ? 3u : 1u));
+        upsert_tag(ifd0, make_u16_tag(284, 1u));
+        const std::string eff_sw_stamp = (mode == RawDngMode::DNG_FP16 && sw_stamp.empty())
+            ? std::string("NijiN.LiteBurstSuite " NIJIN_VERSION)
+            : sw_stamp;
+        upsert_software_tags(ifd0, src_ex, eff_sw_stamp);
+
+        if (!is_lin3) {
+            { RawTagItem t{33421, 3, 2, std::vector<uint8_t>(4)}; wr_le16(t.data.data(), 2); wr_le16(t.data.data() + 2, 2); upsert_tag(ifd0, t); }
+            { RawTagItem t{33422, 1, 4, {0, 1, 1, 2}}; upsert_tag(ifd0, t); }
+        }
+        { RawTagItem t{50706, 1, 4, {1, 4, 0, 0}}; upsert_tag(ifd0, t); }
+        { RawTagItem t{50707, 1, 4, {1, 4, 0, 0}}; upsert_tag(ifd0, t); }
+        upsert_tag(ifd0, make_ascii_tag(50708, make + " " + model));
+        if (!is_lin3) {
+            { RawTagItem t{50710, 1, 3, {0, 1, 2}}; upsert_tag(ifd0, t); }
+            upsert_tag(ifd0, make_u16_tag(50711, 1u));
+            { RawTagItem t{50713, 3, 2, std::vector<uint8_t>(4)}; wr_le16(t.data.data(), 2); wr_le16(t.data.data() + 2, 2); upsert_tag(ifd0, t); }
+            RawTagItem bl{50714, 5, 4, std::vector<uint8_t>(32, 0)};
+            for (int i = 0; i < 4; ++i) { wr_le32(bl.data.data() + i * 8, (uint32_t)black_level_u16); wr_le32(bl.data.data() + i * 8 + 4, 1u); }
+            upsert_tag(ifd0, bl);
+            upsert_tag(ifd0, make_u32_tag(50717, (mode == RawDngMode::DNG_FP16) ? 1u : 65535u));
+        } else {
+            { RawTagItem t{50713, 3, 2, std::vector<uint8_t>(4)}; wr_le16(t.data.data(), 1); wr_le16(t.data.data() + 2, 1); upsert_tag(ifd0, t); }
+            RawTagItem bl{50714, 5, 3, std::vector<uint8_t>(24, 0)};
+            for (int i = 0; i < 3; ++i) { wr_le32(bl.data.data() + i * 8, (uint32_t)black_level_u16); wr_le32(bl.data.data() + i * 8 + 4, 1u); }
+            upsert_tag(ifd0, bl);
+            RawTagItem wl{50717, 4, 3, std::vector<uint8_t>(12, 0)};
+            for (int i = 0; i < 3; ++i) wr_le32(wl.data.data() + i * 4, 65535u);
+            upsert_tag(ifd0, wl);
+        }
+        {
+            RawTagItem c_orig{50719, 4, 2, std::vector<uint8_t>(8, 0)};
+            upsert_tag(ifd0, std::move(c_orig));
+            RawTagItem c_size{50720, 4, 2, std::vector<uint8_t>(8, 0)};
+            wr_le32(c_size.data.data() + 0, (uint32_t)W); wr_le32(c_size.data.data() + 4, (uint32_t)H);
+            upsert_tag(ifd0, std::move(c_size));
+            RawTagItem act_area{50829, 4, 4, std::vector<uint8_t>(16, 0)};
+            wr_le32(act_area.data.data() + 8, (uint32_t)H); wr_le32(act_area.data.data() + 12, (uint32_t)W);
+            upsert_tag(ifd0, std::move(act_area));
+        }
+        {
+            RawTagItem cm{50721, 10, 9, std::vector<uint8_t>(72, 0)};
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    int32_t num = (int32_t)std::llround(cam_xyz[r][c] * 10000.0);
+                    int idx = r * 3 + c;
+                    wr_le32(cm.data.data() + idx * 8 + 0, (uint32_t)num);
+                    wr_le32(cm.data.data() + idx * 8 + 4, 10000u);
+                }
+            }
+            upsert_tag(ifd0, cm);
+        }
+        {
+            RawTagItem asn{50728, 5, 3, std::vector<uint8_t>(24, 0)};
+            const double min_wb = std::min({double(wb[0]), double(wb[1]), double(wb[2])});
+            for (int c = 0; c < 3; ++c) {
+                const uint32_t num = (uint32_t)std::llround((min_wb / wb[c]) * 100000000.0);
+                if (!num) return false;
+                wr_le32(asn.data.data() + c * 8 + 0, num);
+                wr_le32(asn.data.data() + c * 8 + 4, 100000000u);
+            }
+            upsert_tag(ifd0, asn);
+        }
+        {
+            RawTagItem bev{50730, 10, 1, std::vector<uint8_t>(8, 0)};
+            int32_t num = (int32_t)std::llround(baseline_ev * 1000.0);
+            wr_le32(bev.data.data() + 0, (uint32_t)num); wr_le32(bev.data.data() + 4, 1000u);
+            upsert_tag(ifd0, bev);
+        }
+        upsert_tag(ifd0, make_u16_tag(50778, 21u));
+        if (sig_eff_sq > 0.0 || g_eff > 0.0) {
+            RawTagItem np{51041, 12, 2, std::vector<uint8_t>(16, 0)};
+            const double vals[2] = {g_eff, sig_eff_sq};
+            for (int i = 0; i < 2; ++i) {
+                const uint64_t bits = std::bit_cast<uint64_t>(vals[i]);
+                wr_le32(np.data.data() + i * 8, (uint32_t)bits);
+                wr_le32(np.data.data() + i * 8 + 4, (uint32_t)(bits >> 32));
+            }
+            upsert_tag(ifd0, std::move(np));
+        }
+
+        use_tiles = (mode != RawDngMode::DNG_RAW);
+        TW = (!use_tiles || W > 256) ? 256 : std::max(16, ((W / 2) & ~1));
+        while (use_tiles && !is_lin3 && W == 4 * TW && TW >= 32) TW /= 2;
+        TH = (!use_tiles || H > 256) ? 256 : std::max(8, ((H / 2) & ~1));
+        if (is_lin3) { TW = (TW + 15) & ~15; TH = (TH + 15) & ~15; }
+        ntx = use_tiles ? (1 + (W - 1) / TW) : 1;
+        nty = use_tiles ? (1 + (H - 1) / TH) : ((H + 255) / 256);
+        n_chunks = use_tiles ? (ntx * nty) : nty;
+        if (!use_tiles) TH = 256;
+
+        if (mode == RawDngMode::DNG_HQ) {
+            const double s2_base = std::max(4e-8, std::min(2.5e-7, 0.06 * sig_eff_sq));
+            const double g_base  = std::max(1.5e-5, 0.11 * g_eff);
+            const double ped_f   = static_cast<double>(black_level_u16);
+            const double span_f  = std::max(1.0, 65535.0 - ped_f);
+            std::vector<uint16_t> dec_lut;
+            dec_lut.reserve(4096);
+            dec_lut.push_back(0);
+            if (black_level_u16 > 0) {
+                const double sig_neg = std::sqrt(s2_base);
+                const double step_neg = std::max(1.0 / 16383.0, std::min(0.004, 0.55 * sig_neg));
+                double v_cur = -(ped_f / span_f) + step_neg;
+                while (v_cur < 0.0 && (int)dec_lut.size() < 4096) {
+                    uint16_t lin16 = (uint16_t)std::max(1L, std::min<long>((long)black_level_u16 - 1L, std::lround(ped_f + v_cur * span_f)));
+                    if (lin16 > dec_lut.back()) dec_lut.push_back(lin16);
+                    v_cur += step_neg;
+                }
+                if (dec_lut.back() < black_level_u16) dec_lut.push_back(black_level_u16);
+            }
+            double u_cur = 0.0;
+            while (u_cur < 1.0 && (int)dec_lut.size() < 16383) {
+                double sig_u = std::sqrt(s2_base + g_base * u_cur);
+                u_cur += std::max(1.0 / 16383.0, std::min(0.008, 0.55 * sig_u));
+                if (u_cur >= 1.0) break;
+                uint16_t lin16 = (uint16_t)std::max(1L, std::min(65534L, std::lround(ped_f + u_cur * span_f)));
+                if (lin16 > dec_lut.back()) dec_lut.push_back(lin16);
+            }
+            dec_lut.push_back(65535u);
+            const int n_q = (int)dec_lut.size();
+            RawTagItem lin_tbl{50712, 3, (uint32_t)n_q, std::vector<uint8_t>((size_t)n_q * 2)};
+            for (int q = 0; q < n_q; ++q) wr_le16(lin_tbl.data.data() + 2 * q, dec_lut[q]);
+            upsert_tag(ifd0, std::move(lin_tbl));
+            enc_lut.resize(65536);
+            int q_cur = 0;
+            for (int v = 0; v <= 65535; ++v) {
+                while (q_cur + 1 < n_q && std::abs((int)dec_lut[q_cur + 1] - v) <= std::abs((int)dec_lut[q_cur] - v)) ++q_cur;
+                enc_lut[v] = (uint16_t)q_cur;
+            }
+        }
+
+        if (mode == RawDngMode::DNG_LOSSLESS || mode == RawDngMode::DNG_HQ || mode == RawDngMode::DNG_LINEAR) {
+            upsert_tag(ifd0, make_u16_tag(259, 7u));
+            upsert_tag(ifd0, make_u32_tag(322, (uint32_t)TW));
+            upsert_tag(ifd0, make_u32_tag(323, (uint32_t)TH));
+            upsert_tag(ifd0, RawTagItem{324, 4, (uint32_t)n_chunks, std::vector<uint8_t>((size_t)n_chunks * 4, 0)});
+            upsert_tag(ifd0, RawTagItem{325, 4, (uint32_t)n_chunks, std::vector<uint8_t>((size_t)n_chunks * 4, 0)});
+        } else if (mode == RawDngMode::DNG_FP16) {
+            upsert_tag(ifd0, make_u16_tag(259, 8u));
+            upsert_tag(ifd0, make_u16_tag(317, 34894u));
+            upsert_tag(ifd0, make_u16_tag(339, 3u));
+            upsert_tag(ifd0, make_u32_tag(322, (uint32_t)TW));
+            upsert_tag(ifd0, make_u32_tag(323, (uint32_t)TH));
+            upsert_tag(ifd0, RawTagItem{324, 4, (uint32_t)n_chunks, std::vector<uint8_t>((size_t)n_chunks * 4, 0)});
+            upsert_tag(ifd0, RawTagItem{325, 4, (uint32_t)n_chunks, std::vector<uint8_t>((size_t)n_chunks * 4, 0)});
+        } else {
+            upsert_tag(ifd0, make_u16_tag(259, 1u));
+            upsert_tag(ifd0, make_u32_tag(278, (uint32_t)TH));
+            upsert_tag(ifd0, RawTagItem{273, 4, (uint32_t)n_chunks, std::vector<uint8_t>((size_t)n_chunks * 4, 0)});
+            upsert_tag(ifd0, RawTagItem{279, 4, (uint32_t)n_chunks, std::vector<uint8_t>((size_t)n_chunks * 4, 0)});
+        }
+
+        std::vector<RawTagItem> exif_tags = src_ex.exif_keep;
+        upsert_tag(exif_tags, make_u16_tag(40961, 65535u));
+        upsert_tag(exif_tags, make_u32_tag(40962, (uint32_t)W));
+        upsert_tag(exif_tags, make_u32_tag(40963, (uint32_t)H));
+        has_gps = !src_ex.gps_keep.empty();
+        upsert_tag(ifd0, make_u32_tag(34665, 0));
+        if (has_gps) upsert_tag(ifd0, make_u32_tag(34853, 0));
+
+        meta = {'I', 'I', 42, 0, 8, 0, 0, 0};
+        ifd0_off = append_serialized_ifd(meta, ifd0);
+        exif_sub_off = append_serialized_ifd(meta, exif_tags);
+        gps_sub_off = has_gps ? append_serialized_ifd(meta, src_ex.gps_keep) : 0;
+        if (!ifd0_off || !exif_sub_off || (has_gps && !gps_sub_off) || meta.size() > UINT32_MAX - 15ULL) return false;
+        while (meta.size() & 15u) meta.push_back(0);
+        cur_off = meta.size();
+        offs.assign((size_t)n_chunks, 0u);
+        cnts.assign((size_t)n_chunks, 0u);
+
+        fp = open_wb(tmp_path);
+        if (!fp) return false;
+        std::setvbuf(fp, nullptr, _IOFBF, 4 * 1024 * 1024);
+        write_ok = (std::fwrite(meta.data(), 1, meta.size(), fp) == meta.size());
+        cur_row = 0;
+        cur_chunk = 0;
+        pending_rows = 0;
+        pending_rgb.clear();
+        return write_ok;
+    }
+
+    static inline uint16_t quant_u16_dng(float v) noexcept {
+        if (!(v > 0.0f)) return 0u;
+        if (v >= 65535.0f) return 65535u;
+        return static_cast<uint16_t>(v + 0.5f);
+    }
+
+    static inline float dng_tpdf_dither(uint64_t seed) noexcept {
+        auto mix = [](uint64_t x) noexcept {
+            x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+            return x ^ (x >> 31);
+        };
+        const uint64_t h = mix(seed);
+        const float u1 = float(h & 0xFFFFFFu) * (1.0f / 16777216.0f);
+        const float u2 = float((h >> 24) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+        return u1 - u2;
+    }
+
+    template <typename ParFn>
+    bool flush_tile_band(const float* band_rgb, int band_h, int n_threads, float raw_dither, ParFn&& par_rows) {
+        if (!fp || !write_ok || band_h <= 0) return write_ok;
+        const float ped_f = static_cast<float>(black_level_u16);
+        const float span_f = 65535.0f - ped_f;
+        const float eff_dith = (mode == RawDngMode::DNG_HQ) ? 0.0f : raw_dither;
+
+        if (!use_tiles) {
+            std::vector<uint16_t> sbuf((size_t)band_h * (size_t)W);
+            for (int r = 0; r < band_h; ++r) {
+                const int gr = cur_row + r;
+                const int ch_e = (gr & 1) ? 1 : 0, ch_o = (gr & 1) ? 2 : 1;
+                const float* srow = band_rgb + (size_t)r * (size_t)W * 3u;
+                uint16_t* drow = sbuf.data() + (size_t)r * (size_t)W;
+                for (int c = 0; c < W; ++c) {
+                    const int ch = (c & 1) ? ch_o : ch_e;
+                    const uint64_t idx = uint64_t(gr) * uint64_t(W) + uint64_t(c);
+                    const float dn = (eff_dith == 0.0f) ? 0.0f : (eff_dith * dng_tpdf_dither(idx * 4ULL + 1ULL));
+                    drow[c] = quant_u16_dng(ped_f + srow[c * 3 + ch] * span_f + dn);
+                }
+            }
+            const uint64_t sz = uint64_t(band_h) * uint64_t(W) * 2ULL;
+            if (cur_chunk >= n_chunks || sz > UINT32_MAX || cur_off + sz > UINT32_MAX) { write_ok = false; return false; }
+            if (std::fwrite(sbuf.data(), 1, (size_t)sz, fp) != (size_t)sz) { write_ok = false; return false; }
+            offs[(size_t)cur_chunk] = (uint32_t)cur_off;
+            cnts[(size_t)cur_chunk] = (uint32_t)sz;
+            cur_off += sz;
+            ++cur_chunk;
+            cur_row += band_h;
+            return true;
+        }
+
+        std::vector<std::vector<uint8_t>> blobs((size_t)ntx);
+        std::atomic<bool> ok{true};
+        par_rows(ntx, std::max(1, n_threads), [&](int t0, int t1, int) {
+            if (mode == RawDngMode::DNG_LOSSLESS || mode == RawDngMode::DNG_HQ) {
+                const int bits_P = (mode == RawDngMode::DNG_HQ) ? 14 : 16;
+                std::vector<uint16_t> tbuf((size_t)TH * (size_t)TW);
+                for (int tx_i = t0; tx_i < t1; ++tx_i) {
+                    const int tx = tx_i * TW;
+                    for (int r = 0; r < TH; ++r) {
+                        int lr = r;
+                        if (cur_row + lr >= H) {
+                            int sr = std::max(0, H - 1 - ((H - 1 - ((cur_row + r) & 1)) & 1));
+                            lr = std::clamp(sr - cur_row, 0, std::max(0, band_h - 1));
+                        }
+                        const int gr = cur_row + lr;
+                        const int ch_e = (gr & 1) ? 1 : 0, ch_o = (gr & 1) ? 2 : 1;
+                        const float* srow = band_rgb + (size_t)lr * (size_t)W * 3u;
+                        uint16_t* drow = tbuf.data() + (size_t)r * (size_t)TW;
+                        for (int c = 0; c < TW; ++c) {
+                            int sc = tx + c;
+                            if (sc >= W) sc = std::max(0, W - 1 - ((W - 1 - (sc & 1)) & 1));
+                            const int ch = (sc & 1) ? ch_o : ch_e;
+                            const uint64_t idx = uint64_t(gr) * uint64_t(W) + uint64_t(sc);
+                            const float dn = (eff_dith == 0.0f) ? 0.0f : (eff_dith * dng_tpdf_dither(idx * 4ULL + 1ULL));
+                            const uint16_t v = quant_u16_dng(ped_f + srow[sc * 3 + ch] * span_f + dn);
+                            drow[c] = (mode == RawDngMode::DNG_HQ) ? enc_lut[v] : v;
+                        }
+                    }
+                    encode_ljpeg_sof3_tile_2c(tbuf.data(), TH, TW, bits_P, blobs[(size_t)tx_i]);
+                }
+            } else if (mode == RawDngMode::DNG_FP16) {
+                std::vector<uint8_t> raw_tile((size_t)TH * (size_t)TW * 2u);
+                std::vector<uint8_t> delta_row((size_t)TW * 2u);
+                for (int tx_i = t0; tx_i < t1; ++tx_i) {
+                    if (!ok.load(std::memory_order_relaxed)) return;
+                    const int tx = tx_i * TW;
+                    for (int r = 0; r < TH; ++r) {
+                        const int sr = cur_row + r;
+                        uint8_t* msb_p = delta_row.data();
+                        uint8_t* lsb_p = delta_row.data() + TW;
+                        for (int c = 0; c < TW; ++c) {
+                            const int sc = tx + c;
+                            uint16_t h16 = 0;
+                            if (sr < H && sc < W && r < band_h) {
+                                const int ch = ((sr & 1) == 0 && (sc & 1) == 0) ? 0 : (((sr & 1) == 1 && (sc & 1) == 1) ? 2 : 1);
+                                h16 = f32_to_f16_signed_bits(band_rgb[((size_t)r * W + sc) * 3u + ch]);
+                            }
+                            msb_p[c] = (uint8_t)(h16 >> 8);
+                            lsb_p[c] = (uint8_t)(h16 & 0xFFu);
+                        }
+                        uint8_t* out_r = raw_tile.data() + (size_t)r * TW * 2u;
+                        out_r[0] = delta_row[0];
+                        out_r[1] = delta_row[1];
+                        for (int i = 2; i < TW * 2; ++i) out_r[i] = (uint8_t)(delta_row[i] - delta_row[i - 2]);
+                    }
+                    uLong src_b = (uLong)raw_tile.size();
+                    uLong dst_b = compressBound(src_b);
+                    blobs[(size_t)tx_i].resize((size_t)dst_b);
+                    if (compress2(blobs[(size_t)tx_i].data(), &dst_b, raw_tile.data(), src_b, 5) != Z_OK) {
+                        ok.store(false); return;
+                    }
+                    blobs[(size_t)tx_i].resize((size_t)dst_b);
+                }
+            } else if (mode == RawDngMode::DNG_LINEAR) {
+                std::vector<uint16_t> tile_rgb((size_t)TH * (size_t)TW * 3u);
+                for (int tx_i = t0; tx_i < t1; ++tx_i) {
+                    if (!ok.load(std::memory_order_relaxed)) return;
+                    const int tx = tx_i * TW;
+                    for (int r = 0; r < TH; ++r) {
+                        const int lr = std::min(std::max(0, band_h - 1), r);
+                        uint16_t* drow = tile_rgb.data() + (size_t)r * TW * 3u;
+                        for (int c = 0; c < TW; ++c) {
+                            const int sc = std::min(W - 1, tx + c);
+                            const float* p = band_rgb + ((size_t)lr * W + sc) * 3u;
+                            for (int k = 0; k < 3; ++k) {
+                                if (!std::isfinite(p[k])) { ok.store(false); return; }
+                                const int iv = (int)std::lrintf(std::max(0.0f, std::min(65535.0f, ped_f + p[k] * span_f)));
+                                drow[c * 3 + k] = (uint16_t)std::max(0, std::min(65535, iv));
+                            }
+                        }
+                    }
+                    encode_ljpeg_sof3_tile<3>(tile_rgb.data(), TH, TW, 16, blobs[(size_t)tx_i]);
+                }
+            }
+        }, 1);
+        if (!ok.load()) { write_ok = false; return false; }
+
+        for (int tx_i = 0; tx_i < ntx; ++tx_i) {
+            const uint64_t sz = blobs[(size_t)tx_i].size();
+            if (cur_chunk >= n_chunks || sz > UINT32_MAX || cur_off + sz > UINT32_MAX) { write_ok = false; return false; }
+            if (std::fwrite(blobs[(size_t)tx_i].data(), 1, (size_t)sz, fp) != (size_t)sz) { write_ok = false; return false; }
+            offs[(size_t)cur_chunk] = (uint32_t)cur_off;
+            cnts[(size_t)cur_chunk] = (uint32_t)sz;
+            cur_off += sz;
+            ++cur_chunk;
+        }
+        cur_row += band_h;
+        return true;
+    }
+
+    template <typename ParFn>
+    bool append_rgb_rows(const float* rgb_rows, int n_rows, int n_threads, float raw_dither, ParFn&& par_rows) {
+        if (!fp || !write_ok || n_rows <= 0) return write_ok;
+        int off_r = 0;
+        if (pending_rows > 0) {
+            const int need = TH - pending_rows;
+            const int take = std::min(need, n_rows);
+            pending_rgb.resize((size_t)TH * (size_t)W * 3u);
+            std::memcpy(pending_rgb.data() + (size_t)pending_rows * W * 3u, rgb_rows, (size_t)take * W * 3u * sizeof(float));
+            pending_rows += take;
+            off_r += take;
+            if (pending_rows == TH) {
+                if (!flush_tile_band(pending_rgb.data(), TH, n_threads, raw_dither, par_rows)) return false;
+                pending_rows = 0;
+            }
+        }
+        while (n_rows - off_r >= TH) {
+            if (!flush_tile_band(rgb_rows + (size_t)off_r * W * 3u, TH, n_threads, raw_dither, par_rows)) return false;
+            off_r += TH;
+        }
+        const int tail = n_rows - off_r;
+        if (tail > 0) {
+            pending_rgb.resize((size_t)TH * (size_t)W * 3u);
+            std::memcpy(pending_rgb.data(), rgb_rows + (size_t)off_r * W * 3u, (size_t)tail * W * 3u * sizeof(float));
+            pending_rows = tail;
+        }
+        return write_ok;
+    }
+
+    template <typename ParFn>
+    bool finish(int n_threads, float raw_dither, ParFn&& par_rows) {
+        if (!fp) return false;
+        if (write_ok && pending_rows > 0) {
+            flush_tile_band(pending_rgb.data(), pending_rows, n_threads, raw_dither, par_rows);
+            pending_rows = 0;
+        }
+        if (write_ok && (cur_row != H || cur_chunk != n_chunks)) write_ok = false;
+        if (write_ok) {
+            const uint16_t n0 = rd_u16(meta.data() + ifd0_off, false);
+            const uint16_t off_tag = use_tiles ? 324u : 273u;
+            const uint16_t cnt_tag = use_tiles ? 325u : 279u;
+            for (uint16_t i = 0; i < n0; ++i) {
+                uint8_t* ep = meta.data() + ifd0_off + 2u + (size_t)i * 12u;
+                const uint16_t tg = rd_u16(ep, false);
+                if (tg == 34665) wr_le32(ep + 8, exif_sub_off);
+                else if (tg == 34853 && has_gps) wr_le32(ep + 8, gps_sub_off);
+                else if (tg == off_tag) {
+                    if (n_chunks == 1) wr_le32(ep + 8, offs[0]);
+                    else {
+                        const uint32_t tbl_off = rd_u32(ep + 8, false);
+                        for (int k = 0; k < n_chunks; ++k) wr_le32(meta.data() + tbl_off + 4 * k, offs[(size_t)k]);
+                    }
+                } else if (tg == cnt_tag) {
+                    if (n_chunks == 1) wr_le32(ep + 8, cnts[0]);
+                    else {
+                        const uint32_t tbl_off = rd_u32(ep + 8, false);
+                        for (int k = 0; k < n_chunks; ++k) wr_le32(meta.data() + tbl_off + 4 * k, cnts[(size_t)k]);
+                    }
+                }
+            }
+            if (std::fflush(fp) != 0 || std::fseek(fp, 0, SEEK_SET) != 0 ||
+                std::fwrite(meta.data(), 1, meta.size(), fp) != meta.size()) {
+                write_ok = false;
+            }
+        }
+        FILE* f_close = fp;
+        fp = nullptr;
+        pending_rgb.clear();
+        pending_rgb.shrink_to_fit();
+        return finish_output(f_close, write_ok, tmp_path, final_path, rm_file, replace_file);
+    }
+};
 
 } // namespace heraw_io

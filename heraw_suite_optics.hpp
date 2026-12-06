@@ -82,6 +82,8 @@ struct Options {
     // Independent target observations break scene geometry/illumination ambiguity.
     std::vector<CalibrationPoint> distortion_points;
     std::vector<FlatPoint> flat_points;
+    // Optional full-sensor optical center (in crop-local 1x pixels) and max radius (0.5 * max(full_W1, full_H1)).
+    double opt_cy_1x = 0.0, opt_cx_1x = 0.0, opt_r_max_1x = 0.0;
 };
 struct LcaChannel {
     bool valid = false;
@@ -94,13 +96,16 @@ struct LcaChannel {
 };
 struct LcaModel {
     int width = 0, height = 0;
+    double opt_cx = 0.0, opt_cy = 0.0, opt_d_max = 0.0;
     std::array<LcaChannel,2> channels; // red, blue
     std::array<double,2> shift(int channel, double x, double y) const {
         if (channel == 1 || (channel != 0 && channel != 2)) return {0,0};
         const auto& c = channels[channel == 0 ? 0 : 1];
         if (!c.valid || width <= 0 || height <= 0) return {0,0};
-        const double d = std::max(width,height);
-        x = (x-width*0.5)/d; y = (y-height*0.5)/d;
+        const double d = (opt_d_max > 0.0) ? opt_d_max : double(std::max(width,height));
+        const double cx = (opt_d_max > 0.0) ? opt_cx : (width * 0.5);
+        const double cy = (opt_d_max > 0.0) ? opt_cy : (height * 0.5);
+        x = (x-cx)/d; y = (y-cy)/d;
         double s = c.coefficients[2]+c.coefficients[3]*(x*x+y*y);
         return {c.coefficients[0]+x*s,c.coefficients[1]+y*s};
     }
@@ -280,7 +285,21 @@ inline Metric crossing(const std::vector<double>& a,double level,size_t n) {
         return measured((double(i-1)+(a[i-1]-level)/(a[i-1]-a[i]))/128.0,n);
     Metric m;m.samples=n;m.status="outside_measured_frequency_range";return m;
 }
-inline bool edge_at(const Input& in,const Options& opt,size_t f,int cx,int cy,Edge& e) {
+inline double scene_scale_ref(const Input& in) noexcept {
+    if(in.g_halfs.empty()||in.g_halfs[0].empty()) return 1.0;
+    const auto& g0 = in.g_halfs[0];
+    const size_t st = std::max<size_t>(1, g0.size() / 4096);
+    double s2 = 0.0;
+    size_t cnt = 0;
+    for(size_t i = 0; i < g0.size(); i += st) {
+        const double v = g0[i];
+        if(std::isfinite(v) && v > 0.0) { s2 += v * v; ++cnt; }
+    }
+    if(cnt == 0) return 1.0;
+    const double rms = std::sqrt(s2 / double(cnt));
+    return std::clamp(rms / 0.18, 1e-6, 1e4);
+}
+inline bool edge_at(const Input& in,const Options& opt,size_t f,int cx,int cy,Edge& e,double sc_opt=1.0) {
     const int wh=in.W1/2,hh=in.H1/2;
     if(cx<8||cy<8||cx>=wh-8||cy>=hh-8)return false;
     const auto& g=in.g_halfs[f];
@@ -292,7 +311,7 @@ inline bool edge_at(const Input& in,const Options& opt,size_t f,int cx,int cy,Ed
         double w=dx*dx+dy*dy;xx+=dx*dx;xy+=dx*dy;yy+=dy*dy;
         sx+=w*(2*x+0.5);sy+=w*(2*y+0.5);sw+=w;
     }
-    if(sw<std::max(1e-5,260.0*opt.noise_sigma*opt.noise_sigma))return false;
+    if(sw<std::max(1e-5*sc_opt*sc_opt,260.0*opt.noise_sigma*opt.noise_sigma))return false;
     double anis=std::hypot(xx-yy,2*xy)/(xx+yy);
     if(anis<0.78)return false;
     double angle=0.5*std::atan2(2*xy,xx-yy);
@@ -316,7 +335,7 @@ inline bool edge_at(const Input& in,const Options& opt,size_t f,int cx,int cy,Ed
     if(side_a.size()<8||side_b.size()<8)return false;
     double med_a=median(side_a),med_b=median(side_b);
     double g_step=std::abs(med_b-med_a);
-    if(g_step<std::max(0.008,8.0*opt.noise_sigma))return false;
+    if(g_step<std::max(0.008*sc_opt,8.0*opt.noise_sigma))return false;
     double threshold=(med_a+med_b)*.5;
     bool xnormal=std::abs(e.nx)>std::abs(e.ny);
     double center=xnormal?e.x:e.y,tcenter=xnormal?e.y:e.x;
@@ -412,7 +431,7 @@ inline bool edge_at(const Input& in,const Options& opt,size_t f,int cx,int cy,Ed
         lo=median(lv_c);hi=median(hv_c);contrast=hi-lo;
         if(std::abs(contrast)<(c==1?10.0:8.0)*noise)continue;
         e.step_contrast[c]=contrast;
-        e.mean_level[c]=std::max(0.02,0.5*(lo+hi));
+        e.mean_level[c]=std::max(0.02*sc_opt,0.5*(lo+hi));
 
         int occupied=0;
         std::vector<double> esf(bins,0);
@@ -528,7 +547,7 @@ inline bool edge_at(const Input& in,const Options& opt,size_t f,int cx,int cy,Ed
     }
     return e.valid[1];
 }
-inline void telemetry(const Input& in,OpticsReport& r) {
+inline void telemetry(const Input& in,OpticsReport& r,double sc_opt=1.0) {
     const int w=in.W1/2,h=in.H1/2;
     std::vector<std::array<double,2>> positions;
     std::vector<double> speeds;
@@ -548,7 +567,7 @@ inline void telemetry(const Input& in,OpticsReport& r) {
             if(x<1||x>=w-1||y<1||y>=h-1)continue;
             double gx=in.g_halfs[0][i+1]-in.g_halfs[0][i-1];
             double gy=in.g_halfs[0][i+w]-in.g_halfs[0][i-w];
-            if(!std::isfinite(gx)||!std::isfinite(gy)||std::hypot(gx,gy)<0.002)continue;
+            if(!std::isfinite(gx)||!std::isfinite(gy)||std::hypot(gx,gy)<0.002*sc_opt)continue;
             xs.push_back(dx);ys.push_back(dy);
             rows.push_back({1.0,(double(y)*2-in.H1*0.5)/in.H1});xv.push_back(dx);yv.push_back(dy);
         }
@@ -992,7 +1011,7 @@ struct FlowHomography {
                 h[3]+h[4]*(x_raw/W1)+h[5]*(y_raw/H1)};
     }
 };
-inline std::vector<FlowHomography> flow_models(const Input& in) {
+inline std::vector<FlowHomography> flow_models(const Input& in,double sc_opt=1.0) {
     std::vector<FlowHomography> models(in.frames_lin.size());
     const int w=in.W1/2,h=in.H1/2;
     const double d=std::max(in.W1,in.H1);
@@ -1006,7 +1025,7 @@ inline std::vector<FlowHomography> flow_models(const Input& in) {
             double dx=in.flows_fx[f][i]*2,dy=in.flows_fy[f][i]*2;
             if(!(in.mw_half[f][i]>=.75f)||!std::isfinite(dx+dy))continue;
             double gx=in.g_halfs[0][i+1]-in.g_halfs[0][i-1],gy=in.g_halfs[0][i+w]-in.g_halfs[0][i-w];
-            if(!std::isfinite(gx+gy)||std::hypot(gx,gy)<.002)continue;
+            if(!std::isfinite(gx+gy)||std::hypot(gx,gy)<.002*sc_opt)continue;
             arows.push_back({1.0,double(2*x+.5)/in.W1,double(2*y+.5)/in.H1});
             vx.push_back(dx);vy.push_back(dy);
             const double xn=(2*x+.5-in.W1*.5)/d,yn=(2*y+.5-in.H1*.5)/d;
@@ -1080,15 +1099,16 @@ inline OpticsReport analyze(const Input& in,const Options& opt = {}) {
     for(int i=0;i<5;++i)r.zones[i].name=names[i];
     if(in.frames_lin.empty())return r;
     r.status="analyzed";
-    detail::telemetry(in,r);
-    auto flow_models=detail::flow_models(in);
+    const double sc_opt=detail::scene_scale_ref(in);
+    detail::telemetry(in,r,sc_opt);
+    auto flow_models=detail::flow_models(in,sc_opt);
     std::vector<detail::Edge> edges;
     const int w=in.W1/2,h=in.H1/2;
     if(opt.max_edges>0&&w>=20&&h>=20){
         struct EdgeCand { double g2; int x,y; };
         const int cell=std::max(8,int(std::sqrt(double(w)*h/std::max<size_t>(1,opt.max_edges*6))));
         const size_t zone_cap=std::max<size_t>(24,(opt.max_edges+2)/3);
-        const double min_g2=std::max(1e-7,16.0*opt.noise_sigma*opt.noise_sigma);
+        const double min_g2=std::max(1e-7*sc_opt*sc_opt,16.0*opt.noise_sigma*opt.noise_sigma);
         for(size_t f=0;f<r.frames;++f){
             const auto& g=in.g_halfs[f];
             std::array<std::vector<EdgeCand>,5> zcands;
@@ -1120,13 +1140,25 @@ inline OpticsReport analyze(const Input& in,const Options& opt = {}) {
                 for(const auto& ec:cz){
                     if(z_acc>=zone_cap||frame_edges>=opt.max_edges*2)break;
                     detail::Edge e;
-                    if(detail::edge_at(in,opt,f,ec.x,ec.y,e)){edges.push_back(e);++z_acc;++frame_edges;}
+                    if(detail::edge_at(in,opt,f,ec.x,ec.y,e,sc_opt)){edges.push_back(e);++z_acc;++frame_edges;}
                 }
             }
         }
     }
-    const double d_max_dim = std::max(1, std::max(r.width, r.height));
-    const double r_corner = std::hypot(r.width * 0.5 / d_max_dim, r.height * 0.5 / d_max_dim);
+    const bool use_full_opt = (opt.opt_r_max_1x > 0.0);
+    const double d_max_dim = use_full_opt
+        ? (2.0 * opt.opt_r_max_1x)
+        : double(std::max(1, std::max(r.width, r.height)));
+    const double lca_cx = use_full_opt ? opt.opt_cx_1x : (r.width * 0.5);
+    const double lca_cy = use_full_opt ? opt.opt_cy_1x : (r.height * 0.5);
+    if (use_full_opt) {
+        r.lca.opt_cx = lca_cx;
+        r.lca.opt_cy = lca_cy;
+        r.lca.opt_d_max = d_max_dim;
+    }
+    const double r_corner = use_full_opt
+        ? std::hypot(0.5, 0.5)
+        : std::hypot(r.width * 0.5 / d_max_dim, r.height * 0.5 / d_max_dim);
     const double r_corner2 = r_corner * r_corner;
     for(int c=0;c<2;++c){
         int channel=c?2:0;
@@ -1134,8 +1166,8 @@ inline OpticsReport analyze(const Input& in,const Options& opt = {}) {
             std::vector<std::vector<double>> rows4,rows3;
             std::vector<double> values,r2_list,fit;
             for(const auto&e:edges)if((!ref_only||e.frame==0)&&e.valid[channel]&&e.achromatic_lca[channel]){
-                double x=(e.x-r.width*.5)/d_max_dim;
-                double y=(e.y-r.height*.5)/d_max_dim;
+                double x=(e.x-lca_cx)/d_max_dim;
+                double y=(e.y-lca_cy)/d_max_dim;
                 double r2=x*x+y*y;
                 double radial=e.nx*x+e.ny*y;
                 rows4.push_back({e.nx,e.ny,radial,radial*r2});
@@ -1485,6 +1517,19 @@ inline std::vector<uint8_t> npy(std::span<const float> v,std::span<const size_t>
 inline std::vector<uint8_t> npy(std::span<const float> v,std::initializer_list<size_t> shape){
     return npy(v,std::span<const size_t>(shape.begin(),shape.size()));
 }
+inline std::vector<uint8_t> npy_u8(std::span<const uint8_t> v,std::initializer_list<size_t> shape){
+    size_t n=1;std::ostringstream s;
+    s<<"{'descr': '|u1', 'fortran_order': False, 'shape': (";
+    for(size_t d:shape){if(d&&n>std::numeric_limits<size_t>::max()/d)throw std::invalid_argument("NPY size");n*=d;s<<d<<", ";}
+    s<<"), }";if(n!=v.size())throw std::invalid_argument("NPY shape");
+    std::string h=s.str();h.append((64-(10+h.size()+1)%64)%64,' ');h+='\n';
+    if(h.size()>65535)throw std::invalid_argument("NPY header size");
+    std::vector<uint8_t>b;b.reserve(10+h.size()+v.size());
+    b.insert(b.end(),{147,'N','U','M','P','Y',1,0});le16(b,uint16_t(h.size()));
+    b.insert(b.end(),h.begin(),h.end());
+    b.insert(b.end(),v.begin(),v.end());
+    return b;
+}
 inline std::vector<uint8_t> npz(const std::vector<std::pair<std::string,std::vector<uint8_t>>>& files){
     std::vector<uint8_t>b,dir;
     if(files.size()>65535)throw std::invalid_argument("NPZ entry count");
@@ -1516,6 +1561,121 @@ inline std::vector<uint8_t> tiff16(int w,int h,int channels,const std::vector<fl
     if(channels==3)for(int c=0;c<3;++c)le16(b,16);
     for(float v:values)le16(b,uint16_t(std::lround(std::clamp(double(v),0.0,1.0)*65535)));
     return b;
+}
+
+inline bool is_simple_rel_filename(std::string_view fn){
+    return !fn.empty()&&fn!="."&&fn!=".."&&
+           fn.find('/')==std::string_view::npos&&fn.find('\\')==std::string_view::npos;
+}
+
+inline bool is_legacy_nijin_tile_artifact(std::string_view fn){
+    if(!is_simple_rel_filename(fn)||fn.rfind("tile_",0)!=0)return false;
+    size_t pos=5;
+    while(pos<fn.size()&&fn[pos]>='0'&&fn[pos]<='9')++pos;
+    if(pos==5)return false;
+    const std::string_view rest=fn.substr(pos);
+    return rest==".npz"||
+           rest=="_raw.npy"||rest=="_target.npy"||rest=="_sigma.npy"||
+           rest=="_valid.npy"||rest=="_anchor_valid.npy"||
+           rest=="_raw.tif"||rest=="_target.tif"||rest=="_sigma.tif"||
+           rest=="_raw.tiff"||rest=="_target.tiff"||rest=="_sigma.tiff"||
+           rest=="_raw.png"||rest=="_target.png"||rest=="_sigma.png";
+}
+
+struct DatasetDirOwnership {
+    bool had_nijin_manifest = false;
+    std::vector<std::string> prior_owned;
+};
+
+inline DatasetDirOwnership prepare_dataset_dir_ownership(const std::filesystem::path& dir_p){
+    DatasetDirOwnership res;
+    std::error_code ec;
+    const auto man_p=dir_p/"dataset_manifest.json";
+    if(std::filesystem::exists(man_p,ec)&&!ec){
+        if(!std::filesystem::is_regular_file(man_p,ec)||ec){
+            throw std::runtime_error("Refusing to overwrite non-regular dataset_manifest.json in '"+heraw_fs::to_utf8(dir_p)+"'");
+        }
+        std::ifstream f(man_p,std::ios::binary);
+        if(!f){
+            throw std::runtime_error("Cannot read existing dataset_manifest.json in '"+heraw_fs::to_utf8(dir_p)+"'");
+        }
+        std::ostringstream ss;ss<<f.rdbuf();
+        const std::string txt=ss.str();
+        if(txt.find("\"org.nijin.paired_raw.")==std::string::npos){
+            throw std::runtime_error("Refusing to overwrite foreign dataset_manifest.json in '"+heraw_fs::to_utf8(dir_p)+"'");
+        }
+        res.had_nijin_manifest=true;
+        size_t key_pos=txt.find("\"owned_files\"");
+        if(key_pos!=std::string::npos){
+            size_t lb=txt.find('[',key_pos+13);
+            if(lb!=std::string::npos){
+                size_t p=lb+1;
+                while(p<txt.size()){
+                    while(p<txt.size()&&(txt[p]==' '||txt[p]=='\t'||txt[p]=='\r'||txt[p]=='\n'||txt[p]==','))++p;
+                    if(p>=txt.size()||txt[p]==']')break;
+                    if(txt[p]!='"')break;
+                    ++p;
+                    std::string item;
+                    while(p<txt.size()&&txt[p]!='"'){
+                        if(txt[p]=='\\'&&p+1<txt.size()){++p;item.push_back(txt[p]);}
+                        else item.push_back(txt[p]);
+                        ++p;
+                    }
+                    if(p<txt.size()&&txt[p]=='"')++p;
+                    if(is_simple_rel_filename(item))res.prior_owned.push_back(std::move(item));
+                }
+                return res;
+            }
+        }
+        ec.clear();
+        for(const auto& entry:std::filesystem::directory_iterator(dir_p,ec)){
+            if(ec||!entry.is_regular_file(ec))continue;
+            const std::string fn=heraw_fs::to_utf8(entry.path().filename());
+            if(is_legacy_nijin_tile_artifact(fn))res.prior_owned.push_back(fn);
+        }
+    }
+    return res;
+}
+
+inline void ensure_writable_dataset_target(
+    const std::filesystem::path& dir_p,
+    const DatasetDirOwnership& own,
+    const std::string& fn
+){
+    if(own.had_nijin_manifest)return;
+    std::error_code ec;
+    if(std::filesystem::exists(dir_p/heraw_fs::from_utf8(fn),ec)&&!ec){
+        throw std::runtime_error("Refusing to overwrite pre-existing unowned file '"+fn+"' in unmanifested directory '"+heraw_fs::to_utf8(dir_p)+"'");
+    }
+}
+
+inline void save_atomic(const std::string& path_utf8,std::string_view content){
+    const std::string tmp_utf8=path_utf8+".tmp";
+    save(tmp_utf8,content);
+    const auto tmp_p=heraw_fs::from_utf8(tmp_utf8);
+    const auto dst_p=heraw_fs::from_utf8(path_utf8);
+    std::error_code ec;
+    std::filesystem::rename(tmp_p,dst_p,ec);
+    if(ec){
+        std::error_code rm_ec;
+        std::filesystem::remove(dst_p,rm_ec);
+        ec.clear();
+        std::filesystem::rename(tmp_p,dst_p,ec);
+        if(ec)throw std::runtime_error("cannot atomically replace "+path_utf8);
+    }
+}
+
+inline void prune_stale_owned_dataset_files(
+    const std::filesystem::path& dir_p,
+    const std::vector<std::string>& prior_owned,
+    const std::vector<std::string>& current_owned
+){
+    for(const auto& old_fn:prior_owned){
+        if(!is_simple_rel_filename(old_fn))continue;
+        if(std::find(current_owned.begin(),current_owned.end(),old_fn)!=current_owned.end())continue;
+        std::error_code ec;
+        std::filesystem::remove(dir_p/heraw_fs::from_utf8(old_fn),ec);
+    }
 }
 } // namespace detail
 
@@ -1761,6 +1921,25 @@ inline void write_passport_png(const std::string& path,const OpticsReport&r){
     detail::save(path,detail::png(c.w,c.h,3,8,c.p));
 }
 
+struct DatasetTileV3Data {
+    std::vector<float> target_2x;
+    std::vector<float> sigma_2x;
+    std::vector<uint8_t> anchor_uncensored_1x;
+    std::vector<float> clean_raw1x;
+    std::vector<float> target_baseband;
+    std::vector<uint8_t> valid_rgb;
+    std::vector<float> n_eff_rgb;
+    std::vector<float> n_eff_min_fold_rgb;
+    std::vector<uint8_t> double_fold_support;
+    std::vector<float> fold_diff_rgb;
+    std::vector<float> local_motion_weight_rgb;
+    std::vector<float> superband_obs_weight_rgb;
+    std::vector<float> fold_diff_outer_rgb;
+    std::vector<float> fold_alias_diff_rgb;
+    std::vector<uint8_t> superband_loss_mask;
+    double lowband_leak_rms = 0.0;
+};
+
 struct DatasetInput {
     const std::vector<float>& noisy_raw;   // H1 x W1, active CFA mosaic.
     const std::vector<float>& target_rgb;  // (2H1) x (2W1) x 3, linear unWB.
@@ -1774,14 +1953,32 @@ struct DatasetInput {
     std::string camera, target_provenance;
     // Global 2x output coordinates; channel R=0, G=1, B=2. Used independently
     // when the corresponding vector is empty; samples stay tile-local.
+    std::function<float(int y,int x)> raw_sample = {};
     std::function<float(int y,int x,int channel)> target_sample = {};
     std::function<float(int y,int x)> sigma_sample = {};
+    std::function<bool(int y,int x,int t,DatasetTileV3Data& out)> v3_tile_provider = {};
 };
 struct DatasetOptions {
     int tile_size=64; // Raw-pixel units; target tile side is 2*tile_size.
     size_t max_tiles=128;
-    bool png=true,tiff=true,npy=true;
+    bool npz=true,png=true,tiff=true,npy=true;
     float min_conf=.95f,motion_threshold=.04f;
+    int roi_y0=0,roi_x0=0,roi_h=0,roi_w=0;
+    int active_crop_origin_y_1x=0,active_crop_origin_x_1x=0;
+    int sensor_origin_y_1x=-1,sensor_origin_x_1x=-1;
+    int active_area_top=0,active_area_left=0;
+    int cfa_shift_y=0,cfa_shift_x=0;
+    int anchor_input_index=0;
+    std::string anchor_source_file;
+    std::vector<float> exposure_ratios;
+    int sample_format=1;
+    float nominal_white_level=1.0f;
+    std::string saturation_status="bounded_sensor_integer";
+    bool bayer_g2_sealed=false;
+    bool passband_locked_2x=false;
+    bool periodic_ambiguous=false;
+    bool motion_rescued=false;
+    size_t unique_companion_count=0;
 };
 struct DatasetReport {size_t accepted=0,rejected=0;std::string status="no_eligible_tiles",manifest_path;};
 inline DatasetReport export_dataset(const std::string& directory,const DatasetInput& in,const DatasetOptions& opt={}){
@@ -1792,84 +1989,266 @@ inline DatasetReport export_dataset(const std::string& directory,const DatasetIn
        !std::isfinite(opt.motion_threshold)||opt.motion_threshold<0)
         throw std::invalid_argument("dataset thresholds");
     size_t full=size_t(in.H1)*in.W1,half=size_t(in.H1/2)*(in.W1/2);
-    bool target_ok=in.target_rgb.empty()?bool(in.target_sample):in.target_rgb.size()==full*12;
-    bool sigma_ok=in.sigma.empty()?bool(in.sigma_sample):in.sigma.size()==full*4;
-    if(in.noisy_raw.size()!=full||!target_ok||!sigma_ok||
+    const bool has_v3=bool(in.v3_tile_provider)&&in.target_rgb.empty()&&in.sigma.empty()&&!in.target_sample&&!in.sigma_sample;
+    bool raw_ok=in.noisy_raw.empty()?bool(in.raw_sample):in.noisy_raw.size()==full;
+    bool target_ok=has_v3||(in.target_rgb.empty()?bool(in.target_sample):in.target_rgb.size()==full*12);
+    bool sigma_ok=has_v3||(in.sigma.empty()?bool(in.sigma_sample):in.sigma.size()==full*4);
+    if(!raw_ok||!target_ok||!sigma_ok||
        in.phase_half.size()!=half||in.motion_half.size()!=half)throw std::invalid_argument("dataset plane size");
     for(int i=0;i<36;++i)if(in.cfa6x6[i]>2)throw std::invalid_argument("dataset CFA");
-    std::filesystem::create_directories(heraw_fs::from_utf8(directory));
+    const auto dir_p=heraw_fs::from_utf8(directory);
+    std::filesystem::create_directories(dir_p);
+    const auto dir_own=detail::prepare_dataset_dir_ownership(dir_p);
+    std::vector<std::string> owned_files;
     auto path=[&](std::string_view s){return heraw_fs::join_utf8(directory, s);};
+    auto reg_file=[&](const std::string& fn){
+        detail::ensure_writable_dataset_target(dir_p,dir_own,fn);
+        owned_files.push_back(fn);
+        return path(fn);
+    };
     report.manifest_path=path("dataset_manifest.json");
+    std::vector<std::string> emitted_fmts;
+    if(opt.npz)emitted_fmts.push_back("npz");
+    if(opt.npy)emitted_fmts.push_back("npy");
+    if(opt.tiff)emitted_fmts.push_back("tiff");
+    if(opt.png)emitted_fmts.push_back("png");
+    const int eff_sensor_y0_1x = (opt.sensor_origin_y_1x >= 0) ? opt.sensor_origin_y_1x : opt.active_crop_origin_y_1x;
+    const int eff_sensor_x0_1x = (opt.sensor_origin_x_1x >= 0) ? opt.sensor_origin_x_1x : opt.active_crop_origin_x_1x;
     std::ostringstream manifest;manifest.imbue(std::locale::classic());
-    manifest<<"{\"schema\":\"org.nijin.paired_raw.v1\",\"version\":\"" NIJIN_VERSION "\",\"domain\":\"unWB_camera_linear\","
+    manifest<<"{\"schema\":\"org.nijin.paired_raw.v3\",\"version\":\"" NIJIN_VERSION "\",\"domain\":\"unWB_camera_linear\","
       "\"target_domain\":\"unWB_camera_linear\","
+      "\"dataset_mode\":\"2x-rgb\","
       "\"raw_dtype\":\"float32\",\"target_dtype\":\"float32\",\"target_scale\":2,"
-      "\"sigma_unit\":\"absolute_linear_standard_deviation\","
-      "\"array_keys\":{\"raw\":\"raw1x\",\"target\":\"gt2x\",\"sigma\":\"sigma2x\"},"
+      "\"target_grid\":\"native_point_subgrid_0.5r2_0.5c2\","
+      "\"sigma_unit\":\"absolute_linear_standard_deviation\",";
+    if(opt.bayer_g2_sealed)manifest<<"\"registration_geometry_source\":\"frozen_lowpass_G2_only\",";
+    if(opt.passband_locked_2x||has_v3)manifest<<"\"passband_locked_2x\":true,";
+    if(has_v3){
+        manifest<<"\"array_keys\":{\"raw\":\"raw1x\",\"target\":\"gt2x\",\"sigma\":\"sigma2x\","
+          "\"anchor_valid\":\"anchor_uncensored_1x\",\"clean_raw\":\"clean_raw1x\","
+          "\"target_baseband\":\"target_baseband\",\"valid\":\"valid_rgb\","
+          "\"n_eff\":\"n_eff_rgb\",\"n_eff_min_fold\":\"n_eff_min_fold_rgb\","
+          "\"double_fold_support\":\"double_fold_support\",\"fold_diff\":\"fold_diff_rgb\","
+          "\"local_motion_weight\":\"local_motion_weight_rgb\","
+          "\"superband_obs_weight\":\"superband_obs_weight_rgb\","
+          "\"fold_diff_outer\":\"fold_diff_outer_rgb\","
+          "\"fold_alias_diff\":\"fold_alias_diff_rgb\","
+          "\"superband_loss_mask\":\"superband_loss_mask\"},";
+    }else{
+        manifest<<"\"array_keys\":{\"raw\":\"raw1x\",\"target\":\"gt2x\",\"sigma\":\"sigma2x\"},";
+    }
+    manifest<<"\"emitted_formats\":[";
+    for(size_t fi=0;fi<emitted_fmts.size();++fi)manifest<<(fi?",":"")<<"\""<<emitted_fmts[fi]<<"\"";
+    manifest<<"],\"encoding_by_format\":{\"npz\":\"float32_linear_unclipped\",\"npy\":\"float32_linear_unclipped\","
+      "\"tiff\":\"uint16_linear_clamped_0_1\",\"png\":\"uint16_linear_clamped_0_1\"},"
       "\"preview_encoding\":\"uint16_linear_clamped_0_1\",\"phase_threshold\":"<<detail::number(opt.min_conf)
       <<",\"phase_gate\":\"tile_mean_greater_equal\",\"motion_threshold\":"<<detail::number(opt.motion_threshold)
       <<",\"motion_gate\":\""<<(opt.motion_threshold==0?"tile_max_less_equal":"tile_max_less")
       <<"\",\"tile_size_unit\":\"raw_pixels\","
       "\"camera\":\""<<detail::escape(in.camera)<<"\",\"target_provenance\":\""<<detail::escape(in.target_provenance)
-      <<"\",\"reference_excluded\":"<<(in.reference_excluded_from_target?"true":"false")<<",\"tiles\":[";
+      <<"\",\"reference_excluded\":"<<(in.reference_excluded_from_target?"true":"false")
+      <<",\"anchor_input_index\":"<<opt.anchor_input_index
+      <<",\"anchor_source_file\":\""<<detail::escape(opt.anchor_source_file)<<"\""
+      <<",\"exposure_ratios\":[";
+    for(size_t ei=0;ei<opt.exposure_ratios.size();++ei)manifest<<(ei?",":"")<<detail::number(opt.exposure_ratios[ei]);
+    manifest<<"],\"carrier_contract\":{\"sample_format\":"<<opt.sample_format
+      <<",\"nominal_white_level\":"<<detail::number(opt.nominal_white_level)
+      <<",\"saturation_status\":\""<<detail::escape(opt.saturation_status)<<"\"}"
+      <<",\"active_area_origin_yx\":["<<opt.active_area_top<<","<<opt.active_area_left<<"]"
+      <<",\"active_crop_origin_yx\":["<<opt.active_crop_origin_y_1x<<","<<opt.active_crop_origin_x_1x<<"]"
+      <<",\"sensor_canonical_origin_yx\":["<<eff_sensor_y0_1x<<","<<eff_sensor_x0_1x<<"]"
+      <<",\"coordinate_transform\":{\"canonical_cfa_origin_yx\":["<<eff_sensor_y0_1x<<","<<eff_sensor_x0_1x
+      <<"],\"sensor_canonical_origin_yx\":["<<eff_sensor_y0_1x<<","<<eff_sensor_x0_1x
+      <<"],\"active_crop_origin_yx\":["<<opt.active_crop_origin_y_1x<<","<<opt.active_crop_origin_x_1x
+      <<"],\"crop_box_origin_yx\":["<<opt.active_crop_origin_y_1x<<","<<opt.active_crop_origin_x_1x
+      <<"],\"active_area_origin_yx\":["<<opt.active_area_top<<","<<opt.active_area_left
+      <<"],\"canonical_shift_from_active_yx\":["<<opt.cfa_shift_y<<","<<opt.cfa_shift_x<<"]}";
+    size_t rej_motion=0,rej_phase=0,rej_periodic_or_twofold=0,rej_nonfinite=0;
+    std::ostringstream tiles_json;tiles_json.imbue(std::locale::classic());
     int t=opt.tile_size,ww=in.W1*2;
+    const int ry0 = std::clamp(opt.roi_y0, 0, in.H1);
+    const int rx0 = std::clamp(opt.roi_x0, 0, in.W1);
+    const int ry1 = (opt.roi_h > 0) ? std::min(in.H1, ry0 + opt.roi_h) : in.H1;
+    const int rx1 = (opt.roi_w > 0) ? std::min(in.W1, rx0 + opt.roi_w) : in.W1;
+    auto chan_med=[](const std::vector<float>& arr,int h,int w,int ch)->double{
+        if(arr.empty())return 0.0;
+        std::vector<float> tmp;tmp.reserve(size_t(h)*w);
+        for(size_t i=0;i<size_t(h)*w;++i)tmp.push_back(arr[i*3+size_t(ch)]);
+        const size_t m=tmp.size()/2;
+        std::nth_element(tmp.begin(),tmp.begin()+std::ptrdiff_t(m),tmp.end());
+        return double(tmp[m]);
+    };
+    auto chan_mean=[](const std::vector<float>& arr,int h,int w,int ch)->double{
+        if(arr.empty())return 0.0;
+        double s=0.0;
+        const size_t np=size_t(h)*w;
+        for(size_t i=0;i<np;++i)s+=double(arr[i*3+size_t(ch)]);
+        return np?s/double(np):0.0;
+    };
     if(in.target_linear_unbiased&&in.reference_excluded_from_target){
-      for(int y=0;y+t<=in.H1;y+=t)for(int x=0;x+t<=in.W1;x+=t){
+      for(int y=ry0;y+t<=ry1;y+=t)for(int x=rx0;x+t<=rx1;x+=t){
         if(report.accepted>=opt.max_tiles)continue;
         bool valid=true;
-        double phase_sum=0,max_motion=0;
-        size_t phase_samples=0;
+        double phase_sum=0,max_motion=0,max_motion_all=0;
+        size_t phase_samples=0,mot_in_samples=0;
+        const int Hh_full=in.H1/2,Wh_full=in.W1/2;
+        const int b_rim=(has_v3&&std::min(Hh_full,Wh_full)>=48)?std::min(5,std::min(Hh_full,Wh_full)/16):0;
         for(int yy=y/2;yy<(y+t)/2&&valid;++yy)for(int xx=x/2;xx<(x+t)/2;++xx){
-            size_t i=size_t(yy)*(in.W1/2)+xx;
+            size_t i=size_t(yy)*Wh_full+xx;
             double phase=in.phase_half[i],motion=in.motion_half[i];
             if(!std::isfinite(phase)||!std::isfinite(motion)||phase<0||phase>1||motion<0){valid=false;break;}
-            phase_sum+=phase;++phase_samples;max_motion=std::max(max_motion,motion);
+            phase_sum+=phase;++phase_samples;max_motion_all=std::max(max_motion_all,motion);
+            if(yy>=b_rim&&yy<Hh_full-b_rim&&xx>=b_rim&&xx<Wh_full-b_rim){max_motion=std::max(max_motion,motion);++mot_in_samples;}
         }
-        double mean_phase=phase_samples?phase_sum/phase_samples:0;
-        valid=valid&&phase_samples>0&&mean_phase>=opt.min_conf&&
-              (opt.motion_threshold==0?max_motion<=0:max_motion<opt.motion_threshold);
-        if(!valid){++report.rejected;continue;}
+        if(!mot_in_samples)max_motion=max_motion_all;
+        if(!valid||phase_samples==0){++rej_nonfinite;++report.rejected;continue;}
+        double mean_phase=phase_sum/phase_samples;
+        const bool mot_ok=(opt.motion_threshold==0?max_motion<=0:max_motion<opt.motion_threshold);
+        const bool phase_ok=(mean_phase>=opt.min_conf);
+        if(!has_v3){
+            if(!phase_ok){++rej_phase;++report.rejected;continue;}
+            if(!mot_ok){++rej_motion;++report.rejected;continue;}
+        }else{
+            const bool can_v3_rescue=(opt.motion_threshold>0.0f&&!opt.periodic_ambiguous&&opt.unique_companion_count>=4);
+            if(opt.motion_threshold==0&&max_motion>0){++rej_motion;++report.rejected;continue;}
+            if(opt.periodic_ambiguous&&opt.min_conf>0.0f){++rej_periodic_or_twofold;++report.rejected;continue;}
+            if(!opt.motion_rescued&&!can_v3_rescue&&!phase_ok){++rej_phase;++report.rejected;continue;}
+            if(!opt.motion_rescued&&!can_v3_rescue&&!mot_ok){++rej_motion;++report.rejected;continue;}
+        }
         std::vector<float> raw,target,sd;
-        raw.reserve(size_t(t)*t);target.reserve(size_t(t)*t*12);sd.reserve(size_t(t)*t*4);
-        for(int yy=y;yy<y+t;++yy)for(int xx=x;xx<x+t;++xx)raw.push_back(in.noisy_raw[size_t(yy)*in.W1+xx]);
-        for(int yy=y*2;yy<(y+t)*2;++yy)for(int xx=x*2;xx<(x+t)*2;++xx){
-            size_t i=size_t(yy)*ww+xx;
-            sd.push_back(in.sigma.empty()?in.sigma_sample(yy,xx):in.sigma[i]);
-            for(int k=0;k<3;++k)
-                target.push_back(in.target_rgb.empty()?in.target_sample(yy,xx,k):in.target_rgb[i*3+k]);
+        DatasetTileV3Data v3;
+        std::array<double,3> df_inner_frac{0.0,0.0,0.0};
+        raw.reserve(size_t(t)*t);
+        for(int yy=y;yy<y+t;++yy)for(int xx=x;xx<x+t;++xx)
+            raw.push_back(in.noisy_raw.empty()?in.raw_sample(yy,xx):in.noisy_raw[size_t(yy)*in.W1+xx]);
+        if(has_v3){
+            if(!in.v3_tile_provider(y,x,t,v3)){++rej_nonfinite;++report.rejected;continue;}
+            target=v3.target_2x;
+            sd=v3.sigma_2x;
+            const int b_in=std::min(4,t/8);
+            const size_t in_cnt=size_t(std::max(1,t-2*b_in))*size_t(std::max(1,t-2*b_in));
+            if(v3.double_fold_support.size()==size_t(t)*t*3){
+                for(int r=b_in;r<t-b_in;++r){
+                    for(int c=b_in;c<t-b_in;++c){
+                        const size_t o=(size_t(r)*t+size_t(c))*3;
+                        for(int ch=0;ch<3;++ch)df_inner_frac[size_t(ch)]+=double(v3.double_fold_support[o+size_t(ch)]!=0u);
+                    }
+                }
+                for(int ch=0;ch<3;++ch)df_inner_frac[size_t(ch)]/=double(in_cnt);
+            }
+            const double min_df=std::min({df_inner_frac[0],df_inner_frac[1],df_inner_frac[2]});
+            if(opt.min_conf>0.0f&&opt.unique_companion_count>=4){
+                if((opt.motion_rescued||!mot_ok||!phase_ok)&&min_df<double(opt.min_conf)){
+                    if(!phase_ok&&!opt.motion_rescued&&mot_ok)++rej_phase;
+                    else ++rej_periodic_or_twofold;
+                    ++report.rejected;continue;
+                }
+                if(min_df<=0.0){
+                    ++rej_periodic_or_twofold;++report.rejected;continue;
+                }
+            }else if(!mot_ok||!phase_ok){
+                if(!phase_ok)++rej_phase;else ++rej_motion;
+                ++report.rejected;continue;
+            }
+        }else{
+            target.reserve(size_t(t)*t*12);sd.reserve(size_t(t)*t*4);
+            for(int yy=y*2;yy<(y+t)*2;++yy)for(int xx=x*2;xx<(x+t)*2;++xx){
+                size_t i=size_t(yy)*ww+xx;
+                sd.push_back(in.sigma.empty()?in.sigma_sample(yy,xx):in.sigma[i]);
+                for(int k=0;k<3;++k)
+                    target.push_back(in.target_rgb.empty()?in.target_sample(yy,xx,k):in.target_rgb[i*3+k]);
+            }
         }
         for(float v:raw)valid=valid&&std::isfinite(v);
         for(float v:target)valid=valid&&std::isfinite(v);
         for(float v:sd)valid=valid&&std::isfinite(v)&&v>=0;
-        if(!valid){++report.rejected;continue;}
+        if(!valid){++rej_nonfinite;++report.rejected;continue;}
         std::string stem="tile_"+std::to_string(report.accepted);
-        auto rn=detail::npy(raw,{size_t(t),size_t(t)}),tn=detail::npy(target,{size_t(t*2),size_t(t*2),3}),
-             sn=detail::npy(sd,{size_t(t*2),size_t(t*2)});
-        detail::save(path(stem+".npz"),detail::npz({{"raw1x.npy",rn},{"gt2x.npy",tn},{"sigma2x.npy",sn}}));
-        if(opt.npy){detail::save(path(stem+"_raw.npy"),rn);detail::save(path(stem+"_target.npy"),tn);detail::save(path(stem+"_sigma.npy"),sn);}
+        std::vector<std::pair<std::string,std::string>> tfiles;
+        if(opt.npz||opt.npy){
+            auto rn=detail::npy(raw,{size_t(t),size_t(t)}),tn=detail::npy(target,{size_t(t*2),size_t(t*2),3}),
+                 sn=detail::npy(sd,{size_t(t*2),size_t(t*2)});
+            if(opt.npz){
+                if(has_v3){
+                    detail::save(reg_file(stem+".npz"),detail::npz({
+                        {"raw1x.npy",rn},
+                        {"gt2x.npy",tn},
+                        {"sigma2x.npy",sn},
+                        {"anchor_uncensored_1x.npy",detail::npy_u8(v3.anchor_uncensored_1x,{size_t(t),size_t(t)})},
+                        {"clean_raw1x.npy",detail::npy(v3.clean_raw1x,{size_t(t),size_t(t)})},
+                        {"target_baseband.npy",detail::npy(v3.target_baseband,{size_t(t*2),size_t(t*2),3})},
+                        {"valid_rgb.npy",detail::npy_u8(v3.valid_rgb,{size_t(t*2),size_t(t*2),3})},
+                        {"n_eff_rgb.npy",detail::npy(v3.n_eff_rgb,{size_t(t),size_t(t),3})},
+                        {"n_eff_min_fold_rgb.npy",detail::npy(v3.n_eff_min_fold_rgb,{size_t(t),size_t(t),3})},
+                        {"double_fold_support.npy",detail::npy_u8(v3.double_fold_support,{size_t(t),size_t(t),3})},
+                        {"fold_diff_rgb.npy",detail::npy(v3.fold_diff_rgb,{size_t(t),size_t(t),3})},
+                        {"local_motion_weight_rgb.npy",detail::npy(v3.local_motion_weight_rgb,{size_t(t),size_t(t),3})},
+                        {"superband_obs_weight_rgb.npy",detail::npy(v3.superband_obs_weight_rgb,{size_t(t*2),size_t(t*2),3})},
+                        {"fold_diff_outer_rgb.npy",detail::npy(v3.fold_diff_outer_rgb,{size_t(t*2),size_t(t*2),3})},
+                        {"fold_alias_diff_rgb.npy",detail::npy(v3.fold_alias_diff_rgb,{size_t(t*2),size_t(t*2),3})},
+                        {"superband_loss_mask.npy",detail::npy_u8(v3.superband_loss_mask,{size_t(t*2),size_t(t*2),3})},
+                    }));
+                }else{
+                    detail::save(reg_file(stem+".npz"),detail::npz({{"raw1x.npy",rn},{"gt2x.npy",tn},{"sigma2x.npy",sn}}));
+                }
+                tfiles.emplace_back("npz",stem+".npz");
+            }
+            if(opt.npy){
+                detail::save(reg_file(stem+"_raw.npy"),rn);tfiles.emplace_back("raw_npy",stem+"_raw.npy");
+                detail::save(reg_file(stem+"_target.npy"),tn);tfiles.emplace_back("target_npy",stem+"_target.npy");
+                detail::save(reg_file(stem+"_sigma.npy"),sn);tfiles.emplace_back("sigma_npy",stem+"_sigma.npy");
+            }
+        }
         if(opt.tiff){
-            detail::save(path(stem+"_raw.tif"),detail::tiff16(t,t,1,raw));
-            detail::save(path(stem+"_target.tif"),detail::tiff16(t*2,t*2,3,target));
-            detail::save(path(stem+"_sigma.tif"),detail::tiff16(t*2,t*2,1,sd));
+            detail::save(reg_file(stem+"_raw.tif"),detail::tiff16(t,t,1,raw));tfiles.emplace_back("raw_tiff",stem+"_raw.tif");
+            detail::save(reg_file(stem+"_target.tif"),detail::tiff16(t*2,t*2,3,target));tfiles.emplace_back("target_tiff",stem+"_target.tif");
+            detail::save(reg_file(stem+"_sigma.tif"),detail::tiff16(t*2,t*2,1,sd));tfiles.emplace_back("sigma_tiff",stem+"_sigma.tif");
         }
         if(opt.png){
-            auto png=[&](const std::vector<float>&v,int size,int channels,const std::string& suffix){
+            auto png=[&](const std::vector<float>&v,int size,int channels,const std::string& suffix,const char* role){
                 std::vector<uint8_t>b;b.reserve(v.size()*2);
                 for(float f:v){uint16_t u=uint16_t(std::lround(std::clamp(double(f),0.0,1.0)*65535));b.push_back(uint8_t(u>>8));b.push_back(uint8_t(u));}
-                detail::save(path(stem+suffix),detail::png(size,size,channels,16,b));
+                const std::string fn=stem+suffix;
+                detail::save(reg_file(fn),detail::png(size,size,channels,16,b));
+                tfiles.emplace_back(role,fn);
             };
-            png(raw,t,1,"_raw.png");png(target,t*2,3,"_target.png");png(sd,t*2,1,"_sigma.png");
+            png(raw,t,1,"_raw.png","raw_png");png(target,t*2,3,"_target.png","target_png");png(sd,t*2,1,"_sigma.png","sigma_png");
         }
-        manifest<<(report.accepted?",":"")<<"{\"id\":\""<<stem<<"\",\"x\":"<<x<<",\"y\":"<<y<<",\"raw_size\":"<<t
-          <<",\"target_size\":"<<t*2<<",\"phase_mean\":"<<detail::number(mean_phase)<<",\"motion_max\":"<<detail::number(max_motion)
-          <<",\"archive\":\""<<stem<<".npz\",\"cfa6x6\":[";
-        for(int cy=0;cy<6;++cy)for(int cx=0;cx<6;++cx)manifest<<((cy||cx)?",":"")<<int(in.cfa6x6[((cy+y)%6)*6+(cx+x)%6]);
-        manifest<<"]}";++report.accepted;
+        tiles_json<<(report.accepted?",":"")<<"{\"id\":\""<<stem<<"\",\"x\":"<<(x-rx0)<<",\"y\":"<<(y-ry0)
+          <<",\"sensor_x\":"<<(eff_sensor_x0_1x+(x-rx0))<<",\"sensor_y\":"<<(eff_sensor_y0_1x+(y-ry0))
+          <<",\"raw_size\":"<<t
+          <<",\"target_size\":"<<t*2<<",\"phase_mean\":"<<detail::number(mean_phase)<<",\"motion_max\":"<<detail::number(max_motion);
+        if(has_v3){
+            tiles_json<<",\"double_fold_inner_fraction_rgb\":["<<detail::number(df_inner_frac[0])<<","<<detail::number(df_inner_frac[1])<<","<<detail::number(df_inner_frac[2])<<"]"
+              <<",\"n_eff_min_fold_median_rgb\":["<<detail::number(chan_med(v3.n_eff_min_fold_rgb,t,t,0))<<","<<detail::number(chan_med(v3.n_eff_min_fold_rgb,t,t,1))<<","<<detail::number(chan_med(v3.n_eff_min_fold_rgb,t,t,2))<<"]"
+              <<",\"fold_diff_median_rgb\":["<<detail::number(chan_med(v3.fold_diff_rgb,t,t,0))<<","<<detail::number(chan_med(v3.fold_diff_rgb,t,t,1))<<","<<detail::number(chan_med(v3.fold_diff_rgb,t,t,2))<<"]"
+              <<",\"local_motion_fraction_mean_rgb\":["<<detail::number(chan_mean(v3.local_motion_weight_rgb,t,t,0))<<","<<detail::number(chan_mean(v3.local_motion_weight_rgb,t,t,1))<<","<<detail::number(chan_mean(v3.local_motion_weight_rgb,t,t,2))<<"]"
+              <<",\"superband_obs_weight_mean_rgb\":["<<detail::number(chan_mean(v3.superband_obs_weight_rgb,t*2,t*2,0))<<","<<detail::number(chan_mean(v3.superband_obs_weight_rgb,t*2,t*2,1))<<","<<detail::number(chan_mean(v3.superband_obs_weight_rgb,t*2,t*2,2))<<"]"
+              <<",\"fold_diff_outer_median_rgb\":["<<detail::number(chan_med(v3.fold_diff_outer_rgb,t*2,t*2,0))<<","<<detail::number(chan_med(v3.fold_diff_outer_rgb,t*2,t*2,1))<<","<<detail::number(chan_med(v3.fold_diff_outer_rgb,t*2,t*2,2))<<"]"
+              <<",\"lowband_leak_rms\":"<<detail::number(v3.lowband_leak_rms);
+        }
+        tiles_json<<",\"archive\":";
+        if(opt.npz)tiles_json<<"\""<<stem<<".npz\"";else tiles_json<<"null";
+        tiles_json<<",\"files\":{";
+        for(size_t fi=0;fi<tfiles.size();++fi)
+            tiles_json<<(fi?",":"")<<"\""<<tfiles[fi].first<<"\":\""<<detail::escape(tfiles[fi].second)<<"\"";
+        tiles_json<<"},\"cfa6x6\":[";
+        for(int cy=0;cy<6;++cy)for(int cx=0;cx<6;++cx)tiles_json<<((cy||cx)?",":"")<<int(in.cfa6x6[((cy+y)%6)*6+(cx+x)%6]);
+        tiles_json<<"]}";++report.accepted;
       }
     }else report.status="requires_linear_independent_target";
     if(report.accepted)report.status="exported";
+    manifest<<",\"rejected_by_reason\":{\"motion\":"<<rej_motion
+      <<",\"phase_coverage\":"<<rej_phase
+      <<",\"periodic_or_twofold_support\":"<<rej_periodic_or_twofold
+      <<",\"nonfinite\":"<<rej_nonfinite<<"}"
+      <<",\"tiles\":["<<tiles_json.str()
+      <<"],\"owned_files\":[";
+    for(size_t oi=0;oi<owned_files.size();++oi)manifest<<(oi?",":"")<<"\""<<detail::escape(owned_files[oi])<<"\"";
     manifest<<"],\"accepted\":"<<report.accepted<<",\"rejected\":"<<report.rejected<<",\"status\":\""<<report.status<<"\"}\n";
-    detail::save(report.manifest_path,manifest.str());return report;
+    detail::save_atomic(report.manifest_path,manifest.str());
+    detail::prune_stale_owned_dataset_files(dir_p,dir_own.prior_owned,owned_files);
+    return report;
 }
 
 } // namespace heraw_optics

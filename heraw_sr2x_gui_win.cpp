@@ -351,7 +351,7 @@ enum CtrlId {
     ID_IDLG_CANCEL,
     ID_IDLG_APPLY,
 
-    // Fix2 Optical Profile, Extended Codecs & Field Encoding Controls (875..885)
+    // Fix2 Optical Profile, Extended Codecs & Field Encoding Controls (875..892)
     ID_CMB_LENS_PROFILE = 875,
     ID_BTN_BROWSE_LENS,
     ID_EDT_JXL_DIST,
@@ -360,7 +360,12 @@ enum CtrlId {
     ID_CMB_FIELD_SCALE,
     ID_CMB_FIELD_FMT,
     ID_CMB_FIELD_PREC,
-    ID_CMB_FIELD_COMP
+    ID_CMB_FIELD_COMP,
+    ID_CMB_DATASET_MODE,
+    ID_CMB_M5B_MODE,
+    ID_QMENU_EXPORT_TOPK,
+    ID_ADD_PICK_FILES,
+    ID_ADD_PICK_FOLDER
 };
 
 constexpr UINT WM_APP_STATUS       = WM_APP + 1;
@@ -371,7 +376,7 @@ constexpr UINT WM_APP_OPTICS_READY = WM_APP + 5;
 
 static const wchar_t* kRegSubKey = L"Software\\NijiN\\nijinLBS";
 
-// Muted Lake / Water / Slate Blue Accents + Pure-White Passive Studio Surfaces
+// Calibrated Studio Accents + Pure-White Passive Surfaces (single primary CTA salience)
 static constexpr COLORREF kColCanvas       = RGB(235, 240, 247);
 static constexpr COLORREF kColCard         = RGB(255, 255, 255);
 static constexpr COLORREF kColCardSub      = RGB(246, 249, 253);
@@ -379,15 +384,17 @@ static constexpr COLORREF kColCardBorder   = RGB(196, 209, 226);
 static constexpr COLORREF kColSubBorder    = RGB(214, 224, 237);
 static constexpr COLORREF kColInputEdge    = RGB(180, 196, 218);
 static constexpr COLORREF kColDisabledFill = RGB(243, 246, 251);
-static constexpr COLORREF kColAccent       = RGB(78, 118, 168);
-static constexpr COLORREF kColAccentDark   = RGB(60, 95, 140);
-static constexpr COLORREF kColAccentSoft   = RGB(226, 236, 248);
+static constexpr COLORREF kColAccent       = RGB(59, 99, 148);
+static constexpr COLORREF kColAccentDark   = RGB(28, 58, 97);
+static constexpr COLORREF kColPrimaryCta   = RGB(43, 91, 148);
+static constexpr COLORREF kColAccentSoft   = RGB(220, 232, 247);
 static constexpr COLORREF kColStopBtn      = RGB(178, 82, 76);
 static constexpr COLORREF kColStopBtnDark  = RGB(148, 62, 57);
 static constexpr COLORREF kColBadgeFill    = RGB(222, 233, 247);
 static constexpr COLORREF kColBadgeEdge    = RGB(174, 194, 220);
-static constexpr COLORREF kColBadgeText    = RGB(58, 92, 136);
-static constexpr COLORREF kColTextMain     = RGB(32, 44, 62);
+static constexpr COLORREF kColBadgeText    = RGB(46, 84, 130);
+static constexpr COLORREF kColTextMain     = RGB(24, 36, 53);
+static constexpr COLORREF kColCaption      = RGB(74, 91, 112);
 static constexpr COLORREF kColTextMuted    = RGB(98, 116, 140);
 static constexpr COLORREF kColWarnAmber    = RGB(186, 108, 28);
 static constexpr COLORREF kColWarnCoral    = RGB(182, 72, 66);
@@ -418,7 +425,7 @@ static const FieldSpec kFieldSpecs[kNumFields] = {
 
 static constexpr int kNumExtFields = 16;
 static const FieldSpec kExtFieldSpecs[kNumExtFields] = {
-    {L"depth_conf",        "t3.efld_dconf",  L"深度置信度 (DepthConf)*",   1, true },
+    {L"depth_confidence",  "t3.efld_dconf",  L"深度置信度 (DepthConf)*",   1, true },
     {L"dff_depth",         "t3.efld_dff",    L"散焦测距 (DfF Depth)*",     1, true },
     {L"normal_x",          "t3.efld_nx",     L"相对法线 X (Normal X)",     1, false},
     {L"normal_y",          "t3.efld_ny",     L"相对法线 Y (Normal Y)",     1, false},
@@ -426,11 +433,11 @@ static const FieldSpec kExtFieldSpecs[kNumExtFields] = {
     {L"roughness",         "t3.efld_rough",  L"O1 微面粗糙度 (Rough)",     1, false},
     {L"veil_transmission", "t3.efld_veil",   L"O1 介质透射 (Veil)",        1, false},
     {L"metalness",         "t3.efld_metal",  L"O1 金属度 (Metalness)",     1, false},
-    {L"ac_fraction",       "t3.efld_ac",     L"O2 交流光占比 (AC)",        2, false},
+    {L"ac_light_fraction", "t3.efld_ac",     L"O2 交流光占比 (AC)",        2, false},
     {L"phosphor_decay",    "t3.efld_phos",   L"O2 荧光余辉 (Phosphor)",    2, false},
     {L"ttc",               "t3.efld_ttc",    L"O3 碰撞时间 (TTC)",         2, false},
     {L"vorticity",         "t3.efld_vort",   L"O3 流体涡度 (Vorticity)",   2, false},
-    {L"strain",            "t3.efld_strain", L"O3 非刚性应变 (Strain)",    2, false},
+    {L"nonrigid_strain",   "t3.efld_strain", L"O3 非刚性应变 (Strain)",    2, false},
     {L"schlieren_opd",     "t3.efld_opd",    L"O4 纹影光程差 (OPD)",       3, false},
     {L"vibration_amp",     "t3.efld_vib",    L"O5 微震幅值 (Vib Amp)",     3, false},
     {L"vital_perfusion",   "t3.efld_vital",  L"O5 灌注脉搏 (Perfusion)",   3, false}
@@ -468,6 +475,7 @@ static const wchar_t* const kExrPartsCodes[3]        = {L"beauty", L"beauty,scat
 static const wchar_t* const kCodecConstraintCodes[3] = {L"off", L"box", L"probit"};
 static const wchar_t* const kSatModelCodes[2]        = {L"hard", L"probit"};
 static const wchar_t* const kHighlightModeCodes[3] = {L"legacy", L"oklab-stage", L"hard-clip"};
+static const wchar_t* const kM5bModeCodes[4]       = {L"auto", L"flux", L"fft", L"off"};
 static const wchar_t* const kStreamingCodes[3]     = {L"auto", L"on", L"off"};
 static const wchar_t* const kShutterModeCodes[4]   = {L"anchor", L"integrate", L"nnls-custom", L"deblur"};
 static const wchar_t* const kIntraDeblurCodes[3]   = {L"auto", L"on", L"off"};
@@ -482,11 +490,12 @@ static const wchar_t* const kSpectralAngleCodes[5] = {L"radial", L"0", L"45", L"
 static const wchar_t* const kDecoderCodes[3]       = {L"auto", L"wvdc", L"libraw"};
 static const wchar_t* const kLuckyCodes[3]         = {L"auto", L"on", L"off"};
 static const wchar_t* const kIbpIterCodes[3]       = {L"0", L"1", L"2"};
-static const wchar_t* const kRefocusModeCodes[4]   = {L"auto", L"photon-bokeh", L"synthetic-aperture", L"shift-deconv"};
+static const wchar_t* const kRefocusModeCodes[4]   = {L"auto", L"bokeh", L"synthetic-aperture", L"shift-deconv"};
 static const wchar_t* const kBokehBladeCodes[7]    = {L"0", L"5", L"6", L"7", L"8", L"9", L"11"};
 static const wchar_t* const kSeeThroughCodes[3]    = {L"auto", L"on", L"off"};
 static const wchar_t* const kDepthGateCodes[3]     = {L"auto", L"relaxed", L"force"};
 static const wchar_t* const kObsGateCodes[3]       = {L"auto", L"relaxed", L"force"};
+static const wchar_t* const kDatasetModeCodes[4]   = {L"auto", L"1x-rgb", L"1x-cfa", L"2x-rgb"};
 
 struct ObsSpecWin {
     const wchar_t* code;
@@ -741,12 +750,12 @@ struct AppState {
     HWND hCmbObsGate = nullptr, hEdtReadoutMs = nullptr, hEdtObsPitch = nullptr, hEdtPlateScale = nullptr;
     HWND hChkWriteObsReport = nullptr, hChkNextShotPlan = nullptr;
     HWND hChkEmitDiffuse = nullptr, hChkEmitLightSplit = nullptr, hChkEvalSelf = nullptr;
-    HWND hChkExportTiles = nullptr, hSegTileSize = nullptr, hSldTileConf = nullptr, hEdtTileConf = nullptr;
+    HWND hChkExportTiles = nullptr, hSegTileSize = nullptr, hCmbDatasetMode = nullptr, hSldTileConf = nullptr, hEdtTileConf = nullptr;
 
     // V3 extra controls
     HWND hCmbMotionProfile = nullptr, hCmbRgb1xTier = nullptr, hCmbExrPrec = nullptr;
     HWND hCmbExrParts = nullptr, hCmbCodecConstraint = nullptr, hCmbSatModel = nullptr;
-    HWND hCmbHighlightMode = nullptr, hCmbStreaming = nullptr, hEdtMemBudget = nullptr;
+    HWND hCmbHighlightMode = nullptr, hCmbM5bMode = nullptr, hCmbStreaming = nullptr, hEdtMemBudget = nullptr;
     HWND hCmbShutterMode = nullptr, hEdtFlowKappa = nullptr, hCmbIntraDeblur = nullptr;
     HWND hCmbDiffusionMode = nullptr, hEdtDiffStrength = nullptr;
     HWND hCmbUcGrade = nullptr, hCmbUcBaffle = nullptr, hCmbUcChroma = nullptr;
@@ -838,6 +847,7 @@ static void trigger_async_plan_scan();
 static void apply_preset_to_controls(int idx);
 static std::wstring selected_rgb_fmt_code();
 static std::wstring selected_rgb_scale_code();
+static int count_checked_observers_win();
 static int min_valid_frames_win();
 static void apply_ui_language_win();
 static void export_session_log_dialog(HWND owner);
@@ -1340,14 +1350,28 @@ static void refresh_perf_header_label() {
     InvalidateRect(g_app.hBtnPerfHeader, nullptr, FALSE);
 }
 
+static std::wstring format_win_cpu_strip_badge() {
+    const auto& p = heraw_cache::host_cache_profile();
+    const bool en = heraw_i18n::I18nManager::instance().is_english();
+    wchar_t buf[96] = {};
+    if (p.is_hybrid) {
+        std::swprintf(buf, 96, en ? L"%dP+%dE (%dT)" : L"%d大+%d小 (%dT)",
+                      p.perf_cores, p.eff_cores, p.logical_threads);
+    } else {
+        std::swprintf(buf, 96, en ? L"%dC/%dT%ls" : L"%d核%dT%ls",
+                      p.physical_cores, p.logical_threads, p.is_3d_vcache ? L" X3D" : L"");
+    }
+    return buf;
+}
+
 static void refresh_engine_status_label() {
     if (!g_app.hLblEngineStatus) return;
-    std::string cpu_s = wide_to_utf8(format_win_cpu_topology_badge());
+    std::string cpu_s = wide_to_utf8(format_win_cpu_strip_badge());
     std::string cli_s = g_app.cli_path.empty() ? heraw_i18n::tr_s("t1.engine_select_cli") : wide_to_utf8(basename_of_w(g_app.cli_path));
-    std::string lr_s  = g_app.libraw_path.empty()
-                      ? heraw_i18n::tr_s("t1.engine_builtin_lr")
-                      : heraw_i18n::trf("t1.engine_ext_lr_fmt", wide_to_utf8(basename_of_w(g_app.libraw_path)).c_str());
-    SetWindowTextW(g_app.hLblEngineStatus, heraw_i18n::trf_w("t1.engine_strip_fmt", cpu_s.c_str(), cli_s.c_str(), lr_s.c_str()).c_str());
+    std::string lr_compact = g_app.libraw_path.empty()
+                           ? std::string()
+                           : (std::string(" · ") + heraw_i18n::trf("t1.engine_ext_lr_fmt", wide_to_utf8(basename_of_w(g_app.libraw_path)).c_str()));
+    SetWindowTextW(g_app.hLblEngineStatus, heraw_i18n::trf_w("t1.engine_strip_fmt", cpu_s.c_str(), cli_s.c_str(), lr_compact.c_str()).c_str());
     refresh_perf_header_label();
 }
 
@@ -1423,23 +1447,51 @@ static void select_cmb_code(HWND hCmb, const wchar_t* const (&codes)[N], const s
 }
 
 static bool has_dxo_input_win() {
+    if (g_app.inputs.empty()) return false;
     for (const auto& rawp : g_app.inputs) {
         std::wstring p = rawp;
         size_t pos = p.rfind(L"#frame=");
         if (pos != std::wstring::npos) p = p.substr(0, pos);
         size_t dot = p.find_last_of(L'.');
-        if (dot == std::wstring::npos) continue;
+        if (dot == std::wstring::npos) return false;
         std::wstring ext = p.substr(dot);
         for (wchar_t& ch : ext) ch = (wchar_t)std::towlower(ch);
-        if (ext == L".dxo" || ext == L".4rw") return true;
+        if (ext != L".dxo" && ext != L".4rw") return false;
     }
-    return false;
+    return true;
 }
 
 static int min_valid_frames_win() {
     bool emit_raw = g_app.hChkRaw ? get_chk(g_app.hChkRaw) : true;
     bool emit_rgb = g_app.hChkRgb ? get_chk(g_app.hChkRgb) : true;
-    if (!emit_raw && emit_rgb && selected_rgb_scale_code() == L"1x") return 3;
+    bool emit_field = g_app.hChkField ? get_chk(g_app.hChkField) : false;
+    std::wstring field_mode = selected_cmb_code(g_app.hCmbFieldMode, kFieldModeCodes, L"split");
+    std::wstring rgb_code = selected_rgb_fmt_code();
+    bool is_tiff16_fmt = (rgb_code == L"tiff-deflate" || rgb_code == L"tiff-lzw" ||
+                          rgb_code == L"tiff-hq" || rgb_code == L"tiff-raw");
+    bool eff_rgb = emit_rgb || (emit_field && field_mode == L"tiff-alpha" && is_tiff16_fmt);
+    bool want_canvas_consumer =
+        (g_app.hChkEvalSelf && get_chk(g_app.hChkEvalSelf)) ||
+        (g_app.hChkBusExport && get_chk(g_app.hChkBusExport)) ||
+        (g_app.hChkExportRefocus && get_chk(g_app.hChkExportRefocus)) ||
+        (g_app.hChkExportParallax && get_chk(g_app.hChkExportParallax));
+    bool emit_tiles = g_app.hChkExportTiles ? get_chk(g_app.hChkExportTiles) : false;
+    std::wstring sc = selected_rgb_scale_code();
+    std::wstring dm = selected_cmb_code(g_app.hCmbDatasetMode, kDatasetModeCodes, L"auto");
+    bool ds_is_1x = (dm == L"1x-rgb" || dm == L"1x-cfa" || (dm == L"auto" && sc == L"1x"));
+    bool has_observers = (count_checked_observers_win() > 0);
+    bool needs_2x = ((emit_raw || eff_rgb || want_canvas_consumer) && sc != L"1x") ||
+                    (emit_tiles && !ds_is_1x);
+    bool any_non_2x = ((emit_raw || eff_rgb || want_canvas_consumer) && sc == L"1x") ||
+                      (emit_tiles && ds_is_1x) ||
+                      emit_field ||
+                      (g_app.hChkTransientTab2 && get_chk(g_app.hChkTransientTab2)) ||
+                      (g_app.hChkEmitDiffuse && get_chk(g_app.hChkEmitDiffuse)) ||
+                      (g_app.hChkEmitLightSplit && get_chk(g_app.hChkEmitLightSplit)) ||
+                      (g_app.hChkWriteObsReport && get_chk(g_app.hChkWriteObsReport)) ||
+                      has_observers ||
+                      (g_app.hChkNextShotPlan && get_chk(g_app.hChkNextShotPlan));
+    if (!needs_2x && any_non_2x) return 3;
     if (selected_cmb_code(g_app.hCmbMotionProfile, kMotionProfileCodes, L"auto") == L"dxo-superraw" || has_dxo_input_win()) return 4;
     return 5;
 }
@@ -2012,6 +2064,7 @@ static void draw_modern_pill_button(const DRAWITEMSTRUCT* dis) {
     bool hovered    = GetPropW(dis->hwndItem, L"NijiHover") != nullptr;
     bool is_portal  = GetPropW(dis->hwndItem, L"NijiPortal") != nullptr;
     bool is_primary = (dis->CtlID == ID_BTN_RUN || dis->CtlID == ID_WDLG_CONFIRM || dis->CtlID == ID_WDLG_CLOSE || dis->CtlID == ID_IDLG_APPLY);
+    bool is_tinted  = (dis->CtlID == ID_BTN_RUN_OPTICS);
     bool is_stop    = (dis->CtlID == ID_BTN_RUN) && g_app.running.load();
 
     wchar_t txt[160] = {0};
@@ -2027,11 +2080,17 @@ static void draw_modern_pill_button(const DRAWITEMSTRUCT* dis) {
             COLORREF bg = pushed ? kColStopBtnDark : (hovered ? RGB(164, 72, 66) : kColStopBtn);
             gdip_round_rect(g, 0.75f, 0.75f, w, h, (float)g_app.S(8), gdip_col(bg), gdip_col(kColStopBtnDark), 1.1f);
         } else if (is_primary) {
-            COLORREF bg = disabled ? RGB(172, 186, 206)
-                        : pushed   ? RGB(52, 84, 126)
-                        : hovered  ? RGB(68, 106, 154) : kColAccent;
-            COLORREF bd = disabled ? RGB(156, 172, 194) : kColAccentDark;
+            COLORREF bg = disabled ? RGB(188, 200, 216)
+                        : pushed   ? RGB(33, 72, 119)
+                        : hovered  ? RGB(52, 102, 162) : kColPrimaryCta;
+            COLORREF bd = disabled ? RGB(170, 184, 204) : kColAccentDark;
             gdip_round_rect(g, 0.75f, 0.75f, w, h, (float)g_app.S(8), gdip_col(bg), gdip_col(bd), 1.1f);
+        } else if (is_tinted) {
+            COLORREF bg = disabled ? RGB(236, 240, 246)
+                        : pushed   ? RGB(204, 220, 241)
+                        : hovered  ? RGB(212, 226, 245) : kColAccentSoft;
+            COLORREF bd = disabled ? RGB(206, 216, 228) : kColAccent;
+            gdip_round_rect(g, 0.75f, 0.75f, w, h, (float)g_app.S(7), gdip_col(bg), gdip_col(bd), disabled ? 1.0f : 1.35f);
         } else if (is_portal) {
             COLORREF bg = pushed ? RGB(204, 219, 240)
                         : hovered ? RGB(214, 227, 245)
@@ -2050,11 +2109,12 @@ static void draw_modern_pill_button(const DRAWITEMSTRUCT* dis) {
 
     SetBkMode(dis->hDC, TRANSPARENT);
     COLORREF tcol = is_primary ? RGB(255, 255, 255)
-                  : disabled ? kColTextMuted
+                  : disabled ? RGB(138, 153, 173)
+                  : is_tinted ? kColAccentDark
                   : is_portal ? (portal_active ? kColAccentDark : kColBadgeText)
                   : kColTextMain;
     SetTextColor(dis->hDC, tcol);
-    HGDIOBJ of = SelectObject(dis->hDC, (is_primary || portal_active) ? g_app.hFontBold : g_app.hFont);
+    HGDIOBJ of = SelectObject(dis->hDC, (is_primary || is_tinted || portal_active) ? g_app.hFontBold : g_app.hFont);
     RECT tr = dis->rcItem;
     DrawTextW(dis->hDC, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dis->hDC, of);
@@ -2089,17 +2149,17 @@ static void paint_seg_pill(HWND hw, HDC hdc, const SegPillData* sd) {
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
         float rad = (float)g_app.S(is_tab ? 10 : 7);
-        COLORREF trayFill = is_tab ? RGB(216, 226, 240) : RGB(232, 238, 248);
-        COLORREF trayEdge = is_tab ? RGB(184, 198, 218) : RGB(192, 205, 224);
+        COLORREF trayFill = is_tab ? RGB(216, 226, 240) : (enabled ? RGB(238, 243, 250) : RGB(237, 241, 246));
+        COLORREF trayEdge = is_tab ? RGB(184, 198, 218) : (enabled ? RGB(206, 217, 232) : RGB(214, 222, 233));
         gdip_round_rect(g, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, rad,
-                        gdip_col(trayFill), gdip_col(trayEdge), 1.1f);
+                        gdip_col(trayFill), gdip_col(trayEdge), 1.0f);
 
         float pad = (float)g_app.S(is_tab ? 3 : 2);
         float innerW = (float)w - 2.0f * pad;
         float segW = innerW / (float)n;
 
         // Subtle dividers between unselected segments
-        Gdiplus::Pen divPen(gdip_col(RGB(196, 209, 226), 170), 1.0f);
+        Gdiplus::Pen divPen(gdip_col(RGB(208, 219, 234), 170), 1.0f);
         for (int i = 1; i < n; ++i) {
             if (i == sd->sel || i - 1 == sd->sel) continue;
             float dx = pad + segW * (float)i;
@@ -2110,11 +2170,12 @@ static void paint_seg_pill(HWND hw, HDC hdc, const SegPillData* sd) {
             !(sd->disabled_mask & (1u << sd->hover))) {
             float hx = pad + segW * (float)sd->hover;
             gdip_round_rect(g, hx + 0.5f, pad + 0.5f, segW - 1.0f, (float)h - 2.0f * pad - 1.0f,
-                            rad - 2.0f, gdip_col(RGB(240, 245, 252)), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                            rad - 2.0f, gdip_col(RGB(244, 248, 253)), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         }
 
         if (sd->sel >= 0 && sd->sel < n) {
             float sx = pad + segW * (float)sd->sel;
+            bool sel_ok = enabled && !(sd->disabled_mask & (1u << sd->sel));
             if (is_tab) {
                 gdip_round_rect(g, sx, pad, segW, (float)h - 2.0f * pad, rad - 2.0f,
                                 gdip_col(RGB(255, 255, 255)), gdip_col(kColAccent), 1.25f);
@@ -2123,10 +2184,10 @@ static void paint_seg_pill(HWND hw, HDC hdc, const SegPillData* sd) {
                                 indW, (float)g_app.S(2), 1.0f,
                                 gdip_col(kColAccent), Gdiplus::Color(0, 0, 0, 0), 0.0f);
             } else {
-                COLORREF selBg = enabled ? kColAccent : RGB(166, 180, 198);
-                COLORREF selBd = enabled ? kColAccentDark : RGB(154, 168, 186);
-                gdip_round_rect(g, sx, pad, segW, (float)h - 2.0f * pad, rad - 1.5f,
-                                gdip_col(selBg), gdip_col(selBd), 1.0f);
+                COLORREF selBg = sel_ok ? kColAccentSoft : RGB(225, 232, 241);
+                COLORREF selBd = sel_ok ? kColAccent     : RGB(198, 210, 225);
+                gdip_round_rect(g, sx + 0.5f, pad + 0.5f, segW - 1.0f, (float)h - 2.0f * pad - 1.0f, rad - 1.8f,
+                                gdip_col(selBg), gdip_col(selBd), sel_ok ? 1.4f : 1.0f);
             }
         }
     }
@@ -2141,16 +2202,15 @@ static void paint_seg_pill(HWND hw, HDC hdc, const SegPillData* sd) {
         bool active = (i == sd->sel);
         bool seg_dis = !enabled || ((sd->disabled_mask & (1u << i)) != 0);
         bool has_dot = (sd->items[(size_t)i].find(L"• ") == 0);
-        HGDIOBJ of = SelectObject(hdc, (active || is_tab) ? (active ? g_app.hFontCardHdr : g_app.hFontBold)
-                                                          : (active ? g_app.hFontBold : g_app.hFont));
-        if (!is_tab) SelectObject(hdc, active ? g_app.hFontBold : g_app.hFont);
+        HGDIOBJ of = SelectObject(hdc, is_tab ? (active ? g_app.hFontCardHdr : g_app.hFontBold)
+                                              : ((active && !seg_dis) ? g_app.hFontBold : g_app.hFont));
 
         if (seg_dis) {
-            SetTextColor(hdc, active ? RGB(255, 255, 255) : kColTextMuted);
+            SetTextColor(hdc, RGB(138, 153, 173));
         } else if (is_tab) {
-            SetTextColor(hdc, active ? kColAccentDark : (has_dot ? kColBadgeText : kColTextMain));
+            SetTextColor(hdc, active ? kColAccentDark : (has_dot ? kColBadgeText : kColCaption));
         } else {
-            SetTextColor(hdc, active ? RGB(255, 255, 255) : kColTextMain);
+            SetTextColor(hdc, active ? kColAccentDark : kColCaption);
         }
         DrawTextW(hdc, sd->items[(size_t)i].c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, of);
@@ -3302,6 +3362,8 @@ static LRESULT CALLBACK NijiBurstQueueWndProc(HWND hw, UINT msg, WPARAM wParam, 
                             ID_QMENU_MERGE, (heraw_i18n::tr_w("qmenu.merge") + L" (Ctrl+M)").c_str());
                 AppendMenuW(hMenu, MF_STRING | ((has_stray_groups_win() && !g_app.running.load()) ? 0 : MF_GRAYED),
                             ID_QMENU_CLEAN_STRAY, heraw_i18n::trf_w("qmenu.clean_fmt", min_req).c_str());
+                AppendMenuW(hMenu, MF_STRING | ((!g_app.groups.empty() && !g_app.running.load()) ? 0 : MF_GRAYED),
+                            ID_QMENU_EXPORT_TOPK, heraw_i18n::tr_w("qmenu.export_topk").c_str());
                 AppendMenuW(hMenu, MF_STRING | ((!sel.empty() && !g_app.running.load()) ? 0 : MF_GRAYED),
                             ID_QMENU_REMOVE, (heraw_i18n::tr_w(sel.size() >= 2 ? "qmenu.remove_multi" : "qmenu.remove_one") + L" (Delete)").c_str());
                 POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -3845,11 +3907,8 @@ static void render_optics_diagnostics_dc(HDC hdc, int w, int h) {
     int gap = g_app.S(14);
     int pw  = (w - gap) / 2;
     int rx0 = pw + gap;
-
-    gdip_round_rect(g, 0.5f, 0.5f, (float)pw - 1.0f, (float)h - 1.0f, (float)g_app.S(9),
-                    gdip_col(kColCardSub), gdip_col(kColSubBorder), 1.1f);
-    gdip_round_rect(g, (float)rx0 + 0.5f, 0.5f, (float)(w - rx0) - 1.0f, (float)h - 1.0f, (float)g_app.S(9),
-                    gdip_col(kColCardSub), gdip_col(kColSubBorder), 1.1f);
+    Gdiplus::Pen vDivPen(gdip_col(kColSubBorder), 1.0f);
+    g.DrawLine(&vDivPen, (float)(pw + gap / 2), (float)g_app.S(8), (float)(pw + gap / 2), (float)(h - g_app.S(8)));
 
     SetBkMode(hdc, TRANSPARENT);
     HGDIOBJ of = SelectObject(hdc, g_app.hFontBold);
@@ -4524,6 +4583,7 @@ static void apply_preset_to_controls(int idx) {
         set_chk_val(g_app.hChkRolloff,      true);
         set_chk_val(g_app.hChkDither,       true);
     }
+    if (g_app.hCmbM5bMode) SendMessageW(g_app.hCmbM5bMode, CB_SETCURSEL, 0, 0);
 }
 
 static void switch_tab(int tab_idx) {
@@ -4726,9 +4786,9 @@ static void relayout_right_dock_r3_context() {
     if (g_app.hCmbExrParts)ShowWindow(g_app.hCmbExrParts,is_exr_fmt ? SW_SHOW : SW_HIDE);
 
     const int recTop = is_exr_fmt ? S(612) : S(584);
-    const int lblTop = recTop + S(24);
+    const int lblTop = recTop + S(26);
     const int lblH   = std::max(S(30), workBot - S(12) - lblTop);
-    MoveWindow(g_app.hLblLiveReceipt, curRxDock + S(22), lblTop, S(292), lblH, TRUE);
+    MoveWindow(g_app.hLblLiveReceipt, curRxDock + S(14), lblTop, S(308), lblH, TRUE);
 }
 
 static void sync_cross_tab_ui() {
@@ -4792,7 +4852,7 @@ static void sync_cross_tab_ui() {
     if (g_app.hChkEdgePolish)  EnableWindow(g_app.hChkEdgePolish,  !bypass_stage5);
 
     std::wstring rgb_code = selected_rgb_fmt_code();
-    if (g_app.hSegRgbScale) EnableWindow(g_app.hSegRgbScale, emit_rgb);
+    if (g_app.hSegRgbScale) EnableWindow(g_app.hSegRgbScale, TRUE);
     EnableWindow(g_app.hCmbRgbFmt,  emit_rgb);
     EnableWindow(g_app.hEdtJxsBpp,  emit_rgb && (rgb_code == L"jxs"));
     if (g_app.hEdtJxlDist) EnableWindow(g_app.hEdtJxlDist, emit_rgb && (rgb_code == L"jxl"));
@@ -4874,8 +4934,9 @@ static void sync_cross_tab_ui() {
     bool emit_diff_on = g_app.hChkEmitDiffuse && get_chk(g_app.hChkEmitDiffuse);
     bool emit_ls_on   = g_app.hChkEmitLightSplit && get_chk(g_app.hChkEmitLightSplit);
     bool eval_self_on = g_app.hChkEvalSelf && get_chk(g_app.hChkEvalSelf);
+    bool tiles_on     = g_app.hChkExportTiles && get_chk(g_app.hChkExportTiles);
     bool is_exr_w = emit_rgb && (rgb_code == L"exr");
-    bool any_out_w = emit_raw || emit_rgb || emit_fld || trans_on || bus_exp_on || obs_write_on || next_plan_on || emit_diff_on || emit_ls_on || eval_self_on;
+    bool any_out_w = emit_raw || emit_rgb || emit_fld || trans_on || par_on || ref_on || tiles_on || bus_exp_on || obs_write_on || next_plan_on || emit_diff_on || emit_ls_on || eval_self_on || (count_checked_observers_win() > 0);
     if (g_app.hCmbExrPrec)         EnableWindow(g_app.hCmbExrPrec,         is_exr_w);
     if (g_app.hCmbExrParts)        EnableWindow(g_app.hCmbExrParts,        is_exr_w);
     if (g_app.hCmbCodecConstraint) EnableWindow(g_app.hCmbCodecConstraint, any_out_w);
@@ -4987,8 +5048,8 @@ static void sync_cross_tab_ui() {
         SetWindowTextW(g_app.hLblFieldsGateNote, gnote.c_str());
     }
 
-    bool tiles_on = get_chk(g_app.hChkExportTiles);
     EnableWindow(g_app.hSegTileSize, tiles_on);
+    if (g_app.hCmbDatasetMode) EnableWindow(g_app.hCmbDatasetMode, tiles_on);
     EnableWindow(g_app.hSldTileConf, tiles_on);
     EnableWindow(g_app.hEdtTileConf, tiles_on);
 
@@ -5078,10 +5139,14 @@ static void sync_cross_tab_ui() {
     if (g_app.hLblLiveReceipt) {
         std::vector<std::wstring> lines;
         if (emit_raw) {
+            std::wstring sc_r = selected_rgb_scale_code();
             int rsel = (int)SendMessageW(g_app.hCmbRawFmt, CB_GETCURSEL, 0, 0);
             wchar_t rlbl[96] = L"DNG";
             if (rsel >= 0) SendMessageW(g_app.hCmbRawFmt, CB_GETLBTEXT, (WPARAM)rsel, reinterpret_cast<LPARAM>(rlbl));
-            lines.push_back(std::wstring(L"• *_nijinLBS.dng (") + rlbl + (relay_on ? L" · Relay)" : L")"));
+            std::wstring r_sfx = (sc_r == L"both") ? L"• *_nijinLBS.dng + *_1x.dng ("
+                               : (sc_r == L"1x")   ? L"• *_nijinLBS_1x.dng (1× · "
+                                                   : L"• *_nijinLBS.dng (2× · ";
+            lines.push_back(r_sfx + rlbl + (relay_on ? L" · Relay)" : L")"));
         }
         if (emit_rgb) {
             std::wstring sc = selected_rgb_scale_code();
@@ -5382,6 +5447,7 @@ static void save_ui_prefs() {
 
     reg_write_str(L"ExportTiles",     bstr(g_app.hChkExportTiles));
     reg_write_str(L"TileSize",        (seg_pill_get_sel(g_app.hSegTileSize) == 1) ? L"512" : L"256");
+    if (g_app.hCmbDatasetMode) reg_write_str(L"DatasetMode", selected_cmb_code(g_app.hCmbDatasetMode, kDatasetModeCodes, L"auto"));
     reg_write_str(L"TileMinConf",     trim_ws(get_wnd_text(g_app.hEdtTileConf)));
 
     reg_write_str(L"Denoise",         trim_ws(get_wnd_text(g_app.hEdtDenoise)));
@@ -5431,6 +5497,7 @@ static void save_ui_prefs() {
     reg_write_str(L"CodecConstraintCode", selected_cmb_code(g_app.hCmbCodecConstraint, kCodecConstraintCodes, L"off"));
     reg_write_str(L"SatModelCode",        selected_cmb_code(g_app.hCmbSatModel,        kSatModelCodes,        L"hard"));
     reg_write_str(L"HighlightModeCode", selected_cmb_code(g_app.hCmbHighlightMode, kHighlightModeCodes, L"legacy"));
+    if (g_app.hCmbM5bMode) reg_write_str(L"M5bModeCode", selected_cmb_code(g_app.hCmbM5bMode, kM5bModeCodes, L"auto"));
     reg_write_str(L"StreamingModeCode", selected_cmb_code(g_app.hCmbStreaming,     kStreamingCodes,     L"auto"));
     reg_write_str(L"MemBudgetGb",       trim_ws(get_wnd_text(g_app.hEdtMemBudget)));
     reg_write_str(L"ShutterModeCode",   selected_cmb_code(g_app.hCmbShutterMode,   kShutterModeCodes,   L"anchor"));
@@ -5618,6 +5685,10 @@ static void load_ui_prefs() {
     set_chk_reg(g_app.hChkExportTiles, L"ExportTiles");
     std::wstring ts = reg_read_str(L"TileSize");
     if (!ts.empty()) seg_pill_set_sel(g_app.hSegTileSize, (ts == L"512") ? 1 : 0);
+    if (g_app.hCmbDatasetMode) {
+        std::wstring dm = reg_read_str(L"DatasetMode");
+        if (!dm.empty()) select_cmb_code(g_app.hCmbDatasetMode, kDatasetModeCodes, dm);
+    }
     set_pair_reg(g_app.hSldTileConf, g_app.hEdtTileConf, L"TileMinConf");
 
     set_pair_reg(g_app.hSldDenoise,  g_app.hEdtDenoise,  L"Denoise");
@@ -5699,6 +5770,7 @@ static void load_ui_prefs() {
     select_cmb_code(g_app.hCmbCodecConstraint, kCodecConstraintCodes, reg_read_str(L"CodecConstraintCode"));
     select_cmb_code(g_app.hCmbSatModel,        kSatModelCodes,        reg_read_str(L"SatModelCode"));
     select_cmb_code(g_app.hCmbHighlightMode, kHighlightModeCodes, reg_read_str(L"HighlightModeCode"));
+    if (g_app.hCmbM5bMode) select_cmb_code(g_app.hCmbM5bMode, kM5bModeCodes, reg_read_str(L"M5bModeCode"));
     select_cmb_code(g_app.hCmbStreaming,     kStreamingCodes,     reg_read_str(L"StreamingModeCode"));
     set_edt_reg(g_app.hEdtMemBudget,     L"MemBudgetGb");
     select_cmb_code(g_app.hCmbShutterMode,   kShutterModeCodes,   reg_read_str(L"ShutterModeCode"));
@@ -6250,6 +6322,12 @@ static void trigger_async_plan_scan() {
         args.push_back(L"--max-frames");
         args.push_back(gsz_str);
     }
+    if (min_req == 3) {
+        args.push_back(L"--rgb-scale");
+        args.push_back(L"1x");
+        args.push_back(L"--raw-scale");
+        args.push_back(L"1x");
+    }
     std::wstring mp = selected_cmb_code(g_app.hCmbMotionProfile, kMotionProfileCodes, L"auto");
     if (mp != L"auto") {
         args.push_back(L"--motion-profile");
@@ -6496,7 +6574,9 @@ static std::string extract_json_subobj_win(const std::string& js, const char* ke
 
 static void parse_metrics_json_into_group_win(const std::string& mjs, BurstGroupItem& grp) {
     std::string verd = extract_json_str(mjs, "verdict");
-    if (!verd.empty()) {
+    std::string mstatus = extract_json_str(mjs, "measurement_status");
+    const bool is_measured_frc = (mstatus.empty() || mstatus == "measured_split_half_frc");
+    if (!verd.empty() && is_measured_frc) {
         grp.has_measured_metrics = true;
         grp.metrics_verdict = verd;
         const std::string schur = extract_json_subobj_win(mjs, "alias_schur");
@@ -6524,6 +6604,8 @@ static void parse_metrics_json_into_group_win(const std::string& mjs, BurstGroup
         grp.metrics_fringe_px = !esfr.empty() && has_json_key(esfr, "residual_fringe_1x_px")
             ? parse_json_double(esfr, "residual_fringe_1x_px", 0.0)
             : parse_json_double(mjs, "chroma_fringe_px", 0.0);
+    } else if (!mstatus.empty() && !is_measured_frc) {
+        grp.has_measured_metrics = false;
     }
 }
 
@@ -6639,6 +6721,10 @@ static void append_v3_win_args(
     if (r1t != L"sinc") { dst_args.push_back(L"--rgb-1x-tier"); dst_args.push_back(r1t); }
     std::wstring hlm = selected_cmb_code(g_app.hCmbHighlightMode, kHighlightModeCodes, L"legacy");
     if (hlm != L"legacy") { dst_args.push_back(L"--highlight-mode"); dst_args.push_back(hlm); }
+    if (g_app.hCmbM5bMode) {
+        std::wstring m5bm = selected_cmb_code(g_app.hCmbM5bMode, kM5bModeCodes, L"auto");
+        if (m5bm != L"auto") { dst_args.push_back(L"--m5b-mode"); dst_args.push_back(m5bm); }
+    }
     std::wstring ccm = selected_cmb_code(g_app.hCmbCodecConstraint, kCodecConstraintCodes, L"off");
     if (ccm != L"off") { dst_args.push_back(L"--codec-constraint"); dst_args.push_back(ccm); }
     std::wstring smm = selected_cmb_code(g_app.hCmbSatModel, kSatModelCodes, L"hard");
@@ -6844,7 +6930,7 @@ static std::vector<std::wstring> build_group_job_args_win(
     }
 
     std::wstring anchor = g_app.motion_mode_idx == 1 ? L"first" : (g_app.motion_mode_idx == 2 ? L"middle" : L"auto");
-    if (group.locked_anchor_1based > 0 && g_app.motion_mode_idx <= 2) {
+    if (group.locked_anchor_1based > 0) {
         anchor = std::to_wstring(group.locked_anchor_1based);
     }
     job.push_back(L"--anchor-frame");
@@ -6924,11 +7010,24 @@ static std::vector<std::wstring> build_group_job_args_win(
     job.push_back(get_chk(g_app.hChkNoToolExif) ? L"on" : L"off");
 
     std::wstring rgb_code = selected_rgb_fmt_code();
+    std::wstring sc_code = selected_rgb_scale_code();
     job.push_back(L"--rgb-format");
     job.push_back(rgb_code);
-    if (want_rgb) {
+    std::wstring field_mode_code = selected_cmb_code(g_app.hCmbFieldMode, kFieldModeCodes, L"split");
+    bool is_tiff16_fmt = (rgb_code == L"tiff-deflate" || rgb_code == L"tiff-lzw" ||
+                          rgb_code == L"tiff-hq" || rgb_code == L"tiff-raw");
+    bool eff_rgb = want_rgb || (want_fld && field_mode_code == L"tiff-alpha" && is_tiff16_fmt);
+    bool want_canvas_consumer =
+        (g_app.hChkEvalSelf && get_chk(g_app.hChkEvalSelf)) ||
+        (g_app.hChkBusExport && get_chk(g_app.hChkBusExport)) ||
+        want_ref || want_par;
+    if (want_raw && sc_code != L"2x") {
+        job.push_back(L"--raw-scale");
+        job.push_back(sc_code);
+    }
+    if (eff_rgb || want_canvas_consumer || sc_code != L"2x") {
         job.push_back(L"--rgb-scale");
-        job.push_back(selected_rgb_scale_code());
+        job.push_back(sc_code);
     }
     if (rgb_code == L"jxs") add_edt_opt(L"--jxs-bpp", g_app.hEdtJxsBpp);
     if (rgb_code == L"jxl") add_edt_opt(L"--jxl-distance", g_app.hEdtJxlDist);
@@ -6997,6 +7096,13 @@ static std::vector<std::wstring> build_group_job_args_win(
         job.push_back(L"--tile-size");
         job.push_back(seg_pill_get_sel(g_app.hSegTileSize) == 1 ? L"512" : L"256");
         add_edt_opt(L"--tile-min-conf", g_app.hEdtTileConf);
+        if (g_app.hCmbDatasetMode) {
+            std::wstring dm = selected_cmb_code(g_app.hCmbDatasetMode, kDatasetModeCodes, L"auto");
+            if (dm != L"auto") {
+                job.push_back(L"--dataset-mode");
+                job.push_back(dm);
+            }
+        }
     }
 
     job.push_back(L"--progress-json");
@@ -7004,7 +7110,7 @@ static std::vector<std::wstring> build_group_job_args_win(
     job.push_back(out_dir);
 
     if (want_raw) job.push_back(L"--emit-raw");
-    if (want_rgb) job.push_back(L"--emit-rgb");
+    if (want_rgb) job.push_back(sc_code == L"1x" ? L"--emit-rgb-1x" : L"--emit-rgb");
 
     append_v3_win_args(job, out_dir, grp_1based, is_multi, &group);
     job.insert(job.end(), group.paths.begin(), group.paths.end());
@@ -7066,7 +7172,7 @@ static void start_synthesis_job() {
         if (!group.checked || group.paths.empty()) continue;
         std::vector<std::wstring> job = build_group_job_args_win(exe, group, out_dir, (int)gi + 1, checked_group_total > 1);
         bool has_output = false;
-        for (const auto* flag : {L"--emit-raw", L"--emit-rgb", L"--emit-field", L"--emit-transient",
+        for (const auto* flag : {L"--emit-raw", L"--emit-rgb", L"--emit-rgb-1x", L"--emit-field", L"--emit-transient",
                                  L"--export-parallax-html", L"--export-refocus", L"--export-dataset-tiles",
                                  L"--bus-export", L"--observer-report", L"--next-shot-plan",
                                  L"--emit-diffuse", L"--emit-light-split", L"--eval-self", L"--observers"}) {
@@ -7438,9 +7544,7 @@ static void paint_studio_canvas(HWND hwnd, HDC hdc) {
         card(rxDock, S(320), rwDock, std::max(S(260), workBot - S(320)));
         hdiv(rxDock + S(14), rxDock + rwDock - S(14), S(416));
         hdiv(rxDock + S(14), rxDock + rwDock - S(14), S(482));
-        gdip_round_rect(g, (float)(rxDock + S(14)), (float)recTop, (float)S(308),
-                        (float)std::max(S(56), workBot - S(8) - recTop),
-                        (float)S(8), gdip_col(kColCardSub), gdip_col(kColSubBorder), 1.0f);
+        hdiv(rxDock + S(14), rxDock + rwDock - S(14), recTop);
 
         // Column 2: Elastic Center 3-Workspace Stage (x = 428 .. rxDock - 14)
         if (g_app.active_tab == 0) {
@@ -7516,10 +7620,10 @@ static void paint_studio_canvas(HWND hwnd, HDC hdc) {
     RECT rTag{pillX, pillY, pillX + pillW, pillY + pillH};
     DrawTextW(hdc, L"nijinLBS", -1, &rTag, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Card R3 Live Receipt Sub-Box Header
+    // Card R3 Live Receipt Divider Header (no box-in-box)
     SelectObject(hdc, g_app.hFontBold);
-    SetTextColor(hdc, kColAccentDark);
-    RECT rRecHdr{rxDock + S(22), recTop + S(4), rxDock + S(314), recTop + S(22)};
+    SetTextColor(hdc, kColBadgeText);
+    RECT rRecHdr{rxDock + S(14), recTop + S(6), rxDock + S(322), recTop + S(24)};
     DrawTextW(hdc, heraw_i18n::tr_w("r3.receipt_hdr").c_str(), -1, &rRecHdr,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -7530,7 +7634,7 @@ static void paint_studio_canvas(HWND hwnd, HDC hdc) {
     RECT rStat{S(320), bottomBarY + S(11), statRight - S(52), bottomBarY + S(31)};
     DrawTextW(hdc, g_app.status_line.c_str(), -1, &rStat, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    SelectObject(hdc, g_app.hFontBold);
+    SelectObject(hdc, g_app.hFontMono ? g_app.hFontMono : g_app.hFontBold);
     SetTextColor(hdc, kColBadgeText);
     wchar_t pbuf[16] = {0};
     std::swprintf(pbuf, 16, L"%d%%", g_app.prog_pct);
@@ -7618,6 +7722,10 @@ static void apply_ui_language_win() {
         heraw_i18n::tr_w("t1.hl_legacy"), heraw_i18n::tr_w("t1.hl_oklab"),
         heraw_i18n::tr_w("t1.hl_clip")
     });
+    if (g_app.hCmbM5bMode) reset_combo_items_keep_sel(g_app.hCmbM5bMode, {
+        heraw_i18n::tr_w("t1.m5b_auto"), heraw_i18n::tr_w("t1.m5b_flux"),
+        heraw_i18n::tr_w("t1.m5b_fft"), heraw_i18n::tr_w("t1.m5b_off")
+    });
     if (g_app.hCmbStreaming) reset_combo_items_keep_sel(g_app.hCmbStreaming, {
         heraw_i18n::tr_w("t1.stream_auto"), heraw_i18n::tr_w("t1.stream_on"),
         heraw_i18n::tr_w("t1.stream_off")
@@ -7702,6 +7810,10 @@ static void apply_ui_language_win() {
     });
     if (g_app.hCmbFieldComp) reset_combo_items_keep_sel(g_app.hCmbFieldComp, {
         heraw_i18n::tr_w("t3.fcp_lossless"), heraw_i18n::tr_w("t3.fcp_vis")
+    });
+    if (g_app.hCmbDatasetMode) reset_combo_items_keep_sel(g_app.hCmbDatasetMode, {
+        heraw_i18n::tr_w("t3.dsm_auto"), heraw_i18n::tr_w("t3.dsm_1x_rgb"),
+        heraw_i18n::tr_w("t3.dsm_1x_cfa"), heraw_i18n::tr_w("t3.dsm_2x_rgb")
     });
     reset_combo_items_keep_sel(g_app.hCmbBackend, {
         heraw_i18n::tr_w("t1.bk_auto"),
@@ -8989,7 +9101,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 return reg_ctrl(hw, tab, cm, RECT{S(x), S(y), S(x + w), S(y + h)}, key);
             };
             auto mk_lbl = [&](int tab, const wchar_t* txt, int x, int y, int w, int h = 20, int id = 0, const char* key = nullptr) {
-                return mk(tab, L"STATIC", txt, SS_LEFT | SS_NOPREFIX, x, y, w, h, id, key);
+                HWND hw = mk(tab, L"STATIC", txt, SS_LEFT | SS_NOPREFIX, x, y, w, h, id, key);
+                if (key) SetPropW(hw, L"NijiCaption", reinterpret_cast<HANDLE>(1));
+                return hw;
             };
             auto mk_hdr = [&](int tab, const wchar_t* txt, int x, int y, int w, int id = 0, const char* key = nullptr) {
                 HWND hw = mk(tab, L"STATIC", txt, SS_LEFT | SS_NOPREFIX, x, y, w, 22, id, key);
@@ -9014,7 +9128,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 return hw;
             };
             auto mk_edt = [&](int tab, const wchar_t* txt, int x, int y, int w, int h, int id, DWORD extra = 0) {
-                return mk(tab, L"EDIT", txt, ES_AUTOHSCROLL | extra, x + 5, y + 3, w - 10, h - 6, id);
+                HWND hw = mk(tab, L"EDIT", txt, ES_AUTOHSCROLL | extra, x + 5, y + 3, w - 10, h - 6, id);
+                if (id != ID_EDT_OUT_DIR && id != ID_EDT_BUS_IN && g_app.hFontMono) {
+                    SendMessageW(hw, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontMono), TRUE);
+                }
+                return hw;
             };
             auto mk_cmb = [&](int tab, int x, int y, int w, int drop_h, int id) {
                 HWND hw = mk(tab, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, x, y, w, drop_h, id);
@@ -9068,14 +9186,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ShowWindow(g_app.hBtnIntakeAction, SW_HIDE);
 
             g_app.hBurstView = CreateWindowExW(0, L"NijiBurstQueue", L"", WS_CHILD | WS_VISIBLE,
-                S(30), S(178), S(372), S(232), hwnd, reinterpret_cast<HMENU>((INT_PTR)ID_VIEW_BURST_QUEUE), hInst, nullptr);
+                S(30), S(178), S(372), S(230), hwnd, reinterpret_cast<HMENU>((INT_PTR)ID_VIEW_BURST_QUEUE), hInst, nullptr);
 
-            g_app.hBtnAddFiles    = mk_btn(-1, L"+文件",      30,  418, 56, 28, ID_BTN_ADD_FILES,    false, "dock.btn_add_files", 0);
-            g_app.hBtnAddFolder   = mk_btn(-1, L"+目录",      90,  418, 56, 28, ID_BTN_ADD_FOLDER,   false, "dock.btn_add_dir",   0);
-            g_app.hBtnMergeGroups = mk_btn(-1, L"合并组",     150, 418, 58, 28, ID_BTN_MERGE_GROUPS, false, "dock.btn_merge",     0);
-            g_app.hBtnCleanStray  = mk_btn(-1, L"清散片",     212, 418, 58, 28, ID_BTN_CLEAN_STRAY,  false, "dock.btn_clean",     0);
-            g_app.hBtnExportTopK  = mk_btn(-1, L"Top-K选片",  274, 418, 74, 28, ID_BTN_EXPORT_TOPK,  false, "dock.btn_topk",      0);
-            g_app.hBtnClear       = mk_btn(-1, L"清空",       352, 418, 50, 28, ID_BTN_CLEAR,        false, "dock.btn_clear",     0);
+            g_app.hBtnAddFiles    = mk_btn(-1, L"+ RAW/目录", 30,  416, 126, 32, ID_BTN_ADD_FILES,    false, "dock.btn_add_files", 0);
+            g_app.hBtnAddFolder   = mk_btn(-99, L"+目录",     0,   0,   56,  28, ID_BTN_ADD_FOLDER,   false, "dock.btn_add_dir",   0);
+            g_app.hBtnMergeGroups = mk_btn(-1, L"合并组",     164, 416, 78,  32, ID_BTN_MERGE_GROUPS, false, "dock.btn_merge",     0);
+            g_app.hBtnCleanStray  = mk_btn(-1, L"清散片",     250, 416, 78,  32, ID_BTN_CLEAN_STRAY,  false, "dock.btn_clean",     0);
+            g_app.hBtnExportTopK  = mk_btn(-99, L"Top-K选片", 0,   0,   74,  28, ID_BTN_EXPORT_TOPK,  false, "dock.btn_topk",      0);
+            g_app.hBtnClear       = mk_btn(-1, L"清空",       336, 416, 66,  32, ID_BTN_CLEAR,        false, "dock.btn_clear",     0);
 
             g_app.hLblFrameHdr    = mk_hdr(-1, L"组内单帧检视", 30, 478, 194, 0, "dock.insp_hdr");
             g_app.hBtnSplitFrames = mk_btn(-1, L"拆为新组", 228, 476, 82, 26, ID_BTN_SPLIT_FRAMES, false, "dock.btn_split",    0);
@@ -9094,10 +9212,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_app.hLblR1GatePar = mk_lbl(-1, L"", 1200, 87, 308, 18);
             SendMessageW(g_app.hLblR1GateSr,  WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontSmall), TRUE);
             SendMessageW(g_app.hLblR1GatePar, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontSmall), TRUE);
-            g_app.hLblEngineStatus = mk(-1, L"STATIC", L"引擎: .\\nijinLBS.exe",
-                SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 1200, 120, 198, 18, ID_LBL_ENGINE_STATUS, nullptr, 2);
+            g_app.hLblEngineStatus = mk(-1, L"STATIC", L"8P+16E · nijinLBS.exe",
+                SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 1200, 120, 224, 18, ID_LBL_ENGINE_STATUS, nullptr, 2);
             SendMessageW(g_app.hLblEngineStatus, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontSmall), TRUE);
-            g_app.hBtnEngineMenu = mk_btn(-1, L"性能与引擎...", 1402, 116, 106, 25, ID_BTN_ENGINE_MENU, false, "t1.engine_btn", 2);
+            g_app.hBtnEngineMenu = mk_btn(-1, L"引擎...", 1430, 116, 78, 25, ID_BTN_ENGINE_MENU, false, "t1.engine_btn", 2);
 
             mk_hdr(-1, L"组专属 NOPB/1 切面总线", 1200, 170, 308, 0, "r2.title");
             g_app.hEdtBusIn     = mk_edt(-1, L"", 1200, 198, 214, 24, ID_EDT_BUS_IN);
@@ -9198,23 +9316,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 {L"自动最锐(AF)", L"首帧", L"中间帧", L"跟随左栏指定帧"},
                 608, 261, 548, 25, ID_SEG_T2_ANCHOR);
 
-            g_app.hRadT2MotClean = mk_rad(0, L"零路人纯净空镜 (Clean Plate)", 444, 290, 250, ID_RAD_T2_MOT_CLEAN, false, true, "t2.clean");
-            mk_lbl(0, L"行人剔除灵敏度", 702, 293, 116, 20, 0, "t2.clean_sens");
+            g_app.hRadT2MotClean = mk_rad(0, L"零路人纯净空镜", 444, 290, 244, ID_RAD_T2_MOT_CLEAN, false, true, "t2.clean");
+            mk_lbl(0, L"行人剔除灵敏度", 702, 293, 114, 20, 0, "t2.clean_sens");
             g_app.hEdtCleanSens = mk_edt(0, L"1.00", 1096, 290, 60, 22, ID_EDT_CLEAN_SENS);
-            g_app.hSldCleanSens = mk_sld(0, 0.3, 2.5, 1.0, 2, g_app.hEdtCleanSens, 822, 290, 266, 22, ID_SLD_CLEAN_SENS);
+            g_app.hSldCleanSens = mk_sld(0, 0.3, 2.5, 1.0, 2, g_app.hEdtCleanSens, 824, 290, 264, 22, ID_SLD_CLEAN_SENS);
 
-            g_app.hRadT2MotVnd = mk_rad(0, L"手持虚拟慢门流水 (Virtual ND)", 444, 318, 250, ID_RAD_T2_MOT_VND, false, true, "t2.vnd");
-            mk_lbl(0, L"流体识别阈值", 702, 321, 116, 20, 0, "t2.vnd_thresh");
+            g_app.hRadT2MotVnd = mk_rad(0, L"手持虚拟慢门流水", 444, 318, 244, ID_RAD_T2_MOT_VND, false, true, "t2.vnd");
+            mk_lbl(0, L"流体识别阈值", 702, 321, 114, 20, 0, "t2.vnd_thresh");
             g_app.hEdtVndThresh = mk_edt(0, L"0.65", 1096, 318, 60, 22, ID_EDT_VND_THRESH);
-            g_app.hSldVndThresh = mk_sld(0, 0.10, 1.00, 0.65, 2, g_app.hEdtVndThresh, 822, 318, 266, 22, ID_SLD_VND_THRESH);
+            g_app.hSldVndThresh = mk_sld(0, 0.10, 1.00, 0.65, 2, g_app.hEdtVndThresh, 824, 318, 264, 22, ID_SLD_VND_THRESH);
 
-            g_app.hRadT2MotStrobe = mk_rad(0, L"运动频闪分身轨迹 (Strobe)", 444, 346, 250, ID_RAD_T2_MOT_STROBE, false, true, "t2.strobe");
-            mk_lbl(0, L"抽帧步长", 702, 349, 76, 20, 0, "t2.strobe_step");
+            g_app.hRadT2MotStrobe = mk_rad(0, L"运动频闪分身轨迹", 444, 346, 244, ID_RAD_T2_MOT_STROBE, false, true, "t2.strobe");
+            mk_lbl(0, L"抽帧步长", 702, 349, 72, 20, 0, "t2.strobe_step");
             g_app.hEdtStrobeStep = mk_edt(0, L"2", 782, 346, 52, 22, ID_EDT_STROBE_STEP, ES_NUMBER);
-            mk_lbl(0, L"轨迹衰减", 848, 349, 76, 20, 0, "t2.win_fade_cap");
+            mk_lbl(0, L"轨迹衰减", 848, 349, 72, 20, 0, "t2.win_fade_cap");
             g_app.hSegStrobeFade = mk_seg(0, {L"等权实影", L"渐隐残影"}, 928, 345, 228, 24, ID_SEG_STROBE_FADE);
 
-            g_app.hRadT2MotFstack = mk_rad(0, L"景深焦点堆叠 (Focus Stack)", 444, 374, 360, ID_RAD_T2_MOT_FSTACK, false, true, "t2.fstack");
+            g_app.hRadT2MotFstack = mk_rad(0, L"景深焦点堆叠", 444, 374, 320, ID_RAD_T2_MOT_FSTACK, false, true, "t2.fstack");
             set_chk_val(g_app.hRadT2MotStd, true);
 
             mk_lbl(0, L"计算快门", 444, 411, 74, 20, 0, "t2.shut_cap");
@@ -9238,7 +9356,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             mk_lbl(0, L"色彩模式", 874, 476, 74, 20, 0, "t2.win_color_cap");
             g_app.hSegTransColor = mk_seg(0, {L"全彩层", L"灰度层"}, 952, 472, 204, 24, ID_SEG_TRANS_COLOR);
 
-            g_app.hChkReflOn   = mk_chk(0, L"镜面碎波光 / 展柜消反光", 444, 500, 288, ID_CHK_REFL_ON, false, kColCard, "t2.refl", 21);
+            g_app.hChkReflOn   = mk_chk(0, L"镜面碎波光 / 展柜消反光", 444, 500, 282, ID_CHK_REFL_ON, false, kColCard, "t2.refl", 21);
             g_app.hSegReflMode = mk_seg(0, {L"原地碎高光压制", L"宽基线双层消反光"}, 740, 499, 260, 24, ID_SEG_REFL_MODE);
             g_app.hLblReflDrift = mk_lbl(0, L"└─ 位移: 待导入", 468, 525, 688, 17, ID_LBL_REFL_DRIFT);
             SendMessageW(g_app.hLblReflDrift, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontSmall), TRUE);
@@ -9290,25 +9408,31 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_app.hChkRolloff      = mk_chk(0, L"高光滚降",       444, 742, 228, ID_CHK_ROLLOFF,       true, kColCard, "t1.rolloff", 21);
             g_app.hChkDither       = mk_chk(0, L"TPDF抖动",       684, 742, 228, ID_CHK_DITHER,        true, kColCard, "t1.dither", 21);
 
-            g_app.hCmbRgb1xTier = mk_cmb(0, 444, 786, 170, 120, ID_CMB_RGB1X_TIER);
+            g_app.hCmbRgb1xTier = mk_cmb(0, 444, 786, 136, 120, ID_CMB_RGB1X_TIER);
             for (const char* k : {"t1.tier_sinc", "t1.tier_fast", "t1.tier_joint"}) {
                 SendMessageW(g_app.hCmbRgb1xTier, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
             }
             SendMessageW(g_app.hCmbRgb1xTier, CB_SETCURSEL, 0, 0);
 
-            g_app.hCmbHighlightMode = mk_cmb(0, 622, 786, 172, 120, ID_CMB_HIGHLIGHT_MODE);
+            g_app.hCmbM5bMode = mk_cmb(0, 588, 786, 138, 140, ID_CMB_M5B_MODE);
+            for (const char* k : {"t1.m5b_auto", "t1.m5b_flux", "t1.m5b_fft", "t1.m5b_off"}) {
+                SendMessageW(g_app.hCmbM5bMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
+            }
+            SendMessageW(g_app.hCmbM5bMode, CB_SETCURSEL, 0, 0);
+
+            g_app.hCmbHighlightMode = mk_cmb(0, 734, 786, 136, 120, ID_CMB_HIGHLIGHT_MODE);
             for (const char* k : {"t1.hl_legacy", "t1.hl_oklab", "t1.hl_clip"}) {
                 SendMessageW(g_app.hCmbHighlightMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
             }
             SendMessageW(g_app.hCmbHighlightMode, CB_SETCURSEL, 0, 0);
 
-            g_app.hCmbCodecConstraint = mk_cmb(0, 802, 786, 172, 140, ID_CMB_CODEC_CONSTRAINT);
+            g_app.hCmbCodecConstraint = mk_cmb(0, 878, 786, 136, 140, ID_CMB_CODEC_CONSTRAINT);
             for (const char* k : {"t1.codec_off", "t1.codec_box", "t1.codec_probit"}) {
                 SendMessageW(g_app.hCmbCodecConstraint, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
             }
             SendMessageW(g_app.hCmbCodecConstraint, CB_SETCURSEL, 0, 0);
 
-            g_app.hCmbSatModel = mk_cmb(0, 982, 786, 174, 120, ID_CMB_SAT_MODEL);
+            g_app.hCmbSatModel = mk_cmb(0, 1022, 786, 134, 120, ID_CMB_SAT_MODEL);
             for (const char* k : {"t1.sat_hard", "t1.sat_probit"}) {
                 SendMessageW(g_app.hCmbSatModel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
             }
@@ -9620,8 +9744,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             SendMessageW(hHdrTiles, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontBold), TRUE);
             g_app.hChkExportTiles = mk_chk(2, L"同步切出配对训练块 (1× 带噪 RAW ↔ 2× 真值 + σ)", 818, 746, 342, ID_CHK_EXPORT_TILES, false, kColCard, "t3.export_tiles", 20);
             SendMessageW(g_app.hChkExportTiles, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontSmall), TRUE);
-            mk_lbl(2, L"切片尺寸", 818, 774, 80, 20, 0, "t3.tile_size");
-            g_app.hSegTileSize = mk_seg(2, {L"256×256", L"512×512"}, 902, 770, 176, 24, ID_SEG_TILE_SIZE);
+            mk_lbl(2, L"切片尺寸", 818, 774, 72, 20, 0, "t3.tile_size");
+            g_app.hSegTileSize = mk_seg(2, {L"256×256", L"512×512"}, 892, 770, 118, 24, ID_SEG_TILE_SIZE);
+            g_app.hCmbDatasetMode = mk_cmb(2, 1014, 770, 146, 220, ID_CMB_DATASET_MODE);
             mk_lbl(2, L"静态相位置信度门槛", 818, 804, 132, 20, 0, "t3.tile_conf");
             g_app.hEdtTileConf = mk_edt(2, L"0.75", 1104, 802, 56, 22, ID_EDT_TILE_CONF);
             g_app.hSldTileConf = mk_sld(2, 0.30, 0.99, 0.75, 2, g_app.hEdtTileConf, 954, 802, 144, 22, ID_SLD_TILE_CONF);
@@ -9774,9 +9899,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 return reinterpret_cast<LRESULT>(g_app.hBrDisabledEdit);
             }
             if (hCtrl == g_app.hLblLiveReceipt) {
-                SetBkColor(hdc, kColCardSub);
+                SetBkColor(hdc, kColCard);
                 SetTextColor(hdc, kColTextMain);
-                return reinterpret_cast<LRESULT>(g_app.hBrCardSub);
+                return reinterpret_cast<LRESULT>(g_app.hBrCard);
             }
             SetBkColor(hdc, kColCard);
             if (hCtrl == g_app.hLblBusPreflight) {
@@ -9793,6 +9918,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                        hCtrl == g_app.hLblOpticsStatus || hCtrl == g_app.hLblBokehHint ||
                        hCtrl == g_app.hLblFieldsGateNote || GetPropW(hCtrl, L"NijiMuted") != nullptr) {
                 SetTextColor(hdc, kColTextMuted);
+            } else if (GetPropW(hCtrl, L"NijiCaption") != nullptr) {
+                SetTextColor(hdc, kColCaption);
             } else {
                 SetTextColor(hdc, kColTextMain);
             }
@@ -10186,6 +10313,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 case ID_CMB_CODEC_CONSTRAINT:
                 case ID_CMB_SAT_MODEL:
                 case ID_CMB_HIGHLIGHT_MODE:
+                case ID_CMB_M5B_MODE:
                 case ID_CMB_STREAMING:
                 case ID_CMB_SHUTTER_MODE:
                 case ID_CMB_INTRA_DEBLUR:
@@ -10204,6 +10332,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 case ID_CMB_BOKEH_BLADES:
                 case ID_CMB_SEE_THROUGH:
                 case ID_CMB_OBS_GATE:
+                case ID_CMB_DATASET_MODE:
                     if (code == CBN_SELCHANGE) {
                         if (id == ID_CMB_BACKEND || id == ID_CMB_CPU_CORES || id == ID_CMB_PRIORITY) {
                             stop_perf_breathing_alert(hwnd);
@@ -10281,9 +10410,33 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     save_ui_prefs();
                     return 0;
 
-                case ID_BTN_ADD_FILES:
+                case ID_BTN_ADD_FILES: {
+                    if (GetKeyState(VK_SHIFT) < 0) {
+                        std::wstring d = pick_folder_dialog(hwnd, heraw_i18n::tr_w("dlg.pick_raw_dir").c_str());
+                        if (!d.empty()) { add_unique_input(d); trigger_async_plan_scan(); }
+                        return 0;
+                    }
+                    HMENU hAdd = CreatePopupMenu();
+                    if (hAdd) {
+                        const bool en = heraw_i18n::I18nManager::instance().is_english();
+                        AppendMenuW(hAdd, MF_STRING, ID_ADD_PICK_FILES,
+                                    en ? L"Select RAW Files..." : L"选择 RAW 文件 (支持多选)...");
+                        AppendMenuW(hAdd, MF_STRING, ID_ADD_PICK_FOLDER,
+                                    en ? L"Select Folder..." : L"选择包含连拍的文件夹...");
+                        AppendMenuW(hAdd, MF_SEPARATOR, 0, nullptr);
+                        AppendMenuW(hAdd, MF_STRING | ((!g_app.inputs.empty() && !g_app.running.load()) ? 0 : MF_GRAYED),
+                                    ID_QMENU_EXPORT_TOPK, heraw_i18n::tr_w("qmenu.export_topk").c_str());
+                        RECT ar{};
+                        GetWindowRect(g_app.hBtnAddFiles, &ar);
+                        TrackPopupMenuEx(hAdd, TPM_LEFTALIGN | TPM_BOTTOMALIGN, ar.left, ar.top - 2, hwnd, nullptr);
+                        DestroyMenu(hAdd);
+                    }
+                    return 0;
+                }
+                case ID_ADD_PICK_FILES:
                     pick_raw_files_dialog(hwnd);
                     return 0;
+                case ID_ADD_PICK_FOLDER:
                 case ID_BTN_ADD_FOLDER: {
                     std::wstring d = pick_folder_dialog(hwnd, heraw_i18n::tr_w("dlg.pick_raw_dir").c_str());
                     if (!d.empty()) {
@@ -10293,6 +10446,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     return 0;
                 }
                 case ID_BTN_EXPORT_TOPK:
+                case ID_QMENU_EXPORT_TOPK:
                     start_topk_export_job();
                     return 0;
                 case ID_BTN_CLEAR:
@@ -11011,14 +11165,67 @@ static int run_prefs_selftest(HWND hwnd, ULONG_PTR gdip_tok) {
         (SendMessageW(g_app.hCmbOlpf, CB_GETCURSEL, 0, 0) == 2) &&
         (g_app.active_tab == 2);
 
-    // Verify 1x-only RGB lowers minimum burst gate to 3, and 2x restores gate to 5
+    // Verify 1x (both RGB-only and general-user RAW+RGB) lowers minimum burst gate to 3, and 2x restores gate to 5
     set_chk_val(g_app.hChkRaw, false);
     set_chk_val(g_app.hChkRgb, true);
     seg_pill_set_sel(g_app.hSegRgbScale, 1);
     bool gate_1x_ok = (min_valid_frames_win() == 3);
     set_chk_val(g_app.hChkRaw, true);
+    gate_1x_ok = gate_1x_ok && (min_valid_frames_win() == 3);
+    {
+        set_chk_val(g_app.hChkExportTiles, true);
+        select_cmb_code(g_app.hCmbDatasetMode, kDatasetModeCodes, L"1x-cfa");
+        BurstGroupItem g1x{};
+        g1x.checked = true;
+        g1x.paths = {L"C:\\raw\\c1.NEF", L"C:\\raw\\c2.NEF", L"C:\\raw\\c3.NEF"};
+        auto a1x = build_group_job_args_win(L"C:\\nijinLBS.exe", g1x, L"C:\\out1x", 1, false);
+        auto opt1x = [&](const std::wstring& k) -> std::wstring {
+            for (size_t i = 0; i + 1 < a1x.size(); ++i) if (a1x[i] == k) return a1x[i + 1];
+            return L"";
+        };
+        gate_1x_ok = gate_1x_ok &&
+            (opt1x(L"--raw-scale") == L"1x") &&
+            (opt1x(L"--rgb-scale") == L"1x") &&
+            (opt1x(L"--dataset-mode") == L"1x-cfa") &&
+            (std::find(a1x.begin(), a1x.end(), L"--emit-raw") != a1x.end()) &&
+            (std::find(a1x.begin(), a1x.end(), L"--emit-rgb-1x") != a1x.end());
+        set_chk_val(g_app.hChkExportTiles, false);
+        SendMessageW(g_app.hCmbDatasetMode, CB_SETCURSEL, 0, 0);
+    }
     seg_pill_set_sel(g_app.hSegRgbScale, 0);
     gate_1x_ok = gate_1x_ok && (min_valid_frames_win() == 5);
+    {
+        set_chk_val(g_app.hChkRaw, false);
+        set_chk_val(g_app.hChkRgb, false);
+        set_chk_val(g_app.hChkWriteObsReport, true);
+        BurstGroupItem g_obs{};
+        g_obs.checked = true;
+        g_obs.paths = {L"C:\\raw\\c1.NEF", L"C:\\raw\\c2.NEF", L"C:\\raw\\c3.NEF"};
+        auto a_obs = build_group_job_args_win(L"C:\\nijinLBS.exe", g_obs, L"C:\\out_obs", 1, false);
+        gate_1x_ok = gate_1x_ok && (min_valid_frames_win() == 3) &&
+            (std::find(a_obs.begin(), a_obs.end(), L"--rgb-scale") == a_obs.end());
+        set_chk_val(g_app.hChkWriteObsReport, false);
+        set_chk_val(g_app.hChkExportTiles, true);
+        select_cmb_code(g_app.hCmbDatasetMode, kDatasetModeCodes, L"1x-rgb");
+        set_chk_val(g_app.hChkEvalSelf, true);
+        set_chk_val(g_app.hChkBusExport, true);
+        auto a_can2 = build_group_job_args_win(L"C:\\nijinLBS.exe", g_obs, L"C:\\out_can", 1, false);
+        auto opt_can = [](const std::vector<std::wstring>& av, const std::wstring& k) -> std::wstring {
+            for (size_t i = 0; i + 1 < av.size(); ++i) if (av[i] == k) return av[i + 1];
+            return L"";
+        };
+        gate_1x_ok = gate_1x_ok && (min_valid_frames_win() == 5) && (opt_can(a_can2, L"--rgb-scale") == L"2x");
+        seg_pill_set_sel(g_app.hSegRgbScale, 1);
+        auto a_can1 = build_group_job_args_win(L"C:\\nijinLBS.exe", g_obs, L"C:\\out_can", 1, false);
+        gate_1x_ok = gate_1x_ok && (min_valid_frames_win() == 3) && (opt_can(a_can1, L"--rgb-scale") == L"1x");
+        set_chk_val(g_app.hChkExportTiles, false);
+        SendMessageW(g_app.hCmbDatasetMode, CB_SETCURSEL, 0, 0);
+        set_chk_val(g_app.hChkEvalSelf, false);
+        set_chk_val(g_app.hChkBusExport, false);
+        set_chk_val(g_app.hChkRaw, true);
+        set_chk_val(g_app.hChkRgb, true);
+        seg_pill_set_sel(g_app.hSegRgbScale, 0);
+    }
     roundtrip_ok = roundtrip_ok && gate_1x_ok;
 
     // Verify v3 controls Registry round-trip & .dxo / dxo-superraw 4-frame gate
@@ -11153,13 +11360,21 @@ static int run_prefs_selftest(HWND hwnd, ULONG_PTR gdip_tok) {
             (fix2_opt(L"--field-compression") == L"vis-lossless");
         BurstGroupItem met_g{};
         parse_metrics_json_into_group_win(
-            "{\"schema\":\"nijin.metrics.v2\",\"valid\":true,\"verdict\":\"STRONG_2X\","
+            "{\"schema\":\"nijin.metrics.v2\",\"measurement_status\":\"measured_split_half_frc\",\"valid\":true,\"verdict\":\"STRONG_2X\","
             "\"decoy\":{\"phi_l\":-9.0,\"f_l_cy_1x\":-9.0,\"mp_band\":-9.0,\"mtf50_cy_1x\":-9.0},"
             "\"snr_gain_db\":6.85,\"alias_schur\":{\"phi_l\":0.78},"
             "\"bandwidth\":{\"f_l_cy_1x\":0.62,\"f_median_cy_1x\":0.71,\"f_max_cy_1x\":0.84,\"mp_band\":92.4},"
             "\"post_render_esfr\":{\"mtf50_cy_1x\":0.44,\"residual_fringe_1x_px\":0.052}}",
             met_g);
+        BurstGroupItem unmeas_g{};
+        unmeas_g.has_prelim_suit = true;
+        unmeas_g.prelim_verdict = "STRONG_2X";
+        parse_metrics_json_into_group_win(
+            "{\"schema\":\"nijin.metrics.v2\",\"measurement_status\":\"unmeasured_non_reconstruction\","
+            "\"valid\":false,\"verdict\":\"RECOMMEND_1X\",\"bandwidth\":{\"f_l_cy_1x\":0.0,\"mp_band\":0.0}}",
+            unmeas_g);
         v3_win_ok = v3_win_ok && met_g.has_measured_metrics && (met_g.metrics_verdict == "STRONG_2X") &&
+            !unmeas_g.has_measured_metrics && (unmeas_g.prelim_verdict == "STRONG_2X") &&
             std::fabs(met_g.metrics_phi_2d - 0.78) < 1e-6 && std::fabs(met_g.metrics_fl_max - 0.62) < 1e-6 &&
             std::fabs(met_g.metrics_fl_median - 0.71) < 1e-6 && std::fabs(met_g.metrics_fl_strong - 0.84) < 1e-6 &&
             std::fabs(met_g.metrics_mp_band - 92.4) < 1e-6 && std::fabs(met_g.metrics_snr_gain_db - 6.85) < 1e-6 &&
@@ -11364,6 +11579,20 @@ static int run_prefs_selftest(HWND hwnd, ULONG_PTR gdip_tok) {
     multi_intake_ok = multi_intake_ok && g_app.groups[0].checked && g_app.groups[1].checked;
     clean_stray_groups_win();
     multi_intake_ok = multi_intake_ok && (g_app.groups.size() == 1) && (g_app.groups[0].frames.size() == 5);
+    {
+        auto g_anchor = g_app.groups[0];
+        g_anchor.locked_anchor_1based = 3;
+        int prev_mm = g_app.motion_mode_idx;
+        g_app.motion_mode_idx = 6; // focus-stack
+        auto fs_args = build_group_job_args_win(L"C:\\nijinLBS.exe", g_anchor, L"C:\\out", 1, false);
+        g_app.motion_mode_idx = prev_mm;
+        bool has_anc3 = false, has_fs = false;
+        for (size_t k = 0; k + 1 < fs_args.size(); ++k) {
+            if (fs_args[k] == L"--anchor-frame" && fs_args[k + 1] == L"3") has_anc3 = true;
+            if (fs_args[k] == L"--motion-mode" && fs_args[k + 1] == L"focus-stack") has_fs = true;
+        }
+        multi_intake_ok = multi_intake_ok && has_anc3 && has_fs;
+    }
 
     bool perf_menu_ok = (SendMessageW(g_app.hCmbBackend, CB_GETCURSEL, 0, 0) == 2) &&
         (SendMessageW(g_app.hCmbCpuCores, CB_GETCURSEL, 0, 0) == 1) &&
@@ -11607,6 +11836,7 @@ static int run_prefs_selftest(HWND hwnd, ULONG_PTR gdip_tok) {
         set_chk_val(g_app.hChkEmitDiffuse,    true);
         set_chk_val(g_app.hChkEmitLightSplit, true);
         set_chk_val(g_app.hChkEvalSelf,       true);
+        select_cmb_code(g_app.hCmbM5bMode, kM5bModeCodes, L"flux");
         g_app.loading_prefs = false;
         save_ui_prefs();
 
@@ -11685,6 +11915,7 @@ static int run_prefs_selftest(HWND hwnd, ULONG_PTR gdip_tok) {
             (fp_opt(L"--motion-mode") == L"focus-stack") &&
             (fp_opt(L"--rgb-psf-iters") == L"7") &&
             (fp_opt(L"--ibp-iters") == L"2") &&
+            (fp_opt(L"--m5b-mode") == L"flux") &&
             (fp_opt(L"--edge-polish") == L"off") &&
             (fp_opt(L"--spectral-ca-angle") == L"33.5") &&
             (fp_opt(L"--depth-gate") == L"force") &&

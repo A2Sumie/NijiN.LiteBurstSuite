@@ -1,0 +1,65 @@
+#version 450
+float fast_exp_neg(float x) {
+    return exp(-clamp(x, 0.0, 40.0));
+}
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer B0 { uvec4 src_cells[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { uint topo_buf[]; };
+layout(set = 0, binding = 2) writeonly buffer B2 { uvec4 dst_cells[]; };
+
+layout(push_constant) uniform PC {
+    int ph, pw, src_off, dst_off;
+    int topo_off, pad0;
+    float lum_barrier_inv2s2, hub_thr;
+} pc;
+
+void main() {
+    int px = int(gl_GlobalInvocationID.x);
+    int py = int(gl_GlobalInvocationID.y);
+    if (px >= pc.pw || py >= pc.ph) return;
+    int idx0 = py * pc.pw + px;
+    uvec4 u0 = src_cells[pc.src_off + idx0];
+    vec2 rb_s[2] = vec2[2](unpackHalf2x16(u0.x), unpackHalf2x16(u0.z));
+    vec2 wg_s[2] = vec2[2](unpackHalf2x16(u0.y), unpackHalf2x16(u0.w));
+    vec2 out_rb[2] = vec2[2](rb_s[0], rb_s[1]);
+    uint t_self = topo_buf[pc.topo_off + idx0];
+
+    int nys[4] = int[4](py, py, py + 1, py - 1);
+    int nxs[4] = int[4](px + 1, px - 1, px, px);
+    bool firsts[4] = bool[4](true, false, true, false);
+    uint masks[4] = uint[4](
+        (px + 1 < pc.pw) ? ((t_self >> 16) & 0xFu) : 0u,
+        (px - 1 >= 0)    ? ((topo_buf[pc.topo_off + idx0 - 1] >> 16) & 0xFu) : 0u,
+        (py + 1 < pc.ph) ? ((t_self >> 20) & 0xFu) : 0u,
+        (py - 1 >= 0)    ? ((topo_buf[pc.topo_off + idx0 - pc.pw] >> 20) & 0xFu) : 0u
+    );
+
+    for (int s = 0; s < 2; ++s) {
+        if (wg_s[s].x <= 0.0) continue;
+        float acc_w = wg_s[s].x;
+        vec2 acc_rb = wg_s[s].x * rb_s[s];
+        for (int d = 0; d < 4; ++d) {
+            if (masks[d] == 0u || nys[d] < 0 || nys[d] >= pc.ph || nxs[d] < 0 || nxs[d] >= pc.pw) continue;
+            uvec4 un = src_cells[pc.src_off + nys[d] * pc.pw + nxs[d]];
+            vec2 nrb[2] = vec2[2](unpackHalf2x16(un.x), unpackHalf2x16(un.z));
+            vec2 nwg[2] = vec2[2](unpackHalf2x16(un.y), unpackHalf2x16(un.w));
+            for (int ns = 0; ns < 2; ++ns) {
+                if (nwg[ns].x <= 0.0) continue;
+                uint bit = firsts[d] ? (1u << uint(s * 2 + ns)) : (1u << uint(ns * 2 + s));
+                if ((masks[d] & bit) == 0u) continue;
+                float dg = nwg[ns].y - wg_s[s].y;
+                float wg = exp(-dg * dg * pc.lum_barrier_inv2s2);
+                vec2 dd = nrb[ns] - rb_s[s];
+                float dmag = length(dd);
+                float hub = (dmag > pc.hub_thr && dmag > 1e-12) ? (pc.hub_thr / dmag) : 1.0;
+                float wn = 0.5 * nwg[ns].x * wg * hub;
+                acc_w += wn;
+                acc_rb += wn * nrb[ns];
+            }
+        }
+        out_rb[s] = acc_rb / max(1e-20, acc_w);
+    }
+    dst_cells[pc.dst_off + idx0] = uvec4(packHalf2x16(out_rb[0]), u0.y,
+                                         packHalf2x16(out_rb[1]), u0.w);
+}

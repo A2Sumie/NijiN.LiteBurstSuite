@@ -84,6 +84,11 @@ enum KernelId {
     K_C13_HP97,
     K_C13_SENSOR_RES,
     K_C13_HOT_MAP,
+    K_GC2S_FINE_INIT,
+    K_GC2S_RESTRICT,
+    K_GC2S_DIFFUSE,
+    K_GC2S_PROLONG,
+    K_GC2S_RESOLVE,
     K_COUNT
 };
 
@@ -141,7 +146,12 @@ static const SpvEntry kSpvTable[K_COUNT] = {
     {heraw_spirv::k_c13_med_4ph_spv,     sizeof(heraw_spirv::k_c13_med_4ph_spv)},
     {heraw_spirv::k_c13_hp97_spv,        sizeof(heraw_spirv::k_c13_hp97_spv)},
     {heraw_spirv::k_c13_sensor_res_spv,  sizeof(heraw_spirv::k_c13_sensor_res_spv)},
-    {heraw_spirv::k_c13_hot_map_spv,     sizeof(heraw_spirv::k_c13_hot_map_spv)}
+    {heraw_spirv::k_c13_hot_map_spv,     sizeof(heraw_spirv::k_c13_hot_map_spv)},
+    {heraw_spirv::k_gc2s_fine_init_spv,  sizeof(heraw_spirv::k_gc2s_fine_init_spv)},
+    {heraw_spirv::k_gc2s_restrict_spv,   sizeof(heraw_spirv::k_gc2s_restrict_spv)},
+    {heraw_spirv::k_gc2s_diffuse_spv,    sizeof(heraw_spirv::k_gc2s_diffuse_spv)},
+    {heraw_spirv::k_gc2s_prolong_spv,    sizeof(heraw_spirv::k_gc2s_prolong_spv)},
+    {heraw_spirv::k_gc2s_resolve_spv,    sizeof(heraw_spirv::k_gc2s_resolve_spv)}
 };
 
 struct VulkanEngine {
@@ -231,12 +241,15 @@ struct VulkanEngine {
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    std::atomic<uint64_t> live_alloc_bytes{0};
+    std::atomic<uint64_t> peak_alloc_bytes{0};
 
     struct GpuBuf {
         VulkanEngine* owner = nullptr;
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
         VkDeviceSize size = 0;
+        VkDeviceSize alloc_tracked = 0;
         void* mapped = nullptr;
 
         GpuBuf() = default;
@@ -244,11 +257,12 @@ struct VulkanEngine {
         GpuBuf& operator=(const GpuBuf&) = delete;
 
         GpuBuf(GpuBuf&& o) noexcept
-            : owner(o.owner), buf(o.buf), mem(o.mem), size(o.size), mapped(o.mapped) {
+            : owner(o.owner), buf(o.buf), mem(o.mem), size(o.size), alloc_tracked(o.alloc_tracked), mapped(o.mapped) {
             o.owner = nullptr;
             o.buf = VK_NULL_HANDLE;
             o.mem = VK_NULL_HANDLE;
             o.size = 0;
+            o.alloc_tracked = 0;
             o.mapped = nullptr;
         }
 
@@ -259,11 +273,13 @@ struct VulkanEngine {
                 buf = o.buf;
                 mem = o.mem;
                 size = o.size;
+                alloc_tracked = o.alloc_tracked;
                 mapped = o.mapped;
                 o.owner = nullptr;
                 o.buf = VK_NULL_HANDLE;
                 o.mem = VK_NULL_HANDLE;
                 o.size = 0;
+                o.alloc_tracked = 0;
                 o.mapped = nullptr;
             }
             return *this;
@@ -275,11 +291,19 @@ struct VulkanEngine {
             if (owner && owner->dev) {
                 if (mapped) { owner->fpUnmapMemory(owner->dev, mem); mapped = nullptr; }
                 if (buf) { owner->fpDestroyBuffer(owner->dev, buf, nullptr); buf = VK_NULL_HANDLE; }
-                if (mem) { owner->fpFreeMemory(owner->dev, mem, nullptr); mem = VK_NULL_HANDLE; }
+                if (mem) {
+                    owner->fpFreeMemory(owner->dev, mem, nullptr);
+                    mem = VK_NULL_HANDLE;
+                    if (alloc_tracked > 0) {
+                        owner->live_alloc_bytes.fetch_sub(static_cast<uint64_t>(alloc_tracked), std::memory_order_relaxed);
+                        alloc_tracked = 0;
+                    }
+                }
             } else {
                 mapped = nullptr;
                 buf = VK_NULL_HANDLE;
                 mem = VK_NULL_HANDLE;
+                alloc_tracked = 0;
             }
             size = 0;
             owner = nullptr;
@@ -349,6 +373,10 @@ struct VulkanEngine {
             out.reset();
             return false;
         }
+        out.alloc_tracked = mr.size;
+        const uint64_t cur_live = live_alloc_bytes.fetch_add(static_cast<uint64_t>(mr.size), std::memory_order_relaxed) + static_cast<uint64_t>(mr.size);
+        uint64_t prev_pk = peak_alloc_bytes.load(std::memory_order_relaxed);
+        while (cur_live > prev_pk && !peak_alloc_bytes.compare_exchange_weak(prev_pk, cur_live, std::memory_order_relaxed)) {}
         if (host_visible) {
             if (fpMapMemory(dev, out.mem, 0, out.size, 0, &out.mapped) != VK_SUCCESS) {
                 out.reset();
@@ -980,7 +1008,8 @@ inline bool run_stage45_gpu_full(Stage45GpuJob& job) {
                           job.is_xtrans ? 1 : 0, cfa_w[0], cfa_w[1], cfa_w[2],
                           (float)job.pg_sig0_sq, (float)job.pg_gain, job.wb_r, job.wb_b,
                           job.lca_r_k1, job.lca_r_k2, job.lca_b_k1, job.lca_b_k2,
-                          odry, odrx, odby, odbx, job.full_H1, job.full_W1, job.origin_y, job.origin_x,
+                          odry, odrx, odby, odbx,
+                          job.eff_opt_full_H1(), job.eff_opt_full_W1(), job.eff_opt_origin_y(), job.eff_opt_origin_x(),
                           job.q_chroma_var, job.q_nlt_s0, job.q_nlt_s1, job.q_nlt_s2};
         disp_2d(K_CHROMA_ACCUM, {&b_frame, &b_flow_mw, &b_icov, &b_plane0, &b_canc, &b_plane1}, &pc, sizeof(pc), W1, H1);
         if (n == job.N - 1) {
@@ -1150,9 +1179,10 @@ inline bool run_stage45_gpu_full(Stage45GpuJob& job) {
             if (job.glint_desat) {
                 PC_Gauss1D g25h = make_gauss_pc(H1, W1, 0, 2.5f);
                 PC_Gauss1D g25v = make_gauss_pc(H1, W1, 1, 2.5f);
+                PC_GlintDesat pcgd{H1, W1, 1.0f / std::max(1e-4f, job.wb_r), 1.0f / std::max(1e-4f, job.wb_b)};
                 disp_2d(K_GAUSS_1D, {&b_gquad, &b_tmpR}, &g25h, sizeof(g25h), W1, H1);
                 disp_2d(K_GAUSS_1D, {&b_tmpR, &b_tmpB}, &g25v, sizeof(g25v), W1, H1);
-                disp_2d(K_GLINT_DESAT, {&b_gquad, &b_tmpB, &b_dR, &b_dB}, &pcs1, sizeof(pcs1), W1, H1);
+                disp_2d(K_GLINT_DESAT, {&b_gquad, &b_tmpB, &b_dR, &b_dB}, &pcgd, sizeof(pcgd), W1, H1);
             }
 
             float chroma_sig = gpu_stage5_chroma_sigma(job, eta_eff, mean_g_pos);
@@ -1314,7 +1344,6 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
     const int eta_shift = (out_scale == 2) ? 3 : 2;
     const int inv_out_s = (out_scale == 2) ? 1 : 0;
     const int full_H1 = (job.full_H1 > 0) ? job.full_H1 : H1;
-    const int full_W1 = (job.full_W1 > 0) ? job.full_W1 : W1;
     const size_t n_half = size_t(Hh) * Wh;
     const size_t n_1x   = size_t(H1) * W1;
     const size_t n_out  = size_t(H_out) * W_out;
@@ -1352,6 +1381,12 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         VkDeviceSize(n_eta) * sizeof(float)
     });
 
+    const bool use_gc2s = (job.chroma_pyr_levels >= 5);
+    const bool emit_fold_pilots = use_gc2s && (job.N >= 2);
+    const auto gc2s_lay = heraw_gc2s::Gc2sLayout::make(H1, W1);
+    const VkDeviceSize z_pool_bytes = std::max<VkDeviceSize>(plane_out_bytes, use_gc2s ? VkDeviceSize(2 * n_1x * sizeof(uint32_t)) : 0);
+    const VkDeviceSize den_pool_bytes = std::max<VkDeviceSize>(plane_out_bytes, use_gc2s ? VkDeviceSize(gc2s_lay.coarse_cells_bytes) : 0);
+
     VulkanEngine::GpuBuf b_dummy, b_stage;
     VulkanEngine::GpuBuf b_green0, b_z, b_den, b_fcomp_eta;
     VulkanEngine::GpuBuf b_frames_all, b_flows_all, b_guides, b_icov, b_canc, b_g0ha, b_boost;
@@ -1360,8 +1395,8 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
     if (!make_buf(b_dummy, 64, false) ||
         !make_buf(b_stage, stage_bytes, true) ||
         !make_buf(b_green0, plane_out_bytes, false) ||
-        !make_buf(b_z, plane_out_bytes, false) ||
-        !make_buf(b_den, plane_out_bytes, false) ||
+        !make_buf(b_z, z_pool_bytes, false) ||
+        !make_buf(b_den, den_pool_bytes, false) ||
         !make_buf(b_fcomp_eta, fcomp_eta_bytes, false) ||
         !make_buf(b_frames_all, frame_atlas_bytes, false) ||
         !make_buf(b_flows_all, flow_atlas_bytes, false) ||
@@ -1370,8 +1405,8 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         !make_buf(b_canc, n_1x * sizeof(float), false) ||
         !make_buf(b_g0ha, n_1x * sizeof(float), false) ||
         !make_buf(b_boost, std::max<size_t>(1, n_half) * sizeof(float), false) ||
-        !make_buf(b_dR, n_1x * sizeof(float), false) ||
-        !make_buf(b_dB, n_1x * sizeof(float), false)) {
+        !make_buf(b_dR, (emit_fold_pilots ? 2 : 1) * n_1x * sizeof(float), false) ||
+        !make_buf(b_dB, (emit_fold_pilots ? 2 : 1) * n_1x * sizeof(float), false)) {
         job.out_err = "Vulkan V3 buffer allocation failed";
         return false;
     }
@@ -1571,10 +1606,10 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
     // --- CB 2: Stage 4B Chroma-Diff Fusion ---
     {
         begin_cb();
-        PC_V3Chroma pcc{H1, W1, Hh, Wh, job.N, out_scale, full_H1, full_W1,
-                        job.origin_y, job.origin_x, is_bayer ? 1 : 0, job.is_xtrans ? 1 : 0,
+        PC_V3Chroma pcc{H1, W1, Hh, Wh, job.N, out_scale, job.eff_opt_full_H1(), job.eff_opt_full_W1(),
+                        job.eff_opt_origin_y(), job.eff_opt_origin_x(), is_bayer ? 1 : 0, job.is_xtrans ? 1 : 0,
                         job.is_virtual_nd ? 1 : 0, is_aeb ? 1 : 0, any_rob ? 1 : 0, job.is_astro ? 1 : 0,
-                        cfa_w[0], cfa_w[1], cfa_w[2]};
+                        cfa_w[0], cfa_w[1], cfa_w[2], emit_fold_pilots ? 1 : 0};
         disp_2d(K_V3_CHROMA, {&b_frames_all, &b_flows_all, &b_guides, &b_green0, &b_dR, &b_dB}, &pcc, sizeof(pcc), W1, H1);
         if (!submit_wait()) { job.out_err = "Vulkan V3 chroma dispatch failed"; return false; }
     }
@@ -1618,7 +1653,7 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         }
     }
 
-    const bool has_luma_noise = (sig2 + gain * std::max(0.0, j5.global_mean_g)) > 1e-16;
+    const bool has_luma_noise = (sig2 + gain * std::max(0.0, j5.global_mean_g)) > 1e-20;
     if (job.denoise_strength > 1e-4f && has_luma_noise) {
         const int full_H_out = full_H1 * out_scale;
         const int origin_out_y = job.origin_y * out_scale;
@@ -1674,10 +1709,8 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
     }
     vk.free_buf(b_boost);
 
-    const bool is_subtile = (job.direct_stitch_rgb2x != nullptr || job.origin_y != 0 || job.origin_x != 0 ||
-                             H1 != full_H1 || W1 != full_W1);
     double mean_g = 0.0;
-    if (is_subtile && job.global_mean_g >= 0.0) {
+    if (job.global_mean_g >= 0.0) {
         mean_g = job.global_mean_g;
     } else {
         begin_cb();
@@ -1705,17 +1738,25 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
     VulkanEngine::GpuBuf* p_outB = &b_den;
 
     {
-        const bool run_chroma = (job.chroma_denoise > 1e-4f && sigma_c_base > 1e-7f);
-        VulkanEngine::GpuBuf b_mR, b_mB, b_gpyr[4], b_rlap[4], b_blap[4], b_r_aux[4], b_b_aux[4];
+        const bool run_chroma = (job.chroma_denoise > 1e-4f && sigma_c_base > 1e-9f);
+        VulkanEngine::GpuBuf b_mR, b_mB, b_drb_in, b_drb_out, b_cov_lut, b_gc_topo;
+        VulkanEngine::GpuBuf b_gpyr[4], b_rlap[4], b_blap[4], b_r_aux[4], b_b_aux[4];
         const VulkanEngine::GpuBuf* g_lvl[4] = {};
         int lh[4] = {H1, 0, 0, 0}, lw[4] = {W1, 0, 0, 0};
+        float host_cov_lut[v3_host::kStage5bCovTableFloats] = {};
 
         if (run_chroma) {
-            if (!make_buf(b_mR, n_1x * sizeof(float), false) ||
-                !make_buf(b_mB, n_1x * sizeof(float), false)) {
-                job.out_err = "Vulkan V3 chroma median allocation failed";
+            const VkDeviceSize mr_bytes = std::max<VkDeviceSize>(n_1x * sizeof(float), std::max<size_t>(1, n_half) * sizeof(float) * 4);
+            const VkDeviceSize mb_bytes = std::max<VkDeviceSize>(n_1x * sizeof(float), use_gc2s ? VkDeviceSize(gc2s_lay.coarse_ping_bytes) : 0);
+            if (!make_buf(b_mR, mr_bytes, false) ||
+                !make_buf(b_mB, mb_bytes, false) ||
+                !make_buf(b_cov_lut, v3_host::kStage5bCovTableFloats * sizeof(float), false)) {
+                job.out_err = "Vulkan V3 chroma median/cov allocation failed";
                 return false;
             }
+            v3_host::build_v3_stage5b_cov_table(job, eta_eff, host_cov_lut);
+            if (!emit_fold_pilots) host_cov_lut[434] = 0.0f;
+            std::memcpy(b_stage.mapped, host_cov_lut, sizeof(host_cov_lut));
             if (out_scale == 2) {
                 if (!make_buf(b_gpyr[0], n_1x * sizeof(float), false)) {
                     job.out_err = "Vulkan V3 chroma g0 allocation failed";
@@ -1725,98 +1766,234 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
             } else {
                 g_lvl[0] = &b_green0;
             }
-            for (int lv = 0; lv < 4; ++lv) {
-                if (lv > 0) {
-                    lh[lv] = std::max(1, (lh[lv - 1] + 1) / 2);
-                    lw[lv] = std::max(1, (lw[lv - 1] + 1) / 2);
-                }
-                const VkDeviceSize sz_lv = std::max<size_t>(1, size_t(lh[lv]) * lw[lv]) * sizeof(float);
-                if (lv > 0) {
-                    if (!make_buf(b_gpyr[lv], sz_lv, false)) { job.out_err = "Vulkan V3 pyr allocation failed"; return false; }
-                    g_lvl[lv] = &b_gpyr[lv];
-                }
-                if (!make_buf(b_rlap[lv], sz_lv, false) ||
-                    !make_buf(b_blap[lv], sz_lv, false) ||
-                    !make_buf(b_r_aux[lv], sz_lv, false) ||
-                    !make_buf(b_b_aux[lv], sz_lv, false)) {
-                    job.out_err = "Vulkan V3 chroma pyramid allocation failed";
+            if (use_gc2s) {
+                if (!make_buf(b_gc_topo, gc2s_lay.coarse_topo_bytes, false)) {
+                    job.out_err = "Vulkan V3 GC2S topology allocation failed";
                     return false;
+                }
+                job.out_gc2s_logical_bytes = gc2s_lay.total_gc2s_bytes;
+                const size_t ex_z = (z_pool_bytes > plane_out_bytes) ? size_t(z_pool_bytes - plane_out_bytes) : 0;
+                const size_t ex_d = (den_pool_bytes > plane_out_bytes) ? size_t(den_pool_bytes - plane_out_bytes) : 0;
+                const size_t ex_m = (mb_bytes > n_1x * sizeof(float)) ? size_t(mb_bytes - n_1x * sizeof(float)) : 0;
+                job.out_gc2s_net_new_bytes = gc2s_lay.coarse_topo_bytes + ex_z + ex_d + ex_m;
+            } else {
+                if (!make_buf(b_drb_in, 2 * n_1x * sizeof(float), false) ||
+                    !make_buf(b_drb_out, 2 * n_1x * sizeof(float), false)) {
+                    job.out_err = "Vulkan V3 chroma interleaved allocation failed";
+                    return false;
+                }
+                for (int lv = 0; lv < 4; ++lv) {
+                    if (lv > 0) {
+                        lh[lv] = std::max(1, (lh[lv - 1] + 1) / 2);
+                        lw[lv] = std::max(1, (lw[lv - 1] + 1) / 2);
+                    }
+                    const VkDeviceSize sz_lv = std::max<size_t>(1, size_t(lh[lv]) * lw[lv]) * sizeof(float);
+                    if (lv > 0) {
+                        if (!make_buf(b_gpyr[lv], sz_lv, false)) { job.out_err = "Vulkan V3 pyr allocation failed"; return false; }
+                        g_lvl[lv] = &b_gpyr[lv];
+                    }
+                    if (!make_buf(b_rlap[lv], sz_lv, false) ||
+                        !make_buf(b_blap[lv], sz_lv, false) ||
+                        !make_buf(b_r_aux[lv], sz_lv, false) ||
+                        !make_buf(b_b_aux[lv], sz_lv, false)) {
+                        job.out_err = "Vulkan V3 chroma pyramid allocation failed";
+                        return false;
+                    }
                 }
             }
         }
 
         begin_cb();
         if (run_chroma) {
+            VkBufferCopy ccov{0, 0, v3_host::kStage5bCovTableFloats * sizeof(float)};
+            vk.fpCmdCopyBuffer(vk.cmd, b_stage.buf, b_cov_lut.buf, 1, &ccov);
+            mem_barrier();
+
             if (out_scale == 2) {
                 PC_V3Up2Lap pcext{H1, W1, H1, W1, 2};
                 disp_2d(K_V3_UP2_LAP, {&b_green0, &b_green0, g_lvl[0]}, &pcext, sizeof(pcext), W1, H1);
             }
-            PC_Size2D pcs1{H1, W1};
-            PC_V3ImpClamp pcic{H1, W1, 4.0f * sigma_c_base + 0.002f, 0.0f};
+            PC_V3ImpClamp pcic{H1, W1, 4.0f * sigma_c_base + 0.01f * float(std::max(1e-7, mean_g)), 0.0f};
             disp_2d(K_V3_IMPULSE_CLAMP, {&b_dR, &b_dB, &b_mR, &b_mB}, &pcic, sizeof(pcic), W1, H1);
-            std::swap(b_dR, b_mR);
-            std::swap(b_dB, b_mB);
+            if (emit_fold_pilots) {
+                VkBufferCopy c1x{0, 0, VkDeviceSize(n_1x) * sizeof(float)};
+                vk.fpCmdCopyBuffer(vk.cmd, b_mR.buf, b_dR.buf, 1, &c1x);
+                vk.fpCmdCopyBuffer(vk.cmd, b_mB.buf, b_dB.buf, 1, &c1x);
+                mem_barrier();
+            } else {
+                std::swap(b_dR, b_mR);
+                std::swap(b_dB, b_mB);
+            }
 
             if (job.glint_desat) {
                 PC_Gauss1D g2h = make_gauss_pc(H1, W1, 0, 2.0f);
                 PC_Gauss1D g2v = make_gauss_pc(H1, W1, 1, 2.0f);
+                PC_GlintDesat pcgd{H1, W1, 1.0f / std::max(1e-4f, job.wb_r), 1.0f / std::max(1e-4f, job.wb_b)};
                 disp_2d(K_GAUSS_1D, {g_lvl[0], &b_mR}, &g2h, sizeof(g2h), W1, H1);
                 disp_2d(K_GAUSS_1D, {&b_mR, &b_mB}, &g2v, sizeof(g2v), W1, H1);
-                disp_2d(K_GLINT_DESAT, {g_lvl[0], &b_mB, &b_dR, &b_dB}, &pcs1, sizeof(pcs1), W1, H1);
+                disp_2d(K_GLINT_DESAT, {g_lvl[0], &b_mB, &b_dR, &b_dB}, &pcgd, sizeof(pcgd), W1, H1);
             }
 
-            const VulkanEngine::GpuBuf* r_cur = &b_dR;
-            const VulkanEngine::GpuBuf* b_cur = &b_dB;
-            for (int lv = 0; lv < 3; ++lv) {
-                PC_V3Down2 pcd{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1]};
-                disp_2d(K_V3_DOWN2, {g_lvl[lv], g_lvl[lv + 1]}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+            // Populate half-resolution vec4 guide buffer in b_mR ({g_mean, beta_r, beta_b, var_scale})
+            const int cov_off_g = 4 + 3 * job.N;
+            const int anc_off_g = cov_off_g + Hh * Wh;
+            PC_V3Up2Lap pcgh{Hh, Wh, cov_off_g, anc_off_g, 6};
+            disp_2d(K_V3_UP2_LAP, {&b_guides, &b_cov_lut, &b_mR}, &pcgh, sizeof(pcgh), Wh, Hh);
 
-                const VulkanEngine::GpuBuf* r_next = (lv < 2) ? &b_r_aux[lv + 1] : &b_rlap[3];
-                const VulkanEngine::GpuBuf* b_next = (lv < 2) ? &b_b_aux[lv + 1] : &b_blap[3];
-                disp_2d(K_V3_DOWN2, {r_cur, r_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
-                disp_2d(K_V3_DOWN2, {b_cur, b_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+            heraw_gpu::ensure_v3_global_chroma_stats(job);
+            const float edge_base = heraw_gpu::compute_v3_gc2s_edge_base(job, mean_g, sigma_c_base);
 
-                PC_V3Up2Lap pclap{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 0};
-                disp_2d(K_V3_UP2_LAP, {r_cur, r_next, &b_rlap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
-                disp_2d(K_V3_UP2_LAP, {b_cur, b_next, &b_blap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
-                r_cur = r_next;
-                b_cur = b_next;
-            }
+            if (use_gc2s) {
+                VulkanEngine::GpuBuf* p_gc_fine  = &b_z;
+                VulkanEngine::GpuBuf* p_gc_cells = &b_den;
+                VulkanEngine::GpuBuf* p_gc_ping  = &b_mB;
 
-            const float edge_base = (job.global_edge_p80 >= 0.0f)
-                ? std::max(job.is_astro ? 0.14f : 3.0f * std::max(1e-4f, 0.5f * sigma_c_base),
-                           2.2f * job.global_edge_p80 + 0.006f)
-                : std::max(0.015f, 4.0f * sigma_c_base);
+                const uint32_t krb_packed = heraw_gc2s::pack_f16x2(job.global_kr_neutral, job.global_kb_neutral);
+                float kr_q = 0.0f, kb_q = 0.0f;
+                heraw_gc2s::unpack_f16x2(krb_packed, kr_q, kb_q);
 
-            const VulkanEngine::GpuBuf* r_filt[4] = {};
-            const VulkanEngine::GpuBuf* b_filt[4] = {};
-            for (int lv = 3; lv >= 0; --lv) {
-                if (lh[lv] >= 2 && lw[lv] >= 2) {
-                    const float sig_lv = sigma_c_base * std::pow(0.55f, float(lv)) * 0.85f;
-                    const float edge_lv = std::max(1e-4f, edge_base * std::pow(0.85f, float(lv)));
-                    const float thr_z = (lv < 3) ? (1.25f * sig_lv) : 0.0f;
-                    PC_V3OddHuber pcoh{lh[lv], lw[lv], std::max(1e-6f, 2.2f * sig_lv),
-                                       1.0f / (2.0f * edge_lv * edge_lv), thr_z};
-                    disp_2d(K_V3_ODD_HUBER, {&b_rlap[lv], g_lvl[lv], &b_r_aux[lv]}, &pcoh, sizeof(pcoh), lw[lv], lh[lv]);
-                    disp_2d(K_V3_ODD_HUBER, {&b_blap[lv], g_lvl[lv], &b_b_aux[lv]}, &pcoh, sizeof(pcoh), lw[lv], lh[lv]);
-                    r_filt[lv] = &b_r_aux[lv];
-                    b_filt[lv] = &b_b_aux[lv];
-                } else {
-                    r_filt[lv] = &b_rlap[lv];
-                    b_filt[lv] = &b_blap[lv];
+                PC_Gc2sFineInit pcfi{};
+                pcfi.H1 = H1; pcfi.W1 = W1; pcfi.Hh = Hh; pcfi.Wh = Wh;
+                pcfi.wb_r2_eta    = host_cov_lut[436 + 0];
+                pcfi.wb_b2_eta    = host_cov_lut[436 + 1];
+                pcfi.var_g_rel    = host_cov_lut[436 + 2];
+                pcfi.var_gm_rel   = host_cov_lut[436 + 3];
+                pcfi.cov_g_gm_rel = host_cov_lut[436 + 4];
+                pcfi.sqrt_fa_fb   = host_cov_lut[434];
+                pcfi.tau_luma_hard = 1.65f * edge_base;
+                pcfi.lum_barrier_inv2s2 = 1.0f / std::max(1e-12f, 2.0f * edge_base * edge_base);
+                pcfi.sdelta_scale = 1.25f;
+                pcfi.hub1 = heraw_gc2s::u32_as_f32(krb_packed);
+                pcfi.hub2 = 2.448f;
+                pcfi.rank_rel = 1.0e-6f;
+                disp_2d(K_GC2S_FINE_INIT, {&b_dR, &b_dB, g_lvl[0], &b_mR, p_gc_fine}, &pcfi, sizeof(pcfi), W1, H1);
+
+                for (int lv = 0; lv < heraw_gc2s::kGc2sLevels; ++lv) {
+                    const int ch = gc2s_lay.lh[lv], cw = gc2s_lay.lw[lv];
+                    const int ph = gc2s_lay.lh[lv + 1], pw = gc2s_lay.lw[lv + 1];
+                    const int c_off = (lv > 0) ? int(gc2s_lay.c_off[lv]) : 0;
+                    const int p_off = int(gc2s_lay.c_off[lv + 1]);
+                    PC_Gc2sRestrict pcr0{lv, 0, ch, cw, ph, pw, c_off, p_off, 0.25f, 0.0f, 0.0f, 0.0f};
+                    disp_2d(K_GC2S_RESTRICT, {p_gc_fine, g_lvl[0], p_gc_cells, &b_gc_topo}, &pcr0, sizeof(pcr0), pw, ph);
+                    PC_Gc2sRestrict pcr1{lv, 1, ch, cw, ph, pw, c_off, p_off, 0.25f, 0.0f, 0.0f, 0.0f};
+                    disp_2d(K_GC2S_RESTRICT, {p_gc_fine, g_lvl[0], p_gc_cells, &b_gc_topo}, &pcr1, sizeof(pcr1), pw, ph);
                 }
-            }
 
-            const VulkanEngine::GpuBuf* r_rec = r_filt[3];
-            const VulkanEngine::GpuBuf* b_rec = b_filt[3];
-            for (int lv = 2; lv >= 0; --lv) {
-                const VulkanEngine::GpuBuf* dst_r = (lv == 0) ? &b_dR : &b_rlap[lv];
-                const VulkanEngine::GpuBuf* dst_b = (lv == 0) ? &b_dB : &b_blap[lv];
-                PC_V3Up2Lap pcrec{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 1};
-                disp_2d(K_V3_UP2_LAP, {r_filt[lv], r_rec, dst_r}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
-                disp_2d(K_V3_UP2_LAP, {b_filt[lv], b_rec, dst_b}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
-                r_rec = dst_r;
-                b_rec = dst_b;
+                for (int lv = heraw_gc2s::kGc2sLevels; lv >= 1; --lv) {
+                    const int ph = gc2s_lay.lh[lv], pw = gc2s_lay.lw[lv];
+                    const int ch = gc2s_lay.lh[lv - 1], cw = gc2s_lay.lw[lv - 1];
+                    const int p_off = int(gc2s_lay.c_off[lv]);
+                    const int c_off = (lv >= 2) ? int(gc2s_lay.c_off[lv - 1]) : 0;
+                    const float edge_lv = std::max(1e-6f, edge_base * std::pow(0.85f, float(lv)));
+                    const float lum_inv = 1.0f / std::max(1e-12f, 2.0f * edge_lv * edge_lv);
+                    const float hub_thr = 2.2f * sigma_c_base * std::sqrt(3.2f / float(1 << (2 * lv)));
+
+                    const VulkanEngine::GpuBuf* p_src_buf = nullptr;
+                    int p_src_off = 0;
+                    const int n_diff = (lv == heraw_gc2s::kGc2sLevels) ? 2 : 1;
+                    if ((n_diff & 1) == 0) {
+                        for (int dp = 0; dp < n_diff; dp += 2) {
+                            PC_Gc2sDiffuse pcd0{ph, pw, p_off, 0, p_off, 0, lum_inv, hub_thr};
+                            disp_2d(K_GC2S_DIFFUSE, {p_gc_cells, &b_gc_topo, p_gc_ping}, &pcd0, sizeof(pcd0), pw, ph);
+                            PC_Gc2sDiffuse pcd1{ph, pw, 0, p_off, p_off, 0, lum_inv, hub_thr};
+                            disp_2d(K_GC2S_DIFFUSE, {p_gc_ping, &b_gc_topo, p_gc_cells}, &pcd1, sizeof(pcd1), pw, ph);
+                        }
+                        p_src_buf = p_gc_cells;
+                        p_src_off = p_off;
+                    } else {
+                        PC_Gc2sDiffuse pcd0{ph, pw, p_off, 0, p_off, 0, lum_inv, hub_thr};
+                        disp_2d(K_GC2S_DIFFUSE, {p_gc_cells, &b_gc_topo, p_gc_ping}, &pcd0, sizeof(pcd0), pw, ph);
+                        p_src_buf = p_gc_ping;
+                        p_src_off = 0;
+                    }
+
+                    PC_Gc2sProlong pcpr{};
+                    pcpr.lv = lv; pcpr.ch = ch; pcpr.cw = cw; pcpr.ph = ph;
+                    pcpr.pw = pw; pcpr.Hh = Hh; pcpr.Wh = Wh; pcpr.p_off = p_src_off;
+                    pcpr.topo_p_off = p_off; pcpr.c_off = c_off; pcpr.n_1x = int(n_1x);
+                    pcpr.heal_dg = job.is_astro ? -1.0f : 1.65f * edge_lv;
+                    pcpr.wb_r2_eta    = host_cov_lut[436 + 0];
+                    pcpr.wb_b2_eta    = host_cov_lut[436 + 1];
+                    pcpr.var_g_rel    = host_cov_lut[436 + 2];
+                    pcpr.var_gm_rel   = host_cov_lut[436 + 3];
+                    pcpr.cov_g_gm_rel = host_cov_lut[436 + 4];
+                    pcpr.gamma_det    = heraw_gc2s::kGc2sGammaDet[size_t(lv)];
+                    pcpr.shrink_tau   = heraw_gc2s::kGc2sShrinkTau[size_t(lv)];
+                    pcpr.rank_rel     = 1.0e-6f;
+                    const VulkanEngine::GpuBuf* p_child = (lv == 1) ? p_gc_fine : p_gc_cells;
+                    disp_2d(K_GC2S_PROLONG, {p_src_buf, &b_gc_topo, &b_mR, p_child, &b_dR, &b_dB}, &pcpr, sizeof(pcpr), cw, ch);
+                }
+
+                if (job.is_astro || !emit_fold_pilots) pcfi.sqrt_fa_fb = 0.0f;
+                if (pcfi.sqrt_fa_fb > 0.0f || kr_q != 0.0f || kb_q != 0.0f) {
+                    disp_2d(K_GC2S_RESOLVE, {&b_dR,&b_dB,g_lvl[0],&b_mR}, &pcfi, sizeof(pcfi), W1,H1);
+                }
+            } else {
+                const VulkanEngine::GpuBuf* r_cur = &b_dR;
+                const VulkanEngine::GpuBuf* b_cur = &b_dB;
+                for (int lv = 0; lv < 3; ++lv) {
+                    PC_V3Down2 pcd{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1]};
+                    disp_2d(K_V3_DOWN2, {g_lvl[lv], g_lvl[lv + 1]}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+
+                    const VulkanEngine::GpuBuf* r_next = (lv < 2) ? &b_r_aux[lv + 1] : &b_rlap[3];
+                    const VulkanEngine::GpuBuf* b_next = (lv < 2) ? &b_b_aux[lv + 1] : &b_blap[3];
+                    disp_2d(K_V3_DOWN2, {r_cur, r_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+                    disp_2d(K_V3_DOWN2, {b_cur, b_next}, &pcd, sizeof(pcd), lw[lv + 1], lh[lv + 1]);
+
+                    PC_V3Up2Lap pclap{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 0};
+                    disp_2d(K_V3_UP2_LAP, {r_cur, r_next, &b_rlap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
+                    disp_2d(K_V3_UP2_LAP, {b_cur, b_next, &b_blap[lv]}, &pclap, sizeof(pclap), lw[lv], lh[lv]);
+                    r_cur = r_next;
+                    b_cur = b_next;
+                }
+
+                const VulkanEngine::GpuBuf* r_filt[4] = {};
+                const VulkanEngine::GpuBuf* b_filt[4] = {};
+                for (int lv = 3; lv >= 0; --lv) {
+                    if (lh[lv] >= 2 && lw[lv] >= 2) {
+                        const float edge_lv = std::max(1e-7f, edge_base * std::pow(0.85f, float(lv)));
+                        PC_V3Up2Lap pc_in{lh[lv], lw[lv], lh[lv], lw[lv], 3};
+                        disp_2d(K_V3_UP2_LAP, {&b_rlap[lv], &b_blap[lv], &b_drb_in}, &pc_in, sizeof(pc_in), lw[lv], lh[lv]);
+
+                        PC_V3OddHuberV2 pcoh{};
+                        pcoh.H = lh[lv];
+                        pcoh.W = lw[lv];
+                        pcoh.Hh = Hh;
+                        pcoh.Wh = Wh;
+                        pcoh.lv = lv;
+                        pcoh.apply_zero_shrink = (lv < 3) ? 1 : 0;
+                        pcoh.parity_mode = 0;
+                        pcoh.flags = 1;
+                        pcoh.rank_rel = 1.0e-6f;
+                        pcoh.hub1 = 1.96f;
+                        pcoh.hub2 = 2.448f;
+                        pcoh.shrink_tau_z = 1.25f;
+                        pcoh.lum_barrier_inv2s2 = 1.0f / (2.0f * edge_lv * edge_lv);
+                        disp_2d(K_V3_ODD_HUBER, {&b_drb_in, &b_drb_out, g_lvl[lv], &b_mR, &b_cov_lut}, &pcoh, sizeof(pcoh), lw[lv], lh[lv]);
+
+                        PC_V3Up2Lap pc_or{lh[lv], lw[lv], lh[lv], lw[lv], 4};
+                        PC_V3Up2Lap pc_ob{lh[lv], lw[lv], lh[lv], lw[lv], 5};
+                        disp_2d(K_V3_UP2_LAP, {&b_drb_out, &b_drb_out, &b_r_aux[lv]}, &pc_or, sizeof(pc_or), lw[lv], lh[lv]);
+                        disp_2d(K_V3_UP2_LAP, {&b_drb_out, &b_drb_out, &b_b_aux[lv]}, &pc_ob, sizeof(pc_ob), lw[lv], lh[lv]);
+                        r_filt[lv] = &b_r_aux[lv];
+                        b_filt[lv] = &b_b_aux[lv];
+                    } else {
+                        r_filt[lv] = &b_rlap[lv];
+                        b_filt[lv] = &b_blap[lv];
+                    }
+                }
+
+                const VulkanEngine::GpuBuf* r_rec = r_filt[3];
+                const VulkanEngine::GpuBuf* b_rec = b_filt[3];
+                for (int lv = 2; lv >= 0; --lv) {
+                    const VulkanEngine::GpuBuf* dst_r = (lv == 0) ? &b_dR : &b_rlap[lv];
+                    const VulkanEngine::GpuBuf* dst_b = (lv == 0) ? &b_dB : &b_blap[lv];
+                    PC_V3Up2Lap pcrec{lh[lv], lw[lv], lh[lv + 1], lw[lv + 1], 1};
+                    disp_2d(K_V3_UP2_LAP, {r_filt[lv], r_rec, dst_r}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
+                    disp_2d(K_V3_UP2_LAP, {b_filt[lv], b_rec, dst_b}, &pcrec, sizeof(pcrec), lw[lv], lh[lv]);
+                    r_rec = dst_r;
+                    b_rec = dst_b;
+                }
             }
         }
 
@@ -1824,7 +2001,7 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         vk.fpCmdCopyBuffer(vk.cmd, b_green0.buf, p_outG->buf, 1, &cg_out);
         mem_barrier();
 
-        const float sig_g_up = std::max(0.018f, 3.5f * job.out_resid_noise_2x);
+        const float sig_g_up = std::max(0.06f * float(std::max(1e-7, mean_g)), 3.5f * job.out_resid_noise_2x);
         const float inv_2sig_g2 = 0.5f / (sig_g_up * sig_g_up);
         PC_V3Assemble pca{H1, W1, H_out, W_out, out_scale, Hh, Wh, 4 + 3 * job.N + Hh * Wh,
                           1.0f / std::max(1e-4f, job.wb_r), 1.0f / std::max(1e-4f, job.wb_b), inv_2sig_g2, 0.0f};
@@ -1835,13 +2012,20 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         if (run_chroma) {
             vk.free_buf(b_mR);
             vk.free_buf(b_mB);
+            vk.free_buf(b_cov_lut);
             if (out_scale == 2) vk.free_buf(b_gpyr[0]);
-            for (int lv = 1; lv < 4; ++lv) vk.free_buf(b_gpyr[lv]);
-            for (int lv = 0; lv < 4; ++lv) {
-                vk.free_buf(b_rlap[lv]);
-                vk.free_buf(b_blap[lv]);
-                vk.free_buf(b_r_aux[lv]);
-                vk.free_buf(b_b_aux[lv]);
+            if (use_gc2s) {
+                vk.free_buf(b_gc_topo);
+            } else {
+                vk.free_buf(b_drb_in);
+                vk.free_buf(b_drb_out);
+                for (int lv = 1; lv < 4; ++lv) vk.free_buf(b_gpyr[lv]);
+                for (int lv = 0; lv < 4; ++lv) {
+                    vk.free_buf(b_rlap[lv]);
+                    vk.free_buf(b_blap[lv]);
+                    vk.free_buf(b_r_aux[lv]);
+                    vk.free_buf(b_b_aux[lv]);
+                }
             }
         }
     }
@@ -2156,7 +2340,12 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
         : std::min(96, std::max(16, std::min(H_out, W_out) / 2));
     const int nr = (H_out + tile - 1) / tile;
     const int nc = (W_out + tile - 1) / tile;
-    const int iterations = std::max(0, job.iterations);
+    const int iterations = std::max(0, std::min(8, job.iterations));
+    job.out_gls_active_tiles = 0;
+    job.out_gls_total_tiles = 0;
+    if (job.retain_tile_stats) {
+        job.out_tile_stats_it0.assign(size_t(nr) * nc * heraw_m5a::kM5aTileStatsStride, 0u);
+    }
 
     std::vector<std::array<float, 4>> bounds((size_t)N, {0.0f, 0.0f, 0.0f, 0.0f});
     std::vector<uint8_t> is_const_shift((size_t)N, 1);
@@ -2223,13 +2412,14 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
 
     const VkDeviceSize ssbo_cap = std::min<VkDeviceSize>(vk.max_ssbo_range, VkDeviceSize(256ULL << 20));
     const int max_rows_gm = std::max(tile, int(ssbo_cap / VkDeviceSize(std::max(1, W_out * 24))));
-    const int nr_band_cap = std::max(1, std::min({nr, 8, max_rows_gm / tile}));
+    const int nr_band_cap = std::max(1, std::min({nr, (W_out <= 4096 ? 64 : 8), max_rows_gm / tile}));
     const int max_band_h = std::min(H_out, nr_band_cap * tile);
     const int max_rgb_in_h = std::min(H_out, max_band_h + 12);
     const VkDeviceSize gm_bytes = VkDeviceSize(max_band_h) * W_out * 6 * sizeof(int32_t);
-    const VkDeviceSize rgb_in_bytes = VkDeviceSize(max_rgb_in_h) * W_out * 3 * sizeof(float);
+    const VkDeviceSize rgb_in_bytes = VkDeviceSize(max_rgb_in_h + max_band_h) * W_out * 3 * sizeof(float);
     const VkDeviceSize rgb_out_bytes = VkDeviceSize(max_band_h) * W_out * 3 * sizeof(float);
-    const VkDeviceSize tile_stats_bytes = VkDeviceSize(nr_band_cap) * nc * 136 * sizeof(uint32_t);
+    const VkDeviceSize tile_stats_hdr_bytes = VkDeviceSize(nr_band_cap) * nc * heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t);
+    const VkDeviceSize tile_stats_bytes = VkDeviceSize(nr_band_cap) * nc * heraw_m5a::kM5aTotalU32PerTile * sizeof(uint32_t);
     const VkDeviceSize params_bytes = VkDeviceSize(48 + N * 16) * sizeof(float);
     const VkDeviceSize raw_full_bytes = VkDeviceSize(H1) * W1 * sizeof(float);
     const VkDeviceSize flow_full_bytes = VkDeviceSize(std::max(1, Hh)) * std::max(1, Wh) * 4 * sizeof(float);
@@ -2250,8 +2440,8 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
 
     VulkanEngine::GpuBuf b_dummy, b_params, b_rgb_in, b_rgb_out, b_gm, b_tstats, b_wstats, b_fcomp, b_raw, b_flow, b_stage;
     const VkDeviceSize stage_bytes = std::max({
-        rgb_in_bytes + fcomp_bytes,
-        rgb_out_bytes + wg_stats_bytes + tile_stats_bytes,
+        VkDeviceSize(max_rgb_in_h) * W_out * 3 * sizeof(float) + fcomp_bytes,
+        rgb_out_bytes + wg_stats_bytes + tile_stats_hdr_bytes,
         raw_full_bytes + flow_full_bytes,
         params_bytes
     });
@@ -2338,8 +2528,11 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
     uint32_t q_div = 1u;
     while (q_div * 16u < uint32_t(std::max(1, N))) q_div <<= 1;
     const float q_scale = 1.0f / float(q_div);
-    const float cy_opt = 0.5f * float(H1), cx_opt = 0.5f * float(W1);
-    const float inv_ropt = 1.0f / std::max(1.0f, std::max(cy_opt, cx_opt));
+    const int eff_fh = (job.full_H1 > 0) ? job.full_H1 : H1;
+    const int eff_fw = (job.full_W1 > 0) ? job.full_W1 : W1;
+    const float cy_opt = 0.5f * float(eff_fh) - float(job.origin_y);
+    const float cx_opt = 0.5f * float(eff_fw) - float(job.origin_x);
+    const float inv_ropt = 1.0f / std::max(1.0f, 0.5f * float(std::max(eff_fh, eff_fw)));
 
     {
         float* p = (float*)b_stage.mapped;
@@ -2418,18 +2611,11 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
         sy1 = std::max(sy0, std::min(H1 - 1, int(std::ceil(yb_hi + bounds[n][1])) + 2));
     };
 
-    auto run_scatter_band = [&](int band_y0, int band_h, int tr_b0, int nr_band,
-                                int rgb_in_y0, int rgb_in_h, bool is_it0, bool zero_gm_only) -> bool {
-        const uint32_t ts_u32 = uint32_t(nr_band * nc * 136);
-        const uint32_t gm_u32 = zero_gm_only ? 0u : uint32_t(band_h * W_out * 6);
-        begin_cb();
-        bind_and_dispatch(K_M5A_ZERO_U32, {&b_tstats}, &ts_u32, sizeof(uint32_t), (ts_u32 + 255) / 256, 1);
-        if (gm_u32 > 0) {
-            bind_and_dispatch(K_M5A_ZERO_U32, {&b_gm}, &gm_u32, sizeof(uint32_t), (gm_u32 + 255) / 256, 1);
-        }
-        if (!submit_wait()) return false;
-
+    auto run_scatter_parity = [&](int band_y0, int band_h, int tr_b0, int nr_band,
+                                  int rgb_in_y0, int rgb_in_h, int parity_sel,
+                                  bool is_it0, bool zero_gm_only, bool eval_gls_mode, float t_sh) -> bool {
         for (int n = 0; n < N; ++n) {
+            if (parity_sel >= 0 && (((n + 1) >> 1) & 1) != parity_sel) continue;
             int sy0, sy1, hy0, hy1;
             slice_bounds(n, band_y0, band_h, sy0, sy1, hy0, hy1);
             const int sy_cnt = sy1 - sy0 + 1;
@@ -2468,8 +2654,8 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
             PC_M5aScatter pc{
                 H1, W1, Hh, Wh, H_out, W_out, scale, tile,
                 nr, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, rgb_in_h,
-                sy0, sy_cnt, hy0, hy_cnt, n, is_it0 ? 1 : 0, zero_gm_only ? 1 : 0, 0,
-                v_scale, job.quad, q_scale, 0.0f
+                sy0, sy_cnt, hy0, hy_cnt, n, is_it0 ? 1 : 0, zero_gm_only ? 1 : 0, eval_gls_mode ? 1 : 0,
+                v_scale, job.quad, q_scale, t_sh
             };
             bind_and_dispatch(K_M5A_SCATTER, {&b_raw, &b_flow, &b_rgb_in, &b_gm, &b_tstats, &b_params},
                               &pc, sizeof(pc), (uint32_t)((W1 + 15) / 16), (uint32_t)((sy_cnt + 15) / 16));
@@ -2478,11 +2664,30 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
         return true;
     };
 
+    auto run_scatter_band = [&](int band_y0, int band_h, int tr_b0, int nr_band,
+                                int rgb_in_y0, int rgb_in_h, bool is_it0, bool zero_gm_only) -> bool {
+        const uint32_t ts_u32 = uint32_t(nr_band * nc * heraw_m5a::kM5aTileStatsStride);
+        const uint32_t gm_u32 = zero_gm_only ? 0u : uint32_t(band_h * W_out * 6);
+        begin_cb();
+        bind_and_dispatch(K_M5A_ZERO_U32, {&b_tstats}, &ts_u32, sizeof(uint32_t), (ts_u32 + 255) / 256, 1);
+        if (gm_u32 > 0) {
+            bind_and_dispatch(K_M5A_ZERO_U32, {&b_gm}, &gm_u32, sizeof(uint32_t), (gm_u32 + 255) / 256, 1);
+        }
+        if (!submit_wait()) return false;
+        return run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, -1, is_it0, zero_gm_only, false, 0.0f);
+    };
+
     const float dof_factor = (N >= 2) ? (float(N - 1) / float(N)) : 0.35f;
     const float tau_morozov = dof_factor * job.morozov_target;
     const float k_pi_g = (scale == 1) ? 0.12f : 0.10f;
     const float k_pi_c_coarse = (scale == 1) ? 0.08f : 0.03f;
     const float k_pi_c = (scale == 1) ? 0.45f : 0.20f;
+    int m_prop_cnt = 0;
+    for (int n = 0; n < N; ++n) if ((((n + 1) >> 1) & 1) == 0) ++m_prop_cnt;
+    const float prop_ratio = (N >= 2) ? (float(m_prop_cnt) / float(N)) : 1.0f;
+    const float n_eff_mod = (N >= 2) ? std::clamp((float(N) - 1.0f) / 1.5f, 0.0f, 1.0f) : 0.0f;
+    const float k_gls = heraw_m5a::kM5aGlsGateK * ((job.morozov_target > 1.5f) ? std::sqrt(job.morozov_target) : 1.0f);
+    const float t_shared = heraw_m5a::kM5aSharedVarRatio;
     float sat0_m5a = 1.0e9f;
     if (job.frame_saturation_levels && std::isfinite(job.frame_saturation_levels[0]) && job.frame_saturation_levels[0] > 0.0f) {
         sat0_m5a = job.frame_saturation_levels[0];
@@ -2507,7 +2712,7 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
                 job.out_err = "Vulkan M5-A initial chi2 failed";
                 return false;
             }
-            const VkDeviceSize tsz = VkDeviceSize(nr_band) * nc * 136 * sizeof(uint32_t);
+            const VkDeviceSize tsz = VkDeviceSize(nr_band) * nc * heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t);
             begin_cb();
             VkBufferCopy ct{0, 0, tsz};
             vk.fpCmdCopyBuffer(vk.cmd, b_tstats.buf, b_stage.buf, 1, &ct);
@@ -2515,7 +2720,7 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
             if (!submit_wait()) return false;
             const uint32_t* ts = (const uint32_t*)b_stage.mapped;
             for (int t = 0; t < nr_band * nc; ++t) {
-                const uint32_t* tp = ts + t * 136;
+                const uint32_t* tp = ts + size_t(t) * heraw_m5a::kM5aTileStatsStride;
                 if (tp[5] > 0) {
                     before_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
                     before_cnt += tp[5];
@@ -2537,57 +2742,129 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
                 const int rgb_in_h = std::min(H_out, band_y0 + band_h + 6) - rgb_in_y0;
                 const int wg_y = (band_h + 15) / 16;
 
-                if (!upload_rgb_band(band_y0, rgb_in_y0, rgb_in_h, seam_rows) ||
-                    !run_scatter_band(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, it == 0, false)) {
-                    job.out_err = "Vulkan M5-A scatter failed";
+                if (!upload_rgb_band(band_y0, rgb_in_y0, rgb_in_h, seam_rows)) {
+                    job.out_err = "Vulkan M5-A band upload failed";
                     return false;
                 }
-
+                const uint32_t ts_all_u32 = uint32_t(nr_band * nc * heraw_m5a::kM5aTotalU32PerTile);
+                const uint32_t gm_u32 = uint32_t(band_h * W_out * 6);
                 begin_cb();
-                PC_M5aUpdate u_pc{
-                    H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
-                    tau_morozov, v_scale, job.read_variance, job.shot, job.quad, k_pi_g, k_pi_c_coarse, k_pi_c,
-                    sat0_m5a, job.wb_r, job.wb_b
-                };
-                bind_and_dispatch(K_M5A_UPDATE, {&b_rgb_in, &b_gm, &b_tstats, &b_rgb_out, &b_wstats},
-                                  &u_pc, sizeof(u_pc), (uint32_t)wg_x, (uint32_t)wg_y);
-
-                const VkDeviceSize out_sz = VkDeviceSize(band_h) * row_floats * sizeof(float);
-                const VkDeviceSize wg_sz = VkDeviceSize(wg_x) * wg_y * 2 * sizeof(float);
-                const VkDeviceSize ts_sz = (it == 0) ? (VkDeviceSize(nr_band) * nc * 136 * sizeof(uint32_t)) : 0;
-                VkBufferCopy co{0, 0, out_sz};
-                VkBufferCopy cw{0, out_sz, wg_sz};
-                vk.fpCmdCopyBuffer(vk.cmd, b_rgb_out.buf, b_stage.buf, 1, &co);
-                vk.fpCmdCopyBuffer(vk.cmd, b_wstats.buf, b_stage.buf, 1, &cw);
-                if (ts_sz > 0) {
-                    VkBufferCopy ct{0, out_sz + wg_sz, ts_sz};
-                    vk.fpCmdCopyBuffer(vk.cmd, b_tstats.buf, b_stage.buf, 1, &ct);
+                bind_and_dispatch(K_M5A_ZERO_U32, {&b_tstats}, &ts_all_u32, sizeof(uint32_t), (ts_all_u32 + 255) / 256, 1);
+                if (N >= 2) {
+                    bind_and_dispatch(K_M5A_ZERO_U32, {&b_gm}, &gm_u32, sizeof(uint32_t), (gm_u32 + 255) / 256, 1);
                 }
-                mem_barrier();
-                if (!submit_wait()) { job.out_err = "Vulkan M5-A update failed"; return false; }
+                if (!submit_wait()) return false;
 
-                const uint8_t* mapped = (const uint8_t*)b_stage.mapped;
-                const int next_seam = std::min(6, band_h);
-                std::memcpy(seam_prev6.data(),
-                            job.rgb + size_t(band_y0 + band_h - next_seam) * row_floats,
-                            size_t(next_seam) * row_floats * sizeof(float));
-                seam_rows = next_seam;
-                std::memcpy(job.rgb + size_t(band_y0) * row_floats, mapped, (size_t)out_sz);
+                if (N >= 2) {
+                    if (!run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, 0, it == 0, false, false, t_shared)) {
+                        job.out_err = "Vulkan M5-A even scatter failed";
+                        return false;
+                    }
+                    begin_cb();
+                    PC_M5aUpdate p_pc{
+                        H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
+                        tau_morozov, v_scale, job.read_variance, job.shot, job.quad,
+                        k_pi_g * prop_ratio, k_pi_c_coarse * prop_ratio, k_pi_c * prop_ratio,
+                        sat0_m5a, job.wb_r, job.wb_b, 1, k_gls, t_shared, n_eff_mod
+                    };
+                    bind_and_dispatch(K_M5A_UPDATE, {&b_rgb_in, &b_gm, &b_tstats, &b_rgb_out, &b_wstats},
+                                      &p_pc, sizeof(p_pc), (uint32_t)wg_x, (uint32_t)wg_y);
+                    VkBufferCopy cc_cand{0, VkDeviceSize(rgb_in_h) * row_floats * sizeof(float), VkDeviceSize(band_h) * row_floats * sizeof(float)};
+                    vk.fpCmdCopyBuffer(vk.cmd, b_rgb_out.buf, b_rgb_in.buf, 1, &cc_cand);
+                    mem_barrier();
+                    if (!submit_wait()) { job.out_err = "Vulkan M5-A propose failed"; return false; }
 
-                const float* wgs = (const float*)(mapped + out_sz);
-                for (int w = 0; w < wg_x * wg_y; ++w) {
-                    total_rms_sq += double(wgs[w * 2 + 0]);
-                    const size_t dc = size_t(wgs[w * 2 + 1] + 0.5f);
-                    total_chg += dc;
-                    iter_chg += dc;
-                }
-                if (it == 0) {
-                    const uint32_t* ts = (const uint32_t*)(mapped + out_sz + wg_sz);
-                    for (int t = 0; t < nr_band * nc; ++t) {
-                        const uint32_t* tp = ts + t * 136;
-                        if (tp[5] > 0) {
-                            before_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
-                            before_cnt += tp[5];
+                    if (!run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, 1, it == 0, false, true, t_shared)) {
+                        job.out_err = "Vulkan M5-A odd scatter failed";
+                        return false;
+                    }
+
+                    begin_cb();
+                    PC_M5aUpdate f_pc{
+                        H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
+                        tau_morozov, v_scale, job.read_variance, job.shot, job.quad, k_pi_g, k_pi_c_coarse, k_pi_c,
+                        sat0_m5a, job.wb_r, job.wb_b, 2, k_gls, t_shared, n_eff_mod
+                    };
+                    bind_and_dispatch(K_M5A_UPDATE, {&b_rgb_in, &b_gm, &b_tstats, &b_rgb_out, &b_wstats},
+                                      &f_pc, sizeof(f_pc), (uint32_t)(nr_band * nc), 1);
+                    PC_M5aUpdate u_pc{
+                        H_out, W_out, scale, tile, nc, nr_band, tr_b0, band_y0, band_h, rgb_in_y0, wg_x, q_scale,
+                        tau_morozov, v_scale, job.read_variance, job.shot, job.quad, k_pi_g, k_pi_c_coarse, k_pi_c,
+                        sat0_m5a, job.wb_r, job.wb_b, 0, k_gls, t_shared, n_eff_mod
+                    };
+                    bind_and_dispatch(K_M5A_UPDATE, {&b_rgb_in, &b_gm, &b_tstats, &b_rgb_out, &b_wstats},
+                                      &u_pc, sizeof(u_pc), (uint32_t)wg_x, (uint32_t)wg_y);
+
+                    const VkDeviceSize out_sz = VkDeviceSize(band_h) * row_floats * sizeof(float);
+                    const VkDeviceSize wg_sz = VkDeviceSize(wg_x) * wg_y * 2 * sizeof(float);
+                    const VkDeviceSize ts_sz = (it == 0) ? (VkDeviceSize(nr_band) * nc * heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t)) : 0;
+                    VkBufferCopy co{0, 0, out_sz};
+                    VkBufferCopy cw{0, out_sz, wg_sz};
+                    vk.fpCmdCopyBuffer(vk.cmd, b_rgb_out.buf, b_stage.buf, 1, &co);
+                    vk.fpCmdCopyBuffer(vk.cmd, b_wstats.buf, b_stage.buf, 1, &cw);
+                    if (ts_sz > 0) {
+                        VkBufferCopy ct{0, out_sz + wg_sz, ts_sz};
+                        vk.fpCmdCopyBuffer(vk.cmd, b_tstats.buf, b_stage.buf, 1, &ct);
+                    }
+                    mem_barrier();
+                    if (!submit_wait()) { job.out_err = "Vulkan M5-A update failed"; return false; }
+
+                    const uint8_t* mapped = (const uint8_t*)b_stage.mapped;
+                    const int next_seam = std::min(6, band_h);
+                    std::memcpy(seam_prev6.data(),
+                                job.rgb + size_t(band_y0 + band_h - next_seam) * row_floats,
+                                size_t(next_seam) * row_floats * sizeof(float));
+                    seam_rows = next_seam;
+                    std::memcpy(job.rgb + size_t(band_y0) * row_floats, mapped, (size_t)out_sz);
+
+                    const float* wgs = (const float*)(mapped + out_sz);
+                    for (int w = 0; w < wg_x * wg_y; ++w) {
+                        total_rms_sq += double(wgs[w * 2 + 0]);
+                        const size_t dc = size_t(wgs[w * 2 + 1] + 0.5f);
+                        total_chg += dc;
+                        iter_chg += dc;
+                    }
+                    if (it == 0) {
+                        const uint32_t* ts = (const uint32_t*)(mapped + out_sz + wg_sz);
+                        for (int t = 0; t < nr_band * nc; ++t) {
+                            const uint32_t* tp = ts + size_t(t) * heraw_m5a::kM5aTileStatsStride;
+                            if (tp[5] > 0) {
+                                before_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
+                                before_cnt += tp[5];
+                            }
+                            if (tp[140] > 0) {
+                                ++job.out_gls_total_tiles;
+                                if (tp[141] > 0) ++job.out_gls_active_tiles;
+                            }
+                            if (job.retain_tile_stats) {
+                                std::memcpy(job.out_tile_stats_it0.data() + size_t(tr_b0 * nc + t) * heraw_m5a::kM5aTileStatsStride,
+                                            tp, heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t));
+                            }
+                        }
+                    }
+                } else {
+                    if (!run_scatter_parity(band_y0, band_h, tr_b0, nr_band, rgb_in_y0, rgb_in_h, -1, it == 0, true, false, 0.0f)) {
+                        job.out_err = "Vulkan M5-A single-frame scatter failed";
+                        return false;
+                    }
+                    if (it == 0) {
+                        const VkDeviceSize tsz = VkDeviceSize(nr_band) * nc * heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t);
+                        begin_cb();
+                        VkBufferCopy ct{0, 0, tsz};
+                        vk.fpCmdCopyBuffer(vk.cmd, b_tstats.buf, b_stage.buf, 1, &ct);
+                        mem_barrier();
+                        if (!submit_wait()) return false;
+                        const uint32_t* ts = (const uint32_t*)b_stage.mapped;
+                        for (int t = 0; t < nr_band * nc; ++t) {
+                            const uint32_t* tp = ts + size_t(t) * heraw_m5a::kM5aTileStatsStride;
+                            if (tp[5] > 0) {
+                                before_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
+                                before_cnt += tp[5];
+                            }
+                            if (job.retain_tile_stats) {
+                                std::memcpy(job.out_tile_stats_it0.data() + size_t(tr_b0 * nc + t) * heraw_m5a::kM5aTileStatsStride,
+                                            tp, heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t));
+                            }
                         }
                     }
                 }
@@ -2684,7 +2961,7 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
                 job.out_err = "Vulkan M5-A after chi2 failed";
                 return false;
             }
-            const VkDeviceSize tsz = VkDeviceSize(nr_band) * nc * 136 * sizeof(uint32_t);
+            const VkDeviceSize tsz = VkDeviceSize(nr_band) * nc * heraw_m5a::kM5aTileStatsStride * sizeof(uint32_t);
             begin_cb();
             VkBufferCopy ct{0, 0, tsz};
             vk.fpCmdCopyBuffer(vk.cmd, b_tstats.buf, b_stage.buf, 1, &ct);
@@ -2692,7 +2969,7 @@ inline bool run_m5a_gls_gpu(M5aGlsGpuJob& job) {
             if (!submit_wait()) return false;
             const uint32_t* ts = (const uint32_t*)b_stage.mapped;
             for (int t = 0; t < nr_band * nc; ++t) {
-                const uint32_t* tp = ts + t * 136;
+                const uint32_t* tp = ts + size_t(t) * heraw_m5a::kM5aTileStatsStride;
                 if (tp[5] > 0) {
                     after_chi2 += (double(tp[4]) * 4294967296.0 + double(tp[3])) / 256.0;
                     after_cnt += tp[5];
@@ -2746,9 +3023,11 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
     std::lock_guard<std::mutex> lk(vk.mtx);
 
     const int H = job.H, W = job.W;
-    constexpr int CORE = 40;
-    const int nr = (H + CORE - 1) / CORE;
-    const int nc = (W + CORE - 1) / CORE;
+    constexpr int STEP = heraw_m5b::kPouStep;
+    const int n_strips = (H + STEP - 1) / STEP;
+    const int nr = n_strips + 1;
+    const int nc = (W + STEP - 1) / STEP + 1;
+    const int nc_40 = (W + 39) / 40;
     const float sig_tgt = (job.out_scale == 2) ? 0.50f : 0.36f;
     const float psf_sigma_tile = (job.out_scale == 2) ? job.psf_sigma_2x : (0.5f * job.psf_sigma_2x);
     const float max_boost = 1.0f + 0.24f * std::sqrt(float(job.psf_iters)) * str;
@@ -2760,19 +3039,20 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
 
     const VkDeviceSize ssbo_cap = std::min<VkDeviceSize>(vk.max_ssbo_range, VkDeviceSize(128ULL << 20));
     const int max_in_rows = std::max(64, int(ssbo_cap / VkDeviceSize(std::max(1, W * 12))));
-    const int nr_band_cap = std::max(1, std::min({nr, 16, std::max(1, (max_in_rows - 24) / CORE)}));
-    const int max_band_h = std::min(H, nr_band_cap * CORE);
-    const int max_in_h = std::min(H, std::max(64, max_band_h + 24));
+    const int nq_band_cap = std::max(1, std::min({n_strips, (W <= 4096 ? 64 : 16), std::max(1, (max_in_rows - 64) / STEP)}));
+    const int max_band_h = std::min(H, nq_band_cap * STEP);
+    const int max_in_h = std::min(H, std::max(64, max_band_h + 64));
     const size_t row_floats = size_t(W) * 3;
     const VkDeviceSize in_bytes = VkDeviceSize(max_in_h) * row_floats * sizeof(float);
     const VkDeviceSize out_bytes = VkDeviceSize(max_band_h) * row_floats * sizeof(float);
+    const int eff_full_h = (job.full_H > 0) ? job.full_H : H;
     const size_t otf_floats = has_complex_otf ? zones.size() * kZoneOtfFloats : 0;
-    const size_t fb_zone_off = 132 + zones.size() * 8 + otf_floats;
+    const size_t fb_zone_off = 134 + zones.size() * 8 + otf_floats;
     const size_t tile_meta_off = fb_zone_off + fb_zones.size() * 8;
     const VkDeviceSize params_bytes = VkDeviceSize(tile_meta_off + size_t(nr) * size_t(nc) * 2) * sizeof(float);
     const VkDeviceSize focus_bytes = (job.focus_half && job.focus_h > 0 && job.focus_w > 0)
         ? VkDeviceSize(job.focus_h) * job.focus_w * sizeof(float) : 64;
-    const VkDeviceSize tact_bytes = VkDeviceSize(nr_band_cap) * nc * sizeof(float);
+    const VkDeviceSize tact_bytes = VkDeviceSize(nq_band_cap + 1) * nc * sizeof(float);
     const int wg_x = (W + 15) / 16, max_wg_y = (max_band_h + 15) / 16;
     const VkDeviceSize wg_bytes = VkDeviceSize(wg_x) * max_wg_y * 2 * sizeof(float);
 
@@ -2867,15 +3147,17 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
             p[64 + k] = float(std::sin(two_pi_64 * k));
         }
         for (int k = 0; k < 4; ++k) p[128 + k] = job.dir_ident_gate[(size_t)k];
+        p[132] = float(eff_full_h);
+        p[133] = float(job.origin_y);
         for (size_t z = 0; z < zones.size(); ++z) {
-            float* zp = p + 132 + z * 8;
+            float* zp = p + 134 + z * 8;
             zp[0] = zones[z].cx; zp[1] = zones[z].cy;
             zp[2] = zones[z].sigma_major_px; zp[3] = zones[z].sigma_minor_px;
             zp[4] = zones[z].angle_rad;
             zp[5] = zones[z].sigma_rgb_px[0]; zp[6] = zones[z].sigma_rgb_px[1]; zp[7] = zones[z].sigma_rgb_px[2];
         }
         if (has_complex_otf) {
-            float* otf_p = p + 132 + zones.size() * 8;
+            float* otf_p = p + 134 + zones.size() * 8;
             for (size_t z = 0; z < zones.size(); ++z) {
                 for (int ch = 0; ch < 3; ++ch) {
                     float* dst_ch = otf_p + (z * 3 + size_t(ch)) * (64 * 33 * 2);
@@ -2904,9 +3186,13 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
         const float f_scale_x = has_half_grid ? (float(job.focus_w) / float(W)) : 0.0f;
         float* tm = p + tile_meta_off;
         for (int tr = 0; tr < nr; ++tr) {
-            const int core_top = tr * CORE, core_bot = std::min(H, core_top + CORE);
+            const int tile_y0 = tr * STEP - STEP;
+            const int core_top = std::clamp(tile_y0 + 12, 0, H - 1);
+            const int core_bot = std::clamp(tile_y0 + 52, core_top + 1, H);
             for (int tc = 0; tc < nc; ++tc) {
-                const int core_left = tc * CORE, core_right = std::min(W, core_left + CORE);
+                const int tile_x0 = tc * STEP - STEP;
+                const int core_left = std::clamp(tile_x0 + 12, 0, W - 1);
+                const int core_right = std::clamp(tile_x0 + 52, core_left + 1, W);
                 float tile_n_eff = (job.n_eff_burst >= 0.0f) ? job.n_eff_burst : 8.0f;
                 float tile_phi = 1.0f;
                 if (has_half_grid && (job.n_eff_half != nullptr || job.phi_half != nullptr)) {
@@ -2934,8 +3220,10 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
                 const float ph_gate = (job.out_scale == 2 && job.phi_half != nullptr)
                     ? std::clamp(tile_phi * (1.0f / 0.35f), 0.0f, 1.0f) : 1.0f;
                 const size_t g_ti = size_t(tr) * size_t(nc) + size_t(tc);
+                const int tr40 = std::clamp(job.origin_y + (core_top + core_bot) / 2, 0, eff_full_h - 1) / 40;
+                const int tc40 = std::clamp((core_left + core_right) / 2, 0, W - 1) / 40;
                 tm[2 * g_ti + 0] = job.photo_shelf_k * ne_gate * ph_gate;
-                tm[2 * g_ti + 1] = (!job.nlens_tile_mask || job.nlens_tile_mask[g_ti] != 0) ? 1.0f : 0.0f;
+                tm[2 * g_ti + 1] = (!job.nlens_tile_mask || job.nlens_tile_mask[size_t(tr40) * nc_40 + tc40] != 0) ? 1.0f : 0.0f;
             }
         }
         begin_cb();
@@ -2955,7 +3243,7 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
     }
 
     const int has_focus = (job.focus_half && job.focus_h > 0 && job.focus_w > 0 && !job.is_astro) ? 1 : 0;
-    const int n_batches = (nr + nr_band_cap - 1) / nr_band_cap;
+    const int n_batches = (n_strips + nq_band_cap - 1) / nq_band_cap;
     auto refl_y_fn = [&](int i) {
         if (H <= 1) return 0;
         while (i < 0 || i >= H) {
@@ -2964,60 +3252,81 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
         }
         return i;
     };
-    std::vector<float> seam_prev52(52 * row_floats, 0.0f);
+    std::vector<float> seam_prev64(64 * row_floats, 0.0f);
     int seam_rows = 0;
     double total_rms_sq = 0.0;
     size_t total_chg = 0;
 
     for (int b = 0; b < n_batches; ++b) {
-        const int tr_b0 = b * nr_band_cap, tr_b1 = std::min(nr, tr_b0 + nr_band_cap);
-        const int nr_band = tr_b1 - tr_b0;
-        const int band_y0 = tr_b0 * CORE;
-        const int band_h = std::min(H - band_y0, nr_band * CORE);
-        const int last_tile_top = band_y0 + (nr_band - 1) * CORE;
-        const int refl_y = (last_tile_top + 51 >= H) ? refl_y_fn(last_tile_top + 51) : band_y0;
-        const int in_y0 = std::max(0, std::min(band_y0 - 12, refl_y));
-        const int in_h = std::min(H, band_y0 + band_h + 12) - in_y0;
+        const int qb0 = b * nq_band_cap;
+        const int nq_band = std::min(n_strips - qb0, nq_band_cap);
+        const int nr_band = nq_band + 1;
+        const int tr_b0 = qb0;
+        const int band_y0 = qb0 * STEP;
+        const int band_h = std::min(H - band_y0, nq_band * STEP);
+        int min_gy = std::max(0, band_y0 - 32);
+        int max_gy = std::min(H - 1, band_y0 + band_h - 1);
+        for (int y = band_y0 - 32; y <= band_y0 + nq_band * STEP + 31; ++y) {
+            const int ry = refl_y_fn(y);
+            min_gy = std::min(min_gy, ry);
+            max_gy = std::max(max_gy, ry);
+        }
+        const int in_y0 = min_gy;
+        const int in_h = max_gy - min_gy + 1;
         const int wg_y = (band_h + 15) / 16;
 
         float* st = (float*)b_stage.mapped;
-        const int seam_copy = std::min(seam_rows, band_y0 - in_y0);
+        const int seam_copy = std::min(seam_rows, std::max(0, band_y0 - in_y0));
         if (seam_copy > 0) {
             const int src_row = std::max(0, seam_rows - seam_copy);
-            std::memcpy(st, seam_prev52.data() + size_t(src_row) * row_floats, size_t(seam_copy) * row_floats * sizeof(float));
+            std::memcpy(st, seam_prev64.data() + size_t(src_row) * row_floats, size_t(seam_copy) * row_floats * sizeof(float));
         }
         const int tail_rows = in_h - seam_copy;
         if (tail_rows > 0) {
             std::memcpy(st + size_t(seam_copy) * row_floats,
-                        job.rgb + size_t(band_y0) * row_floats,
+                        job.rgb + size_t(in_y0 + seam_copy) * row_floats,
                         size_t(tail_rows) * row_floats * sizeof(float));
         }
         const VkDeviceSize cur_in_sz = VkDeviceSize(in_h) * row_floats * sizeof(float);
         const VkDeviceSize cur_out_sz = VkDeviceSize(band_h) * row_floats * sizeof(float);
         const VkDeviceSize cur_wg_sz = VkDeviceSize(wg_x) * wg_y * 2 * sizeof(float);
+        const uint32_t dec_u32 = uint32_t(size_t(band_h) * row_floats);
+        const uint32_t tact_u32 = uint32_t(size_t(nr_band) * nc);
 
         begin_cb();
         VkBufferCopy ci{0, 0, cur_in_sz};
         vk.fpCmdCopyBuffer(vk.cmd, b_stage.buf, b_in.buf, 1, &ci);
         mem_barrier();
+        bind_and_dispatch(K_M5A_ZERO_U32, {&b_dec}, &dec_u32, sizeof(uint32_t), (dec_u32 + 255) / 256, 1);
+        bind_and_dispatch(K_M5A_ZERO_U32, {&b_tact}, &tact_u32, sizeof(uint32_t), (tact_u32 + 255) / 256, 1);
 
-        PC_M5bFft fpc{
-            H, W, band_y0, band_h, in_y0, in_h, nr_band, nc,
-            job.out_scale, job.olpf_mode, job.is_astro ? 1 : 0, int(zones.size()),
-            has_focus ? job.focus_h : 0, has_focus ? job.focus_w : 0, job.psf_iters, has_complex_otf ? 1 : 0,
-            str, psf_sigma_tile, job.read_variance, job.shot, job.quad, max_boost, sig_tgt, job.m5a_gamma,
-            job.photo_shelf_k, job.includes_pix_ap ? 1 : 0,
-            tr_b0, int(fb_zones.size()),
-            job.wb_r, job.wb_b
-        };
-        bind_and_dispatch(K_M5B_FFT64, {&b_in, &b_params, &b_focus, &b_dec, &b_tact},
-                          &fpc, sizeof(fpc), (uint32_t)(nr_band * nc), 1);
+        for (int py = 0; py < 2; ++py) {
+            for (int px = 0; px < 2; ++px) {
+                const int pr_cnt = (nr_band - py + 1) / 2;
+                const int pc_cnt = (nc - px + 1) / 2;
+                const int p_tot = pr_cnt * pc_cnt;
+                if (p_tot <= 0) continue;
+                PC_M5bFft fpc{
+                    H, W, band_y0, band_h, in_y0, in_h, nr_band, nc,
+                    job.out_scale, job.olpf_mode, job.is_astro ? 1 : 0, int(zones.size()),
+                    has_focus ? job.focus_h : 0, has_focus ? job.focus_w : 0, job.psf_iters, has_complex_otf ? 1 : 0,
+                    str, psf_sigma_tile, job.read_variance, job.shot, job.quad, max_boost, sig_tgt, job.m5a_gamma,
+                    job.photo_shelf_k, job.includes_pix_ap ? 1 : 0,
+                    tr_b0, int(fb_zones.size()),
+                    job.wb_r, job.wb_b,
+                    (py << 1) | px, job.m5a_alpha
+                };
+                bind_and_dispatch(K_M5B_FFT64, {&b_in, &b_params, &b_focus, &b_dec, &b_tact},
+                                  &fpc, sizeof(fpc), (uint32_t)p_tot, 1);
+            }
+        }
 
         PC_M5bClamp cpc{
             H, W, band_y0, band_h, in_y0, in_h, nr_band, nc,
             has_focus ? job.focus_h : 0, has_focus ? job.focus_w : 0, has_focus, wg_x,
             job.read_variance, job.shot, job.quad, job.wb_r,
-            job.wb_b, job.sat0
+            job.wb_b, job.sat0,
+            psf_sigma_tile, str, job.out_scale, job.is_astro ? 1 : 0
         };
         bind_and_dispatch(K_M5B_CLAMP, {&b_in, &b_dec, &b_tact, &b_focus, &b_wstats},
                           &cpc, sizeof(cpc), (uint32_t)wg_x, (uint32_t)wg_y);
@@ -3029,14 +3338,14 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
         mem_barrier();
         if (!submit_wait()) { job.out_err = "Vulkan M5-B band dispatch failed"; return false; }
 
-        const int keep_old = std::max(0, std::min(seam_rows, 52 - band_h));
+        const int keep_old = std::max(0, std::min(seam_rows, 64 - band_h));
         if (keep_old > 0) {
-            std::memmove(seam_prev52.data(),
-                         seam_prev52.data() + size_t(seam_rows - keep_old) * row_floats,
+            std::memmove(seam_prev64.data(),
+                         seam_prev64.data() + size_t(seam_rows - keep_old) * row_floats,
                          size_t(keep_old) * row_floats * sizeof(float));
         }
-        const int copy_cur = std::min(52 - keep_old, band_h);
-        std::memcpy(seam_prev52.data() + size_t(keep_old) * row_floats,
+        const int copy_cur = std::min(64 - keep_old, band_h);
+        std::memcpy(seam_prev64.data() + size_t(keep_old) * row_floats,
                     job.rgb + size_t(band_y0 + band_h - copy_cur) * row_floats,
                     size_t(copy_cur) * row_floats * sizeof(float));
         seam_rows = keep_old + copy_cur;
@@ -3514,6 +3823,103 @@ inline bool run_silicon_cleanup_gpu(SiliconCleanupGpuJob& job) {
     job.out_rms_update = std::sqrt(tot_rms / std::max<size_t>(1, n_1x * N));
     job.out_peak_scratch_bytes = (size_t(n_half) * 3 + size_t(N) * (n_1x + 4 * H1 + 4 * W1) + n_1x) * sizeof(float);
     return true;
+}
+
+inline bool run_v3_odd_huber_v2_diag_gpu(V3OddHuberDiagGpuJob& job) {
+    auto& vk = detail::global_vulkan();
+    if (!vk.ensure_init()) { job.out_err = vk.init_err; return false; }
+    std::lock_guard<std::mutex> run_lk(vk.mtx);
+    if (job.pc.H <= 0 || job.pc.W <= 0 || job.pc.Hh <= 0 || job.pc.Wh <= 0 ||
+        !job.in_dRB_interleaved || !job.in_G || !job.guide_half_f4 || !job.cov_lut || !job.out_dRB_interleaved) {
+        job.out_err = "Invalid V3OddHuberDiagGpuJob inputs";
+        return false;
+    }
+    const size_t n_px = size_t(job.pc.H) * size_t(job.pc.W);
+    const size_t n_half = size_t(job.pc.Hh) * size_t(job.pc.Wh);
+    const size_t n_lut = std::max<size_t>(108, job.cov_lut_floats);
+    detail::VulkanEngine::GpuBuf b_in, b_out, b_g, b_gh, b_lut, b_diag;
+    if (!vk.alloc_buf(b_in,   n_px * 2 * sizeof(float), true) ||
+        !vk.alloc_buf(b_out,  n_px * 2 * sizeof(float), true) ||
+        !vk.alloc_buf(b_g,    n_px * sizeof(float),     true) ||
+        !vk.alloc_buf(b_gh,   n_half * 4 * sizeof(float), true) ||
+        !vk.alloc_buf(b_lut,  n_lut * sizeof(float),    true) ||
+        !vk.alloc_buf(b_diag, n_px * 8 * sizeof(float), true)) {
+        job.out_err = "Vulkan V3OddHuberDiagGpuJob allocation failed";
+        return false;
+    }
+    std::memcpy(b_in.mapped,  job.in_dRB_interleaved, n_px * 2 * sizeof(float));
+    std::memcpy(b_g.mapped,   job.in_G,               n_px * sizeof(float));
+    std::memcpy(b_gh.mapped,  job.guide_half_f4,      n_half * 4 * sizeof(float));
+    std::memcpy(b_lut.mapped, job.cov_lut,            n_lut * sizeof(float));
+
+    vk.fpResetDescriptorPool(vk.dev, vk.ds_pool, 0);
+    vk.fpResetCommandBuffer(vk.cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk.fpBeginCommandBuffer(vk.cmd, &bi);
+
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = vk.ds_pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &vk.ds_layout;
+    vk.fpAllocateDescriptorSets(vk.dev, &dsai, &ds);
+    const detail::VulkanEngine::GpuBuf* bufs[6] = {&b_in, &b_out, &b_g, &b_gh, &b_lut, &b_diag};
+    VkDescriptorBufferInfo dbi[6] = {};
+    VkWriteDescriptorSet wds[6] = {};
+    for (int i = 0; i < 6; ++i) {
+        dbi[i] = {bufs[i]->buf, 0, VK_WHOLE_SIZE};
+        wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds[i].dstSet = ds;
+        wds[i].dstBinding = uint32_t(i);
+        wds[i].descriptorCount = 1;
+        wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wds[i].pBufferInfo = &dbi[i];
+    }
+    vk.fpUpdateDescriptorSets(vk.dev, 6, wds, 0, nullptr);
+    PC_V3OddHuberV2 pc = job.pc;
+    if (job.out_diag_f8) pc.parity_mode = 1;
+    vk.fpCmdBindPipeline(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipes[detail::K_V3_ODD_HUBER]);
+    vk.fpCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipe_layout, 0, 1, &ds, 0, nullptr);
+    vk.fpCmdPushConstants(vk.cmd, vk.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vk.fpCmdDispatch(vk.cmd, uint32_t((pc.W + 15) / 16), uint32_t((pc.H + 15) / 16), 1);
+
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vk.fpCmdPipelineBarrier(vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    if (vk.fpEndCommandBuffer(vk.cmd) != VK_SUCCESS) { job.out_err = "vkEndCommandBuffer failed"; return false; }
+    vk.fpResetFences(vk.dev, 1, &vk.fence);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &vk.cmd;
+    if (vk.fpQueueSubmit(vk.queue, 1, &si, vk.fence) != VK_SUCCESS ||
+        vk.fpWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        job.out_err = "Vulkan k_v3_odd_huber diagnostic submit failed";
+        return false;
+    }
+    std::memcpy(job.out_dRB_interleaved, b_out.mapped, n_px * 2 * sizeof(float));
+    if (job.out_diag_f8) std::memcpy(job.out_diag_f8, b_diag.mapped, n_px * 8 * sizeof(float));
+    job.out_device_label = "Vulkan (" + vk.dev_name + ")";
+    job.out_kernel_name = "k_v3_odd_huber";
+    return true;
+}
+
+inline void release_gpu_transient_arenas() {}
+
+inline void reset_gpu_peak_alloc_bytes() {
+    auto& vk = detail::global_vulkan();
+    const uint64_t cur = vk.live_alloc_bytes.load(std::memory_order_relaxed);
+    vk.peak_alloc_bytes.store(cur, std::memory_order_relaxed);
+}
+
+inline uint64_t query_gpu_peak_alloc_bytes() {
+    auto& vk = detail::global_vulkan();
+    return vk.peak_alloc_bytes.load(std::memory_order_relaxed);
 }
 
 } // namespace heraw_gpu
