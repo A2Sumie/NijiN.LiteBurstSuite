@@ -376,6 +376,10 @@ struct UnpackedFrame {
     int shutter_kind = -1; // unknown, mechanical=0, electronic=1, global=2
     bool has_ois = false;
     float af_norm_x = -1.0f, af_norm_y = -1.0f;
+    float af_box_w = 0.0f, af_box_h = 0.0f;
+    bool af_has_box = false;
+    uint16_t af_area_mode = 0;
+    heraw_focus::AfSource af_source = heraw_focus::AfSource::None;
     float focal_mm = 0.0f, aperture = 0.0f, shutter_s = 0.0f;
     float iso = 0.0f, focus_distance_m = 0.0f, focus_step = -1.0f;
     float focal_opt_mm = 0.0f, focus_distance_low_m = 0.0f, focus_distance_high_m = 0.0f;
@@ -555,20 +559,39 @@ static void capture_frame_metadata(UnpackedFrame& uf, const libraw_data_t& d,
              uf.model.find("Z 9") != std::string::npos || uf.model.find("Z9") != std::string::npos) {
         uf.shutter_kind = 1;
     }
+    if (source_exif.focus_meta.af_2d.valid) {
+        const auto& a2 = source_exif.focus_meta.af_2d;
+        uf.af_norm_x = a2.norm_x;
+        uf.af_norm_y = a2.norm_y;
+        uf.af_box_w = a2.norm_w;
+        uf.af_box_h = a2.norm_h;
+        uf.af_has_box = a2.has_box;
+        uf.af_area_mode = a2.area_mode;
+        uf.af_source = a2.source;
+    }
     if (uf.make.find("Fuji") != std::string::npos || uf.make.find("FUJI") != std::string::npos) {
         const auto& f = d.makernotes.fuji;
         if (f.ShutterType <= 3) uf.shutter_kind = f.ShutterType == 0 || f.ShutterType == 3 ? 0 : 1;
-        if (f.FocusPixel[0] != 65535 && f.FocusPixel[1] != 65535) {
-            uf.af_norm_x = (float)f.FocusPixel[0] / std::max(1, uf.W);
-            uf.af_norm_y = (float)f.FocusPixel[1] / std::max(1, uf.H);
+        if (uf.af_norm_x < 0.0f && f.FocusPixel[0] != 65535 && f.FocusPixel[1] != 65535) {
+            heraw_focus::AfPoint2D a2;
+            if (heraw_focus::normalize_fuji_focus_pixel(
+                    static_cast<int>(f.FocusPixel[0]), static_cast<int>(f.FocusPixel[1]),
+                    source_exif.exif_image_w, source_exif.exif_image_h,
+                    static_cast<uint32_t>(std::max(0, uf.W)), static_cast<uint32_t>(std::max(0, uf.H)),
+                    0u, a2)) {
+                uf.af_norm_x = a2.norm_x;
+                uf.af_norm_y = a2.norm_y;
+                uf.af_source = a2.source;
+            }
         }
     }
     if (uf.make.find("Sony") != std::string::npos || uf.make.find("SONY") != std::string::npos) {
         const auto& f = d.makernotes.sony.FocusLocation;
-        if (f[0] > 0 && f[0] < 65535 && f[1] > 0 && f[1] < 65535 &&
+        if (uf.af_norm_x < 0.0f && f[0] > 0 && f[0] < 65535 && f[1] > 0 && f[1] < 65535 &&
             f[2] < f[0] && f[3] < f[1]) {
             uf.af_norm_x = (float)f[2] / f[0];
             uf.af_norm_y = (float)f[3] / f[1];
+            uf.af_source = heraw_focus::AfSource::SonyFocusLocation;
         }
     }
     if (uf.shutter_kind < 0 && uf.shutter_s > 0.0f && uf.shutter_s < (1.0f / 8100.0f)) {
@@ -960,6 +983,19 @@ static void unpack_one_frame(UnpackedFrame* uf) {
         };
         if (heraw_wvdc::unpack_frame_via_wvdc(*uf, uf->inner_threads, enrich_hdr)) {
             populate_frame_clock_provenance(*uf, 0, uf->timestamp_s > 0.0);
+            if (uf->af_norm_x < 0.0f) {
+                const auto wv_exif = heraw_io::extract_source_exif(uf->path);
+                if (wv_exif.focus_meta.af_2d.valid) {
+                    const auto& a2 = wv_exif.focus_meta.af_2d;
+                    uf->af_norm_x = a2.norm_x;
+                    uf->af_norm_y = a2.norm_y;
+                    uf->af_box_w = a2.norm_w;
+                    uf->af_box_h = a2.norm_h;
+                    uf->af_has_box = a2.has_box;
+                    uf->af_area_mode = a2.area_mode;
+                    uf->af_source = a2.source;
+                }
+            }
             if (uf->hyperfocal_m <= 0.0f && (uf->focal_mm > 0.5f || uf->focal_opt_mm > 0.5f)) {
                 heraw_focus::FocusTelemetry ft;
                 ft.focal_nom_mm = uf->focal_mm;
@@ -6344,6 +6380,7 @@ static void print_cli_help(const char* prog) {
         "  --export-topk <K> --out-dir <dir>  Copy AF-ranked original RAWs and selection JSON\n"
         "  --crop-box <x,y,w,h>       Reconstruct only display-oriented 1x ROI (with internal halo)\n"
         "  --crop-photometry <mode>   Auto-exposure metering domain on --crop-box: full (default) | local\n"
+        "  --probe-af <raw>           Print EXIF/MakerNote 2D AF-point & DoF JSON (zero RAW decode) and exit\n"
         "  --from-picks [auto|dop|xmp] Harvest bursts anchored at .dop / rated .xmp hero picks\n"
         "  --skip-frames <csv>        1-based frame exclusions after time ordering\n\n"
         "Inspection, Utility & Automation Options:\n"
@@ -19669,6 +19706,44 @@ static int run_cli_impl(int argc, char** argv) {
             }
         }
         else if (a == "--inspect" || a == "--inspect-af") inspect_only = true;
+        else if (a == "--probe-af" && i + 1 < cli_args.size()) {
+            const std::string probe_path = next_s();
+            const auto ex = heraw_io::extract_source_exif(probe_path);
+            const auto& ft = ex.focus_meta;
+            const auto& a2 = ft.af_2d;
+            float ux = -1.0f, uy = -1.0f, uw = 0.0f, uh = 0.0f;
+            heraw_focus::af2d_to_upright(a2, ex.orientation, ux, uy, uw, uh);
+            auto json_esc = [](const std::string& s) {
+                std::string o;
+                o.reserve(s.size() + 8);
+                for (unsigned char c : s) {
+                    if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back((char)c); }
+                    else if (c == '\n') o += "\\n";
+                    else if (c == '\r') o += "\\r";
+                    else if (c == '\t') o += "\\t";
+                    else if (c >= 0x20) o.push_back((char)c);
+                }
+                return o;
+            };
+            std::fprintf(stdout,
+                "{\"path\":\"%s\",\"make\":\"%s\",\"model\":\"%s\",\"orientation\":%d,"
+                "\"raw_w\":%u,\"raw_h\":%u,\"exif_image_w\":%u,\"exif_image_h\":%u,"
+                "\"af_2d\":{\"valid\":%s,\"has_box\":%s,\"source\":\"%s\",\"area_mode\":%u,"
+                "\"ref_w\":%u,\"ref_h\":%u,"
+                "\"sensor_norm_x\":%.6f,\"sensor_norm_y\":%.6f,\"sensor_norm_w\":%.6f,\"sensor_norm_h\":%.6f,"
+                "\"upright_norm_x\":%.6f,\"upright_norm_y\":%.6f,\"upright_norm_w\":%.6f,\"upright_norm_h\":%.6f},"
+                "\"focus\":{\"valid\":%s,\"is_infinity\":%s,\"distance_m\":%.4f,\"dof_near_m\":%.4f,\"dof_far_m\":%.4f}}\n",
+                json_esc(probe_path).c_str(), json_esc(ex.make).c_str(), json_esc(ex.model).c_str(),
+                ex.orientation, ex.raw_w, ex.raw_h, ex.exif_image_w, ex.exif_image_h,
+                a2.valid ? "true" : "false", a2.has_box ? "true" : "false",
+                heraw_focus::af_source_name(a2.source), (unsigned)a2.area_mode,
+                a2.ref_w, a2.ref_h,
+                a2.norm_x, a2.norm_y, a2.norm_w, a2.norm_h,
+                ux, uy, uw, uh,
+                ft.valid ? "true" : "false", ft.is_infinity ? "true" : "false",
+                ft.distance_m, ft.dof_near_m, ft.dof_far_m);
+            return 0;
+        }
         else if (a == "--eval-self") {
             cfg.eval_self = true;
             if (i + 1 < cli_args.size() && !cli_args[i + 1].empty() && cli_args[i + 1][0] != '-') {

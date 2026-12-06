@@ -34,6 +34,77 @@ enum class FocusSource : uint8_t {
     WvdcContainer = 13
 };
 
+enum class AfSource : uint8_t {
+    None = 0,
+    NikonAFInfo2 = 1,
+    SonyFocusLocation = 2,
+    CanonAFInfo = 3,
+    FujiFocusPixel = 4,
+    ExifSubjectArea = 5
+};
+
+inline const char* af_source_name(AfSource s) noexcept {
+    switch (s) {
+        case AfSource::NikonAFInfo2: return "nikon_0x00b7";
+        case AfSource::SonyFocusLocation: return "sony_0x2027";
+        case AfSource::CanonAFInfo: return "canon_0x0026";
+        case AfSource::FujiFocusPixel: return "fuji_0x1023";
+        case AfSource::ExifSubjectArea: return "exif_0x9214";
+        default: return "none";
+    }
+}
+
+struct AfPoint2D {
+    bool valid = false;
+    bool has_box = false;
+    AfSource source = AfSource::None;
+    uint16_t area_mode = 0;
+    // Normalized [0, 1] center and optional box size in sensor-landscape coordinates.
+    float norm_x = -1.0f;
+    float norm_y = -1.0f;
+    float norm_w = 0.0f;
+    float norm_h = 0.0f;
+    uint32_t ref_w = 0;
+    uint32_t ref_h = 0;
+};
+
+// Map normalized sensor-landscape AF point/box into display-upright coordinates for EXIF Orientation 1..8.
+inline void af2d_to_upright(
+    const AfPoint2D& af,
+    int orientation,
+    float& ux,
+    float& uy,
+    float& uw,
+    float& uh) noexcept {
+    ux = af.norm_x;
+    uy = af.norm_y;
+    uw = af.norm_w;
+    uh = af.norm_h;
+    if (!af.valid) return;
+    const float sx = af.norm_x;
+    const float sy = af.norm_y;
+    const float sw = af.norm_w;
+    const float sh = af.norm_h;
+    switch (orientation) {
+        case 2: // flip horizontal
+            ux = 1.0f - sx; uy = sy; uw = sw; uh = sh; break;
+        case 3: // rotate 180
+            ux = 1.0f - sx; uy = 1.0f - sy; uw = sw; uh = sh; break;
+        case 4: // flip vertical
+            ux = sx; uy = 1.0f - sy; uw = sw; uh = sh; break;
+        case 5: // transpose (swap x, y)
+            ux = sy; uy = sx; uw = sh; uh = sw; break;
+        case 6: // rotate 90 CW: (sx, sy) -> (1 - sy, sx)
+            ux = 1.0f - sy; uy = sx; uw = sh; uh = sw; break;
+        case 7: // transverse: (sx, sy) -> (1 - sy, 1 - sx)
+            ux = 1.0f - sy; uy = 1.0f - sx; uw = sh; uh = sw; break;
+        case 8: // rotate 90 CCW: (sx, sy) -> (sy, 1 - sx)
+            ux = sy; uy = 1.0f - sx; uw = sh; uh = sw; break;
+        default: // 1 or unknown: identity
+            break;
+    }
+}
+
 struct FocusTelemetry {
     FocusSource source = FocusSource::None;
     bool valid = false;
@@ -59,6 +130,9 @@ struct FocusTelemetry {
     float infinity_coc_1x_px = 0.0f;
     bool infinity_in_dof = false;
     bool clearly_near_macro = false;
+
+    // 2D AF-point / AF-box metadata populated from MakerNotes or EXIF 0x9214
+    AfPoint2D af_2d;
 };
 
 namespace detail {
@@ -89,8 +163,227 @@ inline uint16_t rd_u16_e(const uint8_t* p, bool be) {
     return be ? rd_be16(p) : rd_le16(p);
 }
 
+inline int16_t rd_i16_e(const uint8_t* p, bool be) {
+    return static_cast<int16_t>(rd_u16_e(p, be));
+}
+
 inline uint32_t rd_u32_e(const uint8_t* p, bool be) {
     return be ? rd_be32(p) : rd_le32(p);
+}
+
+struct IfdEntry {
+    uint16_t tag = 0;
+    uint16_t type = 0;
+    uint32_t count = 0;
+    std::vector<uint8_t> data; // raw on-disk byte order preserved for binary MakerNotes
+};
+
+inline bool set_af2d_box(
+    AfPoint2D& out,
+    AfSource src,
+    uint16_t area_mode,
+    double cx,
+    double cy,
+    double bw,
+    double bh,
+    uint32_t ref_w,
+    uint32_t ref_h) noexcept {
+    if (ref_w == 0u || ref_h == 0u) return false;
+    const double nx = cx / static_cast<double>(ref_w);
+    const double ny = cy / static_cast<double>(ref_h);
+    if (!std::isfinite(nx) || !std::isfinite(ny) || nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
+        return false;
+    }
+    out.valid = true;
+    out.source = src;
+    out.area_mode = area_mode;
+    out.norm_x = static_cast<float>(nx);
+    out.norm_y = static_cast<float>(ny);
+    out.ref_w = ref_w;
+    out.ref_h = ref_h;
+    const double nw = (bw > 0.0) ? (bw / static_cast<double>(ref_w)) : 0.0;
+    const double nh = (bh > 0.0) ? (bh / static_cast<double>(ref_h)) : 0.0;
+    if (std::isfinite(nw) && std::isfinite(nh) && nw > 1e-4 && nh > 1e-4 && nw <= 1.0 && nh <= 1.0) {
+        out.has_box = true;
+        out.norm_w = static_cast<float>(nw);
+        out.norm_h = static_cast<float>(nh);
+    } else {
+        out.has_box = false;
+        out.norm_w = 0.0f;
+        out.norm_h = 0.0f;
+    }
+    return true;
+}
+
+inline bool decode_nikon_af_info2(
+    const uint8_t* p,
+    size_t len,
+    bool be,
+    AfPoint2D& out) noexcept {
+    if (!p || len < 0x1Cu) return false;
+    size_t off_iw = 0u;
+    if (p[0] == '0' && p[1] == '4' && len >= 0x4Au) {
+        off_iw = 0x3Eu;
+    } else if (p[0] == '0' && p[1] == '3' && len >= 0x36u) {
+        off_iw = 0x2Au;
+    } else if (p[0] == '0' && p[1] == '1' && p[2] == '0' && p[3] == '0' && len >= 0x1Cu) {
+        off_iw = 0x10u;
+    } else {
+        return false;
+    }
+    const uint16_t iw = rd_u16_e(p + off_iw + 0u, be);
+    const uint16_t ih = rd_u16_e(p + off_iw + 2u, be);
+    const uint16_t ax = rd_u16_e(p + off_iw + 4u, be);
+    const uint16_t ay = rd_u16_e(p + off_iw + 6u, be);
+    const uint16_t aw = rd_u16_e(p + off_iw + 8u, be);
+    const uint16_t ah = rd_u16_e(p + off_iw + 10u, be);
+    if (iw == 0u || ih == 0u || ax > iw || ay > ih) return false;
+    const uint16_t mode = static_cast<uint16_t>(p[0x05]);
+    return set_af2d_box(out, AfSource::NikonAFInfo2, mode,
+                        static_cast<double>(ax), static_cast<double>(ay),
+                        static_cast<double>(aw), static_cast<double>(ah),
+                        static_cast<uint32_t>(iw), static_cast<uint32_t>(ih));
+}
+
+inline bool decode_sony_af_tags(
+    const IfdEntry* tag_2027,
+    const IfdEntry* tag_204a,
+    const IfdEntry* tag_2037,
+    const IfdEntry* tag_2022,
+    bool be,
+    AfPoint2D& out) noexcept {
+    const IfdEntry* loc = (tag_2027 && tag_2027->data.size() >= 8u) ? tag_2027
+                        : ((tag_204a && tag_204a->data.size() >= 8u) ? tag_204a : nullptr);
+    if (loc) {
+        const uint8_t* p = loc->data.data();
+        const uint16_t iw = rd_u16_e(p + 0u, be);
+        const uint16_t ih = rd_u16_e(p + 2u, be);
+        const uint16_t fx = rd_u16_e(p + 4u, be);
+        const uint16_t fy = rd_u16_e(p + 6u, be);
+        if (iw > 0u && iw < 65535u && ih > 0u && ih < 65535u && fx <= iw && fy <= ih) {
+            double fw = 0.0, fh = 0.0;
+            if (tag_2037 && tag_2037->data.size() >= 4u) {
+                const uint16_t rw = rd_u16_e(tag_2037->data.data() + 0u, be);
+                const uint16_t rh = rd_u16_e(tag_2037->data.data() + 2u, be);
+                if (rw > 0u && rh > 0u && rw <= iw && rh <= ih) {
+                    fw = static_cast<double>(rw);
+                    fh = static_cast<double>(rh);
+                }
+            }
+            if (set_af2d_box(out, AfSource::SonyFocusLocation, 0u,
+                             static_cast<double>(fx), static_cast<double>(fy),
+                             fw, fh, static_cast<uint32_t>(iw), static_cast<uint32_t>(ih))) {
+                return true;
+            }
+        }
+    }
+    if (tag_2022 && tag_2022->data.size() >= 10u) {
+        // Sony FocalPlaneAFPointArea (uint16[2]) + FocalPlaneAFPointLocation1..N (int16/uint16 pairs)
+        const uint8_t* p = tag_2022->data.data();
+        const uint16_t n_used = rd_u16_e(p + 0u, be);
+        const uint16_t aw = rd_u16_e(p + 2u, be);
+        const uint16_t ah = rd_u16_e(p + 4u, be);
+        if (n_used >= 1u && aw > 0u && ah > 0u && tag_2022->data.size() >= 10u) {
+            const uint16_t px = rd_u16_e(p + 6u, be);
+            const uint16_t py = rd_u16_e(p + 8u, be);
+            if (px <= aw && py <= ah) {
+                return set_af2d_box(out, AfSource::SonyFocusLocation, 0u,
+                                    static_cast<double>(px), static_cast<double>(py),
+                                    0.0, 0.0, static_cast<uint32_t>(aw), static_cast<uint32_t>(ah));
+            }
+        }
+    }
+    return false;
+}
+
+inline bool decode_canon_af_info(
+    const uint8_t* p,
+    size_t len,
+    bool be,
+    AfPoint2D& out) noexcept {
+    if (!p || len < 16u) return false;
+    const uint16_t area_mode = rd_u16_e(p + 2u, be);
+    const uint16_t num_af = rd_u16_e(p + 4u, be);
+    const uint16_t valid_af_raw = rd_u16_e(p + 6u, be);
+    const uint16_t ciw = rd_u16_e(p + 8u, be);
+    const uint16_t cih = rd_u16_e(p + 10u, be);
+    uint16_t aiw = rd_u16_e(p + 12u, be);
+    uint16_t aih = rd_u16_e(p + 14u, be);
+    if (aiw == 0u) aiw = ciw;
+    if (aih == 0u) aih = cih;
+    if (num_af == 0u || num_af > 2048u || aiw == 0u || aih == 0u) return false;
+    const uint32_t valid_af = (valid_af_raw > 0u && valid_af_raw <= num_af) ? valid_af_raw : num_af;
+    const size_t n = static_cast<size_t>(num_af);
+    const size_t mask_words = (n + 15u) / 16u;
+    const size_t w_off = 8u;
+    const size_t h_off = 8u + n;
+    const size_t x_off = 8u + 2u * n;
+    const size_t y_off = 8u + 3u * n;
+    const size_t infocus_off = 8u + 4u * n;
+    const size_t sel_off = infocus_off + mask_words;
+    if (len < (infocus_off + mask_words) * 2u) return false;
+
+    auto collect_from_mask = [&](size_t mask_word_off, std::vector<size_t>& active) {
+        active.clear();
+        if (len < (mask_word_off + mask_words) * 2u) return;
+        for (size_t i = 0; i < static_cast<size_t>(valid_af); ++i) {
+            const uint16_t mw = rd_u16_e(p + (mask_word_off + (i >> 4)) * 2u, be);
+            if (((mw >> (i & 15u)) & 1u) != 0u) active.push_back(i);
+        }
+    };
+    std::vector<size_t> active;
+    collect_from_mask(infocus_off, active);
+    if (active.empty()) collect_from_mask(sel_off, active);
+    if (active.empty()) {
+        // Fallback to primary AF point word if present, else point 0.
+        const size_t prim_off = sel_off + mask_words;
+        if (len >= (prim_off + 1u) * 2u) {
+            const uint16_t prim = rd_u16_e(p + prim_off * 2u, be);
+            if (prim < valid_af) active.push_back(prim);
+        }
+        if (active.empty()) active.push_back(0u);
+    }
+
+    double min_x = 1.0, max_x = 0.0, min_y = 1.0, max_y = 0.0;
+    double sum_x = 0.0, sum_y = 0.0;
+    size_t count = 0u;
+    const double inv_w = 1.0 / static_cast<double>(aiw);
+    const double inv_h = 1.0 / static_cast<double>(aih);
+    for (size_t idx : active) {
+        const double pw = std::abs(static_cast<double>(rd_i16_e(p + (w_off + idx) * 2u, be))) * inv_w;
+        const double ph = std::abs(static_cast<double>(rd_i16_e(p + (h_off + idx) * 2u, be))) * inv_h;
+        const double cx = 0.5 + static_cast<double>(rd_i16_e(p + (x_off + idx) * 2u, be)) * inv_w;
+        // Canon AFInfo2/3 Y axis points UP (+Y up); invert to image top-down (+Y down).
+        const double cy = 0.5 - static_cast<double>(rd_i16_e(p + (y_off + idx) * 2u, be)) * inv_h;
+        if (cx < -0.05 || cx > 1.05 || cy < -0.05 || cy > 1.05) continue;
+        const double x0 = std::clamp(cx - 0.5 * pw, 0.0, 1.0);
+        const double x1 = std::clamp(cx + 0.5 * pw, 0.0, 1.0);
+        const double y0 = std::clamp(cy - 0.5 * ph, 0.0, 1.0);
+        const double y1 = std::clamp(cy + 0.5 * ph, 0.0, 1.0);
+        min_x = std::min(min_x, x0);
+        max_x = std::max(max_x, x1);
+        min_y = std::min(min_y, y0);
+        max_y = std::max(max_y, y1);
+        sum_x += std::clamp(cx, 0.0, 1.0);
+        sum_y += std::clamp(cy, 0.0, 1.0);
+        ++count;
+    }
+    if (count == 0u) return false;
+    const double bw = (max_x > min_x) ? (max_x - min_x) : 0.0;
+    const double bh = (max_y > min_y) ? (max_y - min_y) : 0.0;
+    const double nx = (bw > 1e-4) ? (0.5 * (min_x + max_x)) : (sum_x / static_cast<double>(count));
+    const double ny = (bh > 1e-4) ? (0.5 * (min_y + max_y)) : (sum_y / static_cast<double>(count));
+    out.valid = true;
+    out.source = AfSource::CanonAFInfo;
+    out.area_mode = area_mode;
+    out.norm_x = static_cast<float>(std::clamp(nx, 0.0, 1.0));
+    out.norm_y = static_cast<float>(std::clamp(ny, 0.0, 1.0));
+    out.has_box = (bw > 1e-4 && bh > 1e-4 && bw <= 1.0 && bh <= 1.0);
+    out.norm_w = out.has_box ? static_cast<float>(bw) : 0.0f;
+    out.norm_h = out.has_box ? static_cast<float>(bh) : 0.0f;
+    out.ref_w = static_cast<uint32_t>(aiw);
+    out.ref_h = static_cast<uint32_t>(aih);
+    return true;
 }
 
 inline uint32_t tiff_unit_bytes(uint16_t t) {
@@ -142,13 +435,6 @@ inline std::string clean_ascii(const uint8_t* p, size_t n) {
     while (len > 0 && p[len - 1] == ' ') --len;
     return std::string(reinterpret_cast<const char*>(p), len);
 }
-
-struct IfdEntry {
-    uint16_t tag = 0;
-    uint16_t type = 0;
-    uint32_t count = 0;
-    std::vector<uint8_t> data; // raw on-disk byte order preserved for binary MakerNotes
-};
 
 template <typename ReadAtFn>
 inline bool read_ifd_entries(
@@ -372,12 +658,25 @@ inline bool parse_sony_makernote(
     const detail::IfdEntry* tag_9403 = nullptr;
     const detail::IfdEntry* tag_9404 = nullptr;
     const detail::IfdEntry* tag_0020 = nullptr;
+    const detail::IfdEntry* tag_2027 = nullptr;
+    const detail::IfdEntry* tag_204a = nullptr;
+    const detail::IfdEntry* tag_2037 = nullptr;
+    const detail::IfdEntry* tag_2022 = nullptr;
     for (const auto& tv : tags) {
         if (tv.tag == 0x9402) tag_9402 = &tv;
         else if (tv.tag == 0x9403) tag_9403 = &tv;
         else if (tv.tag == 0x9404) tag_9404 = &tv;
         else if (tv.tag == 0x0020) tag_0020 = &tv;
+        else if (tv.tag == 0x2027) tag_2027 = &tv;
+        else if (tv.tag == 0x204A) tag_204a = &tv;
+        else if (tv.tag == 0x2037) tag_2037 = &tv;
+        else if (tv.tag == 0x2022) tag_2022 = &tv;
     }
+
+    if (!ft.af_2d.valid) {
+        detail::decode_sony_af_tags(tag_2027, tag_204a, tag_2037, tag_2022, be, ft.af_2d);
+    }
+    if (ft.valid) return true;
 
     float f_nom = 0.0f;
     float f_opt = 0.0f;
@@ -709,6 +1008,7 @@ inline bool parse_nikon_makernote(
     bool has_shutter = false;
     double manual_dist = 0.0;
     const detail::IfdEntry* lens_data = nullptr;
+    const detail::IfdEntry* af_info2 = nullptr;
 
     for (const auto& tv : tags) {
         if (tv.tag == 0x001D && tv.type == 2u && !tv.data.empty()) {
@@ -728,8 +1028,15 @@ inline bool parse_nikon_makernote(
             if (num > 0u && den > 0u) manual_dist = static_cast<double>(num) / static_cast<double>(den);
         } else if (tv.tag == 0x0098) {
             lens_data = &tv;
+        } else if (tv.tag == 0x00B7 && tv.data.size() >= 0x1Cu) {
+            af_info2 = &tv;
         }
     }
+
+    if (!ft.af_2d.valid && af_info2) {
+        detail::decode_nikon_af_info2(af_info2->data.data(), af_info2->data.size(), mn_be, ft.af_2d);
+    }
+    if (ft.valid) return true;
 
     if (lens_data && !lens_data->data.empty()) {
         if (decode_nikon_lens_data(lens_data->data.data(), lens_data->data.size(),
@@ -741,7 +1048,7 @@ inline bool parse_nikon_makernote(
         set_focus_distance_rel(ft, FocusSource::NikonManualFocus0085, manual_dist, 0.25);
         return ft.valid;
     }
-    return false;
+    return ft.af_2d.valid;
 }
 
 inline bool parse_canon_ifd_tags(
@@ -766,10 +1073,23 @@ inline bool parse_canon_ifd_tags(
 
     const detail::IfdEntry* shot_info = nullptr;
     const detail::IfdEntry* file_info = nullptr;
+    const detail::IfdEntry* af_info2 = nullptr;
+    const detail::IfdEntry* af_info3 = nullptr;
     for (const auto& tv : tags) {
         if (tv.tag == 0x0004) shot_info = &tv;
         else if (tv.tag == 0x0093) file_info = &tv;
+        else if (tv.tag == 0x0026) af_info2 = &tv;
+        else if (tv.tag == 0x003C) af_info3 = &tv;
     }
+    if (!ft.af_2d.valid) {
+        if (af_info3 && !af_info3->data.empty()) {
+            detail::decode_canon_af_info(af_info3->data.data(), af_info3->data.size(), be, ft.af_2d);
+        }
+        if (!ft.af_2d.valid && af_info2 && !af_info2->data.empty()) {
+            detail::decode_canon_af_info(af_info2->data.data(), af_info2->data.size(), be, ft.af_2d);
+        }
+    }
+    if (ft.valid) return true;
     if (shot_info && shot_info->data.size() >= 20u * 2u) {
         const uint16_t upper = detail::rd_u16_e(shot_info->data.data() + 19u * 2u, be);
         const uint16_t lower = (shot_info->data.size() >= 21u * 2u)
@@ -784,7 +1104,7 @@ inline bool parse_canon_ifd_tags(
                                    : 0u;
         if (apply_canon_pair(upper, lower, FocusSource::CanonFileInfo)) return true;
     }
-    return false;
+    return ft.af_2d.valid;
 }
 
 template <typename ReadAtFn>
@@ -821,6 +1141,102 @@ inline bool parse_canon_makernote(
     std::vector<detail::IfdEntry> tags;
     if (!detail::read_ifd_entries(read_at, base, mn_be, ifd_rel, tags)) return false;
     return parse_canon_ifd_tags(tags, mn_be, ft);
+}
+
+// Fuji MakerNote (tag 0x1023 FocusPixel in ExifImageWidth x ExifImageHeight space, tag 0x1022 AFAreaMode).
+inline bool normalize_fuji_focus_pixel(
+    int fx,
+    int fy,
+    uint32_t exif_img_w,
+    uint32_t exif_img_h,
+    uint32_t raw_w,
+    uint32_t raw_h,
+    uint16_t area_mode,
+    AfPoint2D& out) noexcept {
+    if (fx < 0 || fy < 0 || fx >= 65535 || fy >= 65535) return false;
+    uint32_t dw = 0u, dh = 0u;
+    if (exif_img_w > 0u && exif_img_h > 0u &&
+        static_cast<uint32_t>(fx) <= exif_img_w && static_cast<uint32_t>(fy) <= exif_img_h) {
+        dw = exif_img_w;
+        dh = exif_img_h;
+    } else if (raw_w > 0u && raw_h > 0u &&
+               static_cast<uint32_t>(fx) <= raw_w && static_cast<uint32_t>(fy) <= raw_h) {
+        dw = raw_w;
+        dh = raw_h;
+    } else {
+        return false;
+    }
+    return detail::set_af2d_box(out, AfSource::FujiFocusPixel, area_mode,
+                                static_cast<double>(fx), static_cast<double>(fy),
+                                0.0, 0.0, dw, dh);
+}
+
+template <typename ReadAtFn>
+inline bool parse_fuji_makernote(
+    ReadAtFn&& read_at,
+    uint64_t mn_file_off,
+    const std::string& make,
+    uint32_t exif_img_w,
+    uint32_t exif_img_h,
+    uint32_t raw_w,
+    uint32_t raw_h,
+    FocusTelemetry& ft) {
+    if (ft.af_2d.valid) return true;
+    const std::string mu = detail::to_upper_ascii(make);
+    if (!mu.empty() && mu.find("FUJI") == std::string::npos) return false;
+    uint8_t hdr[12] = {};
+    if (!read_at(mn_file_off, hdr, sizeof(hdr))) return false;
+    if (std::memcmp(hdr, "FUJIFILM", 8) != 0) return false;
+    const uint32_t ifd_rel = detail::rd_le32(hdr + 8);
+    if (ifd_rel < 12u || ifd_rel > 65536u) return false;
+
+    std::vector<detail::IfdEntry> tags;
+    if (!detail::read_ifd_entries(read_at, mn_file_off, false, ifd_rel, tags)) return false;
+
+    const detail::IfdEntry* tag_1023 = nullptr;
+    uint16_t area_mode = 0u;
+    for (const auto& tv : tags) {
+        if (tv.tag == 0x1023 && tv.data.size() >= 4u) tag_1023 = &tv;
+        else if (tv.tag == 0x1022 && tv.data.size() >= 2u) area_mode = detail::rd_le16(tv.data.data());
+    }
+    if (!tag_1023) return false;
+    const uint16_t fx = detail::rd_le16(tag_1023->data.data() + 0u);
+    const uint16_t fy = detail::rd_le16(tag_1023->data.data() + 2u);
+    return normalize_fuji_focus_pixel(
+        static_cast<int>(fx), static_cast<int>(fy),
+        exif_img_w, exif_img_h, raw_w, raw_h, area_mode, ft.af_2d);
+}
+
+// Standard EXIF Tag 0x9214 (37396) SubjectArea: 2=(cx,cy), 3=(cx,cy,diam), 4=(cx,cy,w,h).
+inline bool apply_exif_subject_area(
+    FocusTelemetry& ft,
+    const uint16_t* vals,
+    size_t count,
+    uint32_t exif_img_w,
+    uint32_t exif_img_h,
+    uint32_t raw_w,
+    uint32_t raw_h) noexcept {
+    if (ft.af_2d.valid || !vals || count < 2u) return false;
+    const uint16_t cx = vals[0];
+    const uint16_t cy = vals[1];
+    uint32_t dw = (exif_img_w > 0u) ? exif_img_w : raw_w;
+    uint32_t dh = (exif_img_h > 0u) ? exif_img_h : raw_h;
+    if ((dw == 0u || dh == 0u || cx > dw || cy > dh) && raw_w > 0u && raw_h > 0u) {
+        dw = raw_w;
+        dh = raw_h;
+    }
+    if (dw == 0u || dh == 0u || cx > dw || cy > dh) return false;
+    double bw = 0.0, bh = 0.0;
+    if (count == 3u) {
+        bw = static_cast<double>(vals[2]);
+        bh = static_cast<double>(vals[2]);
+    } else if (count >= 4u) {
+        bw = static_cast<double>(vals[2]);
+        bh = static_cast<double>(vals[3]);
+    }
+    return detail::set_af2d_box(ft.af_2d, AfSource::ExifSubjectArea, 0u,
+                                static_cast<double>(cx), static_cast<double>(cy),
+                                bw, bh, dw, dh);
 }
 
 inline void finalize_optical_dof(

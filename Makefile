@@ -1,14 +1,15 @@
 UNAME_S := $(shell uname -s)
 REPO_ROOT := $(abspath ../..)
 PMAP_FLAGS := -ffile-prefix-map=$(REPO_ROOT)=. -fmacro-prefix-map=$(REPO_ROOT)=. -fdebug-prefix-map=$(REPO_ROOT)=. -ffile-prefix-map=$(HOME)=~
-LIBRAW_DIR ?= ../libraw-heraw
-SVT_DIR ?= ../svt-jpeg-xs
-WVDC_DIR ?= ../nraw-bayer-draft
-CODEC_DIR ?= ../codec-deps
+TOOLS_BASE := $(if $(wildcard ../libraw-heraw),..,$(if $(wildcard ../../../tools/libraw-heraw),../../../tools,..))
+LIBRAW_DIR ?= $(TOOLS_BASE)/libraw-heraw
+SVT_DIR ?= $(TOOLS_BASE)/svt-jpeg-xs
+WVDC_DIR ?= $(TOOLS_BASE)/nraw-bayer-draft
+CODEC_DIR ?= $(TOOLS_BASE)/codec-deps
 WVDC_SRCS := $(WVDC_DIR)/src/nev_container.cpp $(WVDC_DIR)/src/arw_container.cpp \
 	$(WVDC_DIR)/src/ticoraw_dec.cpp $(WVDC_DIR)/src/arw6_dec.cpp \
 	$(WVDC_DIR)/src/dng_writer.cpp $(WVDC_DIR)/src/session_api.cpp $(WVDC_DIR)/src/c_api.cpp
-WVDC_FLAGS := -DHERAW_HAS_WVDC -DNIJINWVDC_STATIC -I$(WVDC_DIR)/include
+WVDC_FLAGS := -DHERAW_HAS_WVDC -DNIJINWVDC_STATIC -I. -I$(LIBRAW_DIR) -I$(WVDC_DIR)/include
 CODEC_STATIC_DEFS := -DJXL_STATIC_DEFINE -DJXL_THREADS_STATIC_DEFINE -DJXL_CMS_STATIC_DEFINE -DOPJ_STATIC
 CODEC_LIBS_LIST = $(1)/lib/libjxl.a $(1)/lib/libjxl_cms.a $(1)/lib/libjxl_threads.a $(1)/lib/libhwy.a \
 	$(1)/lib/libbrotlienc.a $(1)/lib/libbrotlidec.a $(1)/lib/libbrotlicommon.a \
@@ -137,7 +138,12 @@ $(LINUX_WVDC_LIB): $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_linux/%.o,$(WVDC_
 nijinLBS_linux: heraw_sr2x.cpp $(HDRS) $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) heraw_sr2x.cpp $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
 
-.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour preview2-module-cli dmg windows-zip linux-tar clean
+.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-af2d preview2-module-cli dmg windows-zip linux-tar clean
+
+test-af2d: tests/test_af2d.cpp heraw_focus_meta.hpp heraw_exif_io.hpp heraw_fs_utf8.hpp
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-function $(PMAP_FLAGS) -I. -I$(LIBRAW_DIR) $< -lz -lm -lpthread -o build/test_af2d
+	./build/test_af2d
 
 test-gc2s-fold-colour: tests/test_gc2s_fold_colour.cpp heraw_types.hpp heraw_gpu_backend.hpp
 	@mkdir -p build

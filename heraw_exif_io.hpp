@@ -114,6 +114,8 @@ struct ExifBundle {
     std::vector<RawTagItem> exif_keep;
     std::vector<RawTagItem> gps_keep;
     std::string orig_software;
+    std::string make;
+    std::string model;
     int subsec_ms = 0;
     float iso = 0.0f;
     double fp_x_res = 0.0;
@@ -121,6 +123,10 @@ struct ExifBundle {
     int fp_res_unit = 0;
     float focal_35mm = 0.0f;
     int orientation = 0;
+    uint32_t raw_w = 0;
+    uint32_t raw_h = 0;
+    uint32_t exif_image_w = 0;
+    uint32_t exif_image_h = 0;
     std::string body_serial;
     heraw_focus::FocusTelemetry focus_meta;
 };
@@ -772,6 +778,8 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
 
     std::string src_make, src_model, body_serial;
     int raw_w_1x = 0, raw_h_1x = 0, fp_res_unit = 0, src_orient = 0;
+    uint32_t exif_img_w = 0u, exif_img_h = 0u;
+    std::vector<uint16_t> tag_37396_vals;
     float src_focal_mm = 0.0f, src_fnumber = 0.0f, src_focal_35mm = 0.0f;
     double fp_x_res = 0.0, fp_y_res = 0.0;
     bool has_tag_37382 = false, has_tag_37386 = false;
@@ -839,8 +847,21 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
     }
     for (const auto& it : raw_exif) {
         uint32_t rn = 0, rd = 1;
-        if (it.tag == 40962 && raw_w_1x == 0) raw_w_1x = read_u32_tag(it);
-        else if (it.tag == 40963 && raw_h_1x == 0) raw_h_1x = read_u32_tag(it);
+        if (it.tag == 40962) {
+            const uint32_t v = static_cast<uint32_t>(std::max(0, read_u32_tag(it)));
+            if (v > 0u) exif_img_w = v;
+            if (raw_w_1x == 0 && v > 0u) raw_w_1x = static_cast<int>(v);
+        } else if (it.tag == 40963) {
+            const uint32_t v = static_cast<uint32_t>(std::max(0, read_u32_tag(it)));
+            if (v > 0u) exif_img_h = v;
+            if (raw_h_1x == 0 && v > 0u) raw_h_1x = static_cast<int>(v);
+        } else if (it.tag == 37396 && it.type == 3 && it.data.size() >= 4u) {
+            const size_t n16 = std::min<size_t>(4u, it.data.size() / 2u);
+            tag_37396_vals.resize(n16);
+            for (size_t k = 0; k < n16; ++k) {
+                tag_37396_vals[k] = rd_u16(it.data.data() + k * 2u, false);
+            }
+        }
         else if (it.tag == 34855) iso_34855 = read_u32_iso(it);
         else if (it.tag == 34864) sens_34864 = read_u32_iso(it);
         else if (it.tag == 34865) sos_34865 = read_u32_iso(it);
@@ -877,6 +898,12 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
     out.fp_res_unit = fp_res_unit;
     out.focal_35mm = src_focal_35mm;
     out.orientation = (src_orient >= 1 && src_orient <= 8) ? src_orient : 0;
+    out.make = src_make;
+    out.model = src_model;
+    out.raw_w = static_cast<uint32_t>(std::max(0, raw_w_1x));
+    out.raw_h = static_cast<uint32_t>(std::max(0, raw_h_1x));
+    out.exif_image_w = exif_img_w;
+    out.exif_image_h = exif_img_h;
     out.body_serial = body_serial;
 
     {
@@ -887,18 +914,35 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
             heraw_focus::parse_canon_makernote(
                 read_fp, mn_loc.cmt3_base, false, mn_loc.cmt3_base, true, src_make, out.focus_meta);
         }
-        if (!out.focus_meta.valid && mn_loc.has_mn) {
-            if (!heraw_focus::parse_sony_makernote(
+        if (mn_loc.has_mn && (!out.focus_meta.valid || !out.focus_meta.af_2d.valid)) {
+            heraw_focus::parse_sony_makernote(
+                read_fp, mn_loc.tiff_base, mn_loc.tiff_be, mn_loc.mn_file_off,
+                src_make, src_model, src_focal_mm, out.focus_meta);
+            if (!out.focus_meta.valid || !out.focus_meta.af_2d.valid) {
+                heraw_focus::parse_nikon_makernote(
                     read_fp, mn_loc.tiff_base, mn_loc.tiff_be, mn_loc.mn_file_off,
-                    src_make, src_model, src_focal_mm, out.focus_meta)) {
-                if (!heraw_focus::parse_nikon_makernote(
-                        read_fp, mn_loc.tiff_base, mn_loc.tiff_be, mn_loc.mn_file_off,
-                        src_make, src_model, body_serial, out.focus_meta)) {
-                    heraw_focus::parse_canon_makernote(
-                        read_fp, mn_loc.tiff_base, mn_loc.tiff_be, mn_loc.mn_file_off,
-                        false, src_make, out.focus_meta);
-                }
+                    src_make, src_model, body_serial, out.focus_meta);
             }
+            if (!out.focus_meta.valid || !out.focus_meta.af_2d.valid) {
+                heraw_focus::parse_canon_makernote(
+                    read_fp, mn_loc.tiff_base, mn_loc.tiff_be, mn_loc.mn_file_off,
+                    false, src_make, out.focus_meta);
+            }
+            if (!out.focus_meta.af_2d.valid) {
+                heraw_focus::parse_fuji_makernote(
+                    read_fp, mn_loc.mn_file_off, src_make,
+                    exif_img_w, exif_img_h,
+                    static_cast<uint32_t>(std::max(0, raw_w_1x)),
+                    static_cast<uint32_t>(std::max(0, raw_h_1x)),
+                    out.focus_meta);
+            }
+        }
+        if (!out.focus_meta.af_2d.valid && tag_37396_vals.size() >= 2u) {
+            heraw_focus::apply_exif_subject_area(
+                out.focus_meta, tag_37396_vals.data(), tag_37396_vals.size(),
+                exif_img_w, exif_img_h,
+                static_cast<uint32_t>(std::max(0, raw_w_1x)),
+                static_cast<uint32_t>(std::max(0, raw_h_1x)));
         }
         if (!out.focus_meta.valid && has_tag_37382) {
             heraw_focus::apply_exif_subject_distance(out.focus_meta, tag_37382_num, tag_37382_den);
