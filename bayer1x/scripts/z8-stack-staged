@@ -1,0 +1,29 @@
+#!/bin/sh
+# Low-RSS path: write active-area DNGs on the work disk, then fuse using the same row scheduler.
+set -eu
+if [ "$#" -lt 3 ]; then
+    echo 'Usage: z8-stack-staged output.tif first.NEF next.NEF [...]' >&2
+    exit 2
+fi
+out=$1
+shift
+bin=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+case "$out" in /*) ;; *) out=$PWD/$out;; esac
+for raw do
+    if [ ! -r "$raw" ] || [ "$raw" -ef "$out" ]; then
+        echo "z8-stack-staged: choose readable inputs and an output distinct from each NEF: $raw" >&2
+        exit 2
+    fi
+done
+scratch=${Z8_WORKDIR:-$(dirname -- "$out")}
+work=$(mktemp -d "$scratch/.z8-stack.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' INT TERM
+n=0
+for raw do
+    name=$(printf 'f%06d.dng' "$n")
+    "$bin/z8-unpack" "$raw" "$work/$name"
+    n=$((n+1))
+done
+threads=${Z8_THREADS:-2}
+"$bin/bayer1x-fast" -j "$threads" -o "$out" "$work"/f*.dng

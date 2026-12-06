@@ -1,0 +1,126 @@
+#pragma once
+#include "indexed_packet.hpp"
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace edge::streamraw {
+inline bool nef_input=false;
+inline size_t burst_inputs=1;
+inline int decode_threads=2;
+struct Mapped {
+    void* area; size_t bytes;
+    Mapped(int fd,size_t n):area(mmap(nullptr,n,PROT_READ,MAP_PRIVATE,fd,0)),bytes(n) {
+        require(area!=MAP_FAILED,"cannot map Nikon input"); ++direct_io::stats.maps;
+    }
+    ~Mapped(){munmap(area,bytes);}
+    Mapped(const Mapped&)=delete;
+};
+struct Pull;
+struct Patch {
+    const Pull* owner=nullptr;
+    int y=0,h=0;
+    std::vector<uint16_t> raw;
+};
+inline thread_local Patch patch;
+struct Pull {
+    std::unique_ptr<direct_io::Packet> packet;
+    Meta meta;
+    int left=0,top=0;
+    // Across ALL inputs: 48 MiB for both horizontal transform coefficients and normalized ADC rows.
+    size_t allowance=(48u<<20)/std::max<size_t>(1,burst_inputs);
+    std::unique_ptr<Sample[]> adc;
+    size_t adc_size=0;
+    int adc_y=0,adc_h=0;
+    explicit Pull(FILE* f) {
+        using namespace nijinwvdc;
+        int fd=fileno(f);struct stat st{};
+        require(fd>=0&&!fstat(fd,&st)&&st.st_size>0,"cannot size Nikon input");
+        Mapped map(fd,size_t(st.st_size));
+        MediaReader reader;std::string err;NevFrameMeta m;
+        require(reader.open_memory(static_cast<const uint8_t*>(map.area),map.bytes,err),err);
+        require(reader.codec_family()==CodecFamily::TicoRaw&&reader.frame_count()==1,"expected one Nikon HE/HE* frame");
+        require(reader.read_frame_packet(0,m,nullptr,err),err);
+        const size_t off=m.codestream_offset,bytes=m.codestream_size;
+        require(bytes>0&&off<=map.bytes&&bytes<=map.bytes-off,"bad NEF codestream extent");
+        packet=std::make_unique<direct_io::Packet>(fd,off,static_cast<const uint8_t*>(map.area)+off,bytes);
+        const auto& h=packet->header;
+        left=m.has_crop?m.crop[0]:0;top=m.has_crop?m.crop[1]:0;
+        meta.w=m.has_crop?m.crop[2]:h.width;meta.h=m.has_crop?m.crop[3]:h.height;
+        require(meta.w>=4&&meta.h>=4&&left+meta.w<=h.width&&top+meta.h<=h.height&&
+                uint64_t(meta.w)*meta.h*6+4096<UINT32_MAX,"invalid NEF active area");
+        DngWriteOptions tag;build_dng_options_from_clip_and_frame(reader.clip_info(),m,h,true,0,tag);
+        // Same value as the WVDC session's probe_codestream_dims (validated R0 in_bitdepth is 8..16).
+        if(!m.has_black&&h.offset_16>0&&h.out_bitdepth>=h.in_bitdepth) {
+            auto black=h.offset_16>>(h.out_bitdepth-h.in_bitdepth);
+            if(black)std::fill(std::begin(tag.black),std::end(tag.black),black);
+        }
+        meta.orient=tag.orientation;meta.exposure={m.exposure_time_s,m.fnumber,double(m.iso)};
+        std::array<int,3> count{};
+        for(int i=0;i<4;i++){
+            meta.color[i]=m.cfa_pattern[((top+(i>>1))&1)*2+((left+(i&1))&1)];
+            meta.black[i]=tag.black[i];meta.white[i]=tag.white;
+            require(meta.color[i]>=0&&meta.color[i]<3&&meta.white[i]>meta.black[i],"invalid Nikon CFA calibration");
+            ++count[meta.color[i]];
+        }
+        require(count==std::array<int,3>{1,2,1}&&((meta.color[0]==1)==(meta.color[3]==1)),"invalid Nikon Bayer phase");
+    }
+    ~Pull(){
+        if(patch.owner==this)patch.owner=nullptr;
+        direct_io::stats.resize_carry(adc_size,0);
+    }
+    void reserve_adc(size_t bytes){
+        if(bytes==adc_size)return;
+        adc.reset(); direct_io::stats.resize_carry(adc_size,0); adc_size=0;
+        if(bytes){adc=std::make_unique_for_overwrite<Sample[]>(bytes/sizeof(Sample));
+            adc_size=bytes;direct_io::stats.resize_carry(0,bytes);}
+    }
+    int extra_rows(int x,int y,int w,int h,int next_y) const {
+        return !x&&w==meta.w&&next_y>=y&&next_y<=y+h
+            ?packet->extra_rows(top+y+h,top+next_y,top+meta.h,w,allowance):0;
+    }
+    void rect(int x,int y,int w,int h,Sample* dst,const std::array<const Sample*,4>& lut,Times& t,int next_y) {
+        const auto ts=Clock::now();
+        const bool is_patch=w<=80&&h<=80&&meta.w>160;
+        const bool stripe=x==0&&w==meta.w;
+        const bool keep=stripe&&next_y>=y&&next_y<=y+h;
+        size_t save=keep?size_t(y+h-next_y)*w*sizeof(Sample):0;
+        if(save>allowance)save=0;
+        int prefix=0;
+        if(stripe&&y>=adc_y&&y<adc_y+adc_h){
+            prefix=std::min(h,adc_y+adc_h-y);
+            std::memcpy(dst,adc.get()+size_t(y-adc_y)*w,size_t(prefix)*w*sizeof(Sample));
+            direct_io::stats.halo+=prefix;
+        }
+        // Invalidate before touching shared scratch; no half-decoded patch or stale donor can be published.
+        const bool hit=is_patch&&patch.owner==this&&patch.y==y&&patch.h==h;
+        patch.owner=nullptr;adc_h=0;
+        if(save<adc_size)reserve_adc(save);
+        const int rw=is_patch?meta.w:w,rx=is_patch?0:x;
+        uint16_t* raw=reinterpret_cast<uint16_t*>(dst)+size_t(prefix)*w;
+        if(is_patch){patch.raw.resize(size_t(rw)*h);raw=patch.raw.data();}
+        if(prefix<h&&!hit){
+            const int next=next_y>=0?top+(save?y+h:next_y):-1;
+            packet->band(left+rx,top+y+prefix,rw,h-prefix,raw,next,allowance-save,decode_threads);
+        } else if(hit)++direct_io::stats.patches;
+        if(is_patch){patch.owner=this;patch.y=y;patch.h=h;}
+        for(int j=prefix;j<h;j++){
+            const uint16_t* s=raw+size_t(j-prefix)*rw+(x-rx);
+            Sample* d=dst+size_t(j)*w;const int q=phase(x,y+j);
+            const auto* a=lut[q];const auto* b=lut[q^1];int i=0;
+            for(;i+1<w;i+=2){d[i]=a[s[i]];d[i+1]=b[s[i+1]];}
+            if(i<w)d[i]=a[s[i]];
+        }
+        reserve_adc(save);
+        if(save){std::memcpy(adc.get(),dst+size_t(next_y-y)*w,save);adc_y=next_y;adc_h=y+h-next_y;}
+        t.input+=ms(ts);
+    }
+};
+inline bool is_nef(const char* path){
+    std::string p(path);if(p.size()<4)return false;auto e=p.substr(p.size()-4);
+    for(auto& c:e)if(c>='A'&&c<='Z')c=char(c+('a'-'A'));
+    return e==".nef";
+}
+} // namespace edge::streamraw

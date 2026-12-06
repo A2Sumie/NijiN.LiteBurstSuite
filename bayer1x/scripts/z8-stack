@@ -1,0 +1,12 @@
+#!/bin/sh
+# Default NEF entry: native row schedule, indexed compressed input.
+set -eu
+if [ "$#" -lt 3 ]; then
+    echo 'Usage: z8-stack output.tif first.NEF next.NEF [...]' >&2
+    exit 2
+fi
+out=$1
+shift
+bin=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+threads=${Z8_THREADS:-2}
+exec "$bin/bayer-z8-direct" --nef -j "$threads" -o "$out" -- "$@"

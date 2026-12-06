@@ -1,0 +1,222 @@
+#include "edge.hpp"
+#include "kernels.hpp"
+#ifdef BAYER1X_WITH_NEF
+#include "indexed_pull.hpp"
+#endif
+#include <cstring>
+#include <sys/resource.h>
+#include <sys/stat.h>
+
+namespace edge {
+namespace {
+std::vector<Frame> patches(Dng &d) {
+    const int w = d.m.w, h = d.m.h, pw = std::min(80, w) & ~1, ph = std::min(80, h) & ~1;
+    const int nx = std::clamp(w / pw, 1, 4), ny = std::clamp(h / ph, 1, 3);
+    std::vector<Frame> out;
+    out.reserve(nx * ny);
+    for (int j = 0; j < ny; j++)
+        for (int i = 0; i < nx; i++) {
+            int x = (nx == 1 ? (w - pw) / 2 : (w - pw) * i / (nx - 1)) & ~1;
+            int y = (ny == 1 ? (h - ph) / 2 : (h - ph) * j / (ny - 1)) & ~1;
+            out.push_back(d.rect(x, y, pw, ph));
+        }
+    return out;
+}
+
+std::vector<Guide> guides(const std::vector<Frame> &p) {
+    std::vector<Guide> v;
+    for (const auto &f : p) v.push_back(guide(f));
+    return v;
+}
+
+void run(const char *dst, const std::vector<const char *> &paths, int threads) {
+    auto start = Clock::now();
+    Times t;
+    edge_fast::jobs = threads;
+    require(!paths.empty() && paths.size() <= 4095, "need 1..4095 frames (16-bit weight sum)");
+#ifdef BAYER1X_WITH_NEF
+    streamraw::burst_inputs = paths.size();
+    streamraw::decode_threads = std::min(2, threads);
+#endif
+    struct stat output{};
+    bool exists = !stat(dst, &output);
+    CalibrationBank calibration(size_t(edge_fast::strip_budget()) * sizeof(Sample));
+    std::vector<std::unique_ptr<Dng>> dng;
+    dng.reserve(paths.size());
+    for (const auto *p : paths) {
+        struct stat input{};
+        require(!exists || stat(p, &input) || output.st_dev != input.st_dev || output.st_ino != input.st_ino,
+                "choose an output distinct from every input");
+        try {
+            dng.push_back(std::make_unique<Dng>(p, t, calibration));
+            if (dng.size() > 1) same_burst(dng[0]->m, dng.back()->m);
+        } catch (const std::exception &e) {
+            throw std::runtime_error(std::string(p) + ": " + e.what());
+        }
+    }
+    const auto &meta = dng[0]->m;
+    auto a = patches(*dng[0]);
+    auto noise = noise_model(a);
+    auto ref = guides(a);
+    a.clear();
+    std::vector<Shift> shifts(paths.size());
+    int halo = 4;
+    for (size_t k = 1; k < paths.size(); k++) {
+        auto p = patches(*dng[k]);
+        auto begin = Clock::now();
+        shifts[k] = registration(ref, guides(p), noise);
+        t.align += ms(begin);
+        halo = std::max(halo, int(std::ceil(std::abs(shifts[k].y))) + 6);
+    }
+    halo = (halo + 1) & ~1;
+    const int sw = meta.w, sh = meta.h, rows = std::max(8, (edge_fast::strip_budget() / sw) & ~1);
+    std::vector<double> support(paths.size(), 0);
+    // Fuse every native row once. Only the final demosaic needs previously fused
+    // rows (+/-3); donor origins follow that donor's actual registered support.
+    const int bands = (sh + rows - 1) / rows;
+    std::vector<uint64_t> row_mass, credit(size_t(bands) * paths.size(), 0);
+    Pixels tail;
+    uint64_t anchor_rows = 0, donor_rows = 0, mass_rows = 0;
+    const uint64_t pre_read = t.bytes_in;
+    Writer out(dst, meta, t);
+    for (int y = 0; y < sh; y += rows) {
+        const int end = std::min(sh, y + rows), count = end - y, id = y / rows;
+        auto anchor = dng[0]->rect(0, y, sw, count, end < sh ? end : -1);
+        anchor_rows += count;
+        if (paths.size() > 1) {
+            auto begin = Clock::now();
+            Accumulator sums(anchor);
+            t.fuse += ms(begin);
+            for (size_t k = 1; k < paths.size(); ++k) {
+                const int sy = 2 * int(std::floor(shifts[k].y / 2));
+                const int ey = (shifts[k].y != float(sy)) ? 2 : 0;
+                const int lo = std::max(0, y + sy), hi = std::min(sh, end + sy + ey);
+                if (hi <= lo) continue;
+                const int next = std::max(0, end + sy);
+                auto donor = dng[k]->rect(0, lo, sw, hi - lo, (end < sh && next < sh) ? next : -1);
+                donor_rows += hi - lo;
+                begin = Clock::now();
+                sums.accept(anchor, donor, noise, shifts[k], threads, y - lo, &row_mass);
+                const int adjacent = 1 + halo / rows;
+                for (int b = std::max(0, id - adjacent); b <= std::min(bands - 1, id + adjacent); ++b) {
+                    const int vlo = std::max(0, b * rows - halo), vhi = std::min(sh, (b + 1) * rows + halo);
+                    uint64_t total = 0;
+                    for (int r = 0; r < count; r += 2) {
+                        const int gy = y + r, e = gy + std::min(2, count - r);
+                        if (gy >= vlo && e <= vhi && gy + sy >= vlo && e + sy + ey <= vhi)
+                            total += row_mass[r / 2];
+                    }
+                    credit[size_t(b) * paths.size() + k] += total;
+                }
+                mass_rows += row_mass.size();
+                t.fuse += ms(begin);
+            }
+            begin = Clock::now();
+            sums.finish(anchor);
+            t.fuse += ms(begin);
+        }
+        int first = 0;
+        if (y != 0) {
+            Frame seam;
+            seam.m = anchor.m;
+            const int prev = int(tail.size() / size_t(sw)), take = std::min(8, count);
+            seam.m.top -= prev;
+            seam.m.h = prev + take;
+            seam.raw.swap(tail);
+            seam.raw.insert(seam.raw.end(), anchor.raw.begin(), anchor.raw.begin() + size_t(take) * sw);
+            first = std::min(4, count);
+            render(seam, prev - 4, prev + first, noise, out, t);
+        }
+        const int last = end == sh ? count : count - 4;
+        if (last > first) render(anchor, first, last, noise, out, t);
+        if (end < sh) {
+            const int kept = std::min(8, count);
+            tail.assign(anchor.raw.end() - size_t(kept) * sw, anchor.raw.end());
+        }
+    }
+    for (int b = 0; b < bands; ++b) {
+        const int y = b * rows, end = std::min(sh, y + rows), lo = std::max(0, y - halo), hi = std::min(sh, end + halo);
+        for (size_t k = 1; k < paths.size(); ++k)
+            support[k] += double(credit[size_t(b) * paths.size() + k]) / (16. * sw * (hi - lo)) * (end - y) / sh;
+    }
+    std::fprintf(stderr,
+                 "{\"row_schedule\":\"native_once\",\"anchor_rows\":%llu,\"donor_rows\":%llu,"
+                 "\"weight_row_sums\":%llu,\"registration_bytes\":%llu}\n",
+                 (unsigned long long)anchor_rows, (unsigned long long)donor_rows,
+                 (unsigned long long)mass_rows, (unsigned long long)pre_read);
+    std::fprintf(stderr,
+                 "{\"calibration_tables\":%zu,\"calibration_hits\":%zu,\"calibration_peak_bytes\":%zu}\n",
+                 calibration.builds, calibration.hits, calibration.peak);
+    out.finish();
+#ifdef BAYER1X_WITH_NEF
+    direct_io::stats.emit();
+#endif
+    auto wall = ms(start);
+    struct rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    const long rss_kib = usage.ru_maxrss / 1024;
+#else
+    const long rss_kib = usage.ru_maxrss;
+#endif
+    for (size_t i = 1; i < paths.size(); i++)
+        std::fprintf(stderr, "{\"frame\":%zu,\"source_dx\":%.4f,\"source_dy\":%.4f,\"mean_weight_over_stripes\":%.6f}\n",
+                     i, shifts[i].x, shifts[i].y, support[i]);
+    std::fprintf(stderr,
+                 "{\"frames\":%zu,\"width\":%d,\"height\":%d,\"orientation\":%d,\"bands\":%d,\"threads\":%d,"
+                 "\"read_bytes\":%llu,\"write_bytes\":%llu,\"read_ms\":%.3f,\"write_ms\":%.3f,"
+                 "\"compute_ms\":%.3f,\"registration_ms\":%.3f,\"fusion_ms\":%.3f,\"demosaic_ms\":%.3f,"
+                 "\"wall_ms\":%.3f,\"process_peak_rss_kib\":%ld}\n",
+                 paths.size(), sw, sh, meta.orient, (sh + rows - 1) / rows, threads,
+                 (unsigned long long)t.bytes_in, (unsigned long long)t.bytes_out,
+                 t.input, t.output, wall - t.input - t.output,
+                 t.align, t.fuse, t.render, wall, rss_kib);
+}
+}  // namespace
+}  // namespace edge
+
+int main(int argc, char **argv) {
+#ifdef BAYER1X_WITH_NEF
+    const char *help =
+        "Usage: bayer-z8-direct [--nef] [-j 1..4] -o out.tif first.NEF [next.NEF ...]\n"
+        "Fuse same-exposure Nikon HE/HE* NEFs or uncompressed Bayer DNGs at 1x. First frame is the anchor.\n"
+        "Output: uint16 camera-linear RGB TIFF on the anchor ActiveArea in sensor storage order.\n"
+        "Default: 1 CPU thread. Diagnostics (stage times, donor weights, RSS) on stderr in JSONL.\n";
+#else
+    const char *help =
+        "Usage: bayer1x [-j 1..4] -o out.tif anchor.dng [frame1.dng ...]\n"
+        "Fuse same-exposure uncompressed Bayer DNGs at 1x. First frame is the anchor.\n"
+        "Output: uint16 camera-linear RGB TIFF on the anchor ActiveArea in sensor storage order.\n"
+        "Default: 1 CPU thread. Diagnostics (stage times, donor weights, RSS) on stderr in JSONL.\n";
+#endif
+    std::vector<const char *> paths;
+    const char *dst = nullptr;
+    int threads = 1;
+    try {
+        bool positional = false;
+        for (int i = 1; i < argc; i++) {
+            const std::string s = argv[i];
+            if (!positional && (s == "--help" || s == "-h")) { fputs(help, stdout); return 0; }
+#ifdef BAYER1X_WITH_NEF
+            if (!positional && s == "--nef") { edge::streamraw::nef_input = true; continue; }
+#endif
+            if (!positional && s == "--") { positional = true; continue; }
+            if (!positional && s == "-o") { edge::require(!dst && i + 1 < argc, "-o needs one output"); dst = argv[++i]; continue; }
+            if (!positional && (s == "-j" || s == "--threads")) {
+                edge::require(i + 1 < argc, "-j needs 1..4");
+                const std::string v = argv[++i];
+                edge::require(v.size() == 1 && v[0] >= '1' && v[0] <= '4', "-j needs 1..4");
+                threads = v[0] - '0';
+                continue;
+            }
+            edge::require(positional || s.empty() || s.front() != '-', "unknown option: " + s);
+            paths.push_back(argv[i]);
+        }
+        if (!dst || paths.empty()) { fputs(help, stderr); return 2; }
+        edge::run(dst, paths, threads);
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "bayer1x: %s\n", e.what());
+        return 1;
+    }
+}
