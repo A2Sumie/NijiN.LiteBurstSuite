@@ -10,6 +10,7 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#include "heraw_cfa_contract.hpp"
 #include "nj_native_colour.hpp"
 
 namespace heraw_photo_flux {
@@ -2093,9 +2094,7 @@ inline std::array<double, 3> estimate_anchor_channel_noise2(
     if (!anchor_raw || H1 <= 0 || W1 <= 0) return noise2;
 
     const size_t total_px = size_t(H1) * size_t(W1);
-    int step = (total_px <= 300000u) ? 1 : int(std::max<size_t>(1u, size_t(std::sqrt(double(total_px) / 262144.0))));
-    // Keep stride coprime to 6 so sampling visits every Bayer (2x2) and X-Trans (6x6) CFA phase uniformly.
-    while (step > 1 && ((step % 2) == 0 || (step % 3) == 0)) ++step;
+    const int step = heraw_cfa::CfaSpec::supercell_stride(total_px, 262144u);
     std::vector<float> vals[3];
     for (int c = 0; c < 3; ++c) vals[c].reserve(total_px / size_t(2 * step * step) + 64u);
 
