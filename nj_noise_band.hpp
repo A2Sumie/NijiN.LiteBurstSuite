@@ -3,156 +3,6 @@
 #include "nj_native_colour.hpp"
 
 namespace nj_noise {
-// Preserve chromatic structure independently observed in both halves. Estimate the unsupported
-// broad-band component in camera opponents; the update preserves linear luminance at each site.
-inline void domain(float* dst,int H,int W,const uint8_t (&cfa)[6][6],const std::vector<std::vector<float>>& raw,
-                   int y0,int x0,int y1,int x1,int top,int left,int bottom,int right,double strength){
-    using namespace nj_col;
-    if(!dst || top<0 || left<0 || bottom>H || right>W || raw.size()<4)return;
-    int h=bottom-top,w=right-left;size_t n=size_t(h)*w;
-    std::vector<uint8_t> ch(n);P dR(n),dB(n),amp(n),base(n);
-    std::array<P,2> halves{P(n),P(n)};double sum=0,sqe=0;
-    const int nf=std::min<int>(12,raw.size());int count[2]{};
-    for(int iy=0;iy<h;iy++)for(int ix=0;ix<w;ix++){
-        size_t p=size_t(iy)*w+ix,i=size_t(iy+top)*W+left+ix;
-        ch[p]=cfa[(iy+top)%6][(left+ix)%6];double g=dst[3*i+1];
-        dR[p]=float(dst[3*i]-g);dB[p]=float(dst[3*i+2]-g);base[p]=float(g);sum+=std::abs(g);
-        for(int f=0;f<nf;f++){
-            int sel=int(std::lround(double(f)*(raw.size()-1)/(nf-1)));
-            halves[f&1][p]+=raw[sel][i];
-        }
-    }
-    for(int f=0;f<nf;f++)++count[f&1];
-    for(size_t i=0;i<n;i++){
-        halves[0][i]/=count[0];halves[1][i]/=count[1];
-        double v=halves[0][i]-halves[1][i];amp[i]=float(v*v);sqe+=v*v;
-    }
-    const double avg=std::max(1e-7,sum/n);
-    if(sqe/n<1e-8*avg*avg)return;
-    const RGB norm=coverage(ch,h,w,2.5);std::array<std::array<P,2>,2> hp,scene;
-    for(int k=0;k<2;k++){
-        RGB z=planes(halves[k],ch,norm,h,w,2.5);
-        for(int c=0;c<2;c++){
-            P a(n);for(size_t i=0;i<n;i++)a[i]=z[2*c][i]-z[1][i];
-            P sm=smooth(a,h,w,12);
-            scene[k][c]=smooth(a,h,w,5.);
-            for(size_t i=0;i<n;i++)a[i]-=sm[i];
-            hp[k][c]=std::move(a);
-        }
-    }
-    P cov(n),pow(n),signal(n);
-    const P l=smooth(base,h,w,2.5),lwide=smooth(l,h,w,12);
-    for(size_t i=0;i<n;i++){
-        double cross=0,e=0;for(int c=0;c<2;c++){double a=hp[0][c][i],b=hp[1][c][i];cross+=a*b;e+=a*a+b*b;}
-        cov[i]=float(cross);pow[i]=float(e);double d=l[i]-lwide[i];signal[i]=float(d*d);
-    }
-    cov=smooth(cov,h,w,6);pow=smooth(pow,h,w,6);signal=smooth(signal,h,w,5);amp=smooth(amp,h,w,5);
-    P rr=smooth(dR,h,w,15),bb=smooth(dB,h,w,15);
-    const P near_r=smooth(dR,h,w,1.4),near_b=smooth(dB,h,w,1.4);
-    for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
-        size_t p=size_t(y-top)*w+x-left,i=size_t(y)*W+x;
-        const double floor=1e-14*avg*avg;
-        // Split noise estimate is measured on input, so all thresholds scale with exposure.
-        double corr=2*cov[p]/(pow[p]+floor);
-        double flat=ramp((.50-signal[p]/(amp[p]+floor))/.30);
-        double low_snr=ramp((std::sqrt(amp[p])/(std::abs(l[p])+.04*avg+1e-9)-.025)/.05);
-        // A weak opponent boundary changes the means on the same side, in the
-        // same chromatic direction, in each disjoint exposure group. Exclude its
-        // influence radius before any long convolution is applied.
-        double edge=0;
-        for(int j=-1;j<=1;j++)for(int k=-1;k<=1;k++)if(j||k){
-            // Compare across the radius of the full broad convolution. Locations beyond
-            // either side can still shift a platform mean without a sharp central gradient.
-            size_t s=size_t(mirror(y-top+36*j,h))*w+mirror(x-left+36*k,w);double dot=0;
-            for(int c=0;c<2;c++){
-                const double a=scene[0][c][p]-scene[0][c][s],b=scene[1][c][p]-scene[1][c][s];
-                dot+=a*b-.5*(a-b)*(a-b);
-            }
-            edge=std::max(edge,dot);
-        }
-        const double threshold=.040*std::max(.10*avg,std::abs(double(l[p])))+.15*std::sqrt(amp[p])+1e-12;
-        double protect=ramp((std::sqrt(edge)/threshold-1.)/.75);
-        double alpha=.90*ramp(strength/.70)*ramp((.67-corr)/.50)*flat*low_snr*(1-protect);
-        // Shrink only the opponent band measured above. Native weave/edge harmonics
-        // above this band are not represented by the split-half estimate.
-        double dr=alpha*(rr[p]-near_r[p]),db=alpha*(bb[p]-near_b[p]),dg=-.25*(dr+db);
-        dst[3*i]+=float(dg+dr);dst[3*i+1]+=float(dg);dst[3*i+2]+=float(dg+db);
-    }
-}
-// Read immutable base halos by scanning a band at a time.
-inline void refine(float* rgb,int H,int W,const uint8_t (&cfa)[6][6],const std::vector<std::vector<float>>& raw,
-                   int oy,int ox,double strength,int core_y0=0,int core_x0=0,int core_y1=-1,int core_x1=-1,int n_threads=1){
-    if(!rgb||raw.size()<4||H<12||W<12)return;
-    for(const auto& f:raw)if(f.size()!=size_t(H)*W)return;
-    const int cy0=std::max(0,core_y0),cx0=std::max(0,core_x0);
-    const int cy1=(core_y1<0)?H:std::min(H,core_y1),cx1=(core_x1<0)?W:std::min(W,core_x1);
-    if(cy0>=cy1||cx0>=cx1)return;
-    const int block=256,halo=64;
-    std::vector<std::pair<int,int>> ys,xs;
-    for(int y0=0;y0<H;){
-        int y1=std::min(H,y0+block-((y0+oy)%block));
-        if(y1>cy0&&y0<cy1)ys.emplace_back(y0,y1);
-        y0=y1;
-    }
-    for(int x0=0;x0<W;){
-        int x1=std::min(W,x0+block-((x0+ox)%block));
-        if(x1>cx0&&x0<cx1)xs.emplace_back(x0,x1);
-        x0=x1;
-    }
-    if(ys.empty()||xs.empty())return;
-    const int snap_y0=std::max(0,ys.front().first-halo),snap_y1=std::min(H,ys.back().second+halo);
-    const int snap_x0=std::max(0,xs.front().first-halo),snap_x1=std::min(W,xs.back().second+halo);
-    const int snap_h=snap_y1-snap_y0,snap_w=snap_x1-snap_x0;
-    std::vector<float> snap(size_t(snap_h)*snap_w*3);
-    for(int r=0;r<snap_h;++r)
-        std::copy_n(rgb+(size_t(snap_y0+r)*W+snap_x0)*3,size_t(snap_w)*3,snap.data()+size_t(r)*snap_w*3);
-    struct TileSpec{int y0,y1,x0,x1;};
-    std::vector<TileSpec> tiles;tiles.reserve(ys.size()*xs.size());
-    for(const auto& yp:ys)for(const auto& xp:xs)tiles.push_back({yp.first,yp.second,xp.first,xp.second});
-    const int nf=std::min<int>(12,raw.size());
-    std::atomic<size_t> next_tile{0};
-    auto worker=[&](){
-        std::vector<float> tmp;
-        std::vector<std::vector<float>> fs(nf);
-        while(true){
-            const size_t ti=next_tile.fetch_add(1,std::memory_order_relaxed);
-            if(ti>=tiles.size())break;
-            const auto& tl=tiles[ti];
-            const int y0=tl.y0,y1=tl.y1,x0=tl.x0,x1=tl.x1;
-            const int sy=std::max(0,y0-halo),ey=std::min(H,y1+halo);
-            const int sx=std::max(0,x0-halo),ex=std::min(W,x1+halo);
-            const int h=ey-sy,w=ex-sx;const size_t n=size_t(h)*w;
-            double absum=0,dsum=0;int nsites=0;
-            for(int y=sy+1;y<ey;y+=7)for(int x=sx+1;x<ex;x+=7){
-                size_t i=size_t(y)*W+x;double v=raw.front()[i];absum+=std::abs(v);double dd=v-raw.back()[i];dsum+=dd*dd;++nsites;
-            }
-            if(nsites>4 && std::sqrt(dsum/nsites)>.024*absum/nsites){
-                tmp.resize(3*n);uint8_t cf[6][6];for(int y=0;y<6;y++)for(int x=0;x<6;x++)cf[y][x]=cfa[(y+sy)%6][(x+sx)%6];
-                for(int k=0;k<nf;k++){
-                    const int f=int(std::lround(double(k)*(raw.size()-1)/(nf-1)));
-                    fs[k].resize(n);
-                    for(int y=0;y<h;y++)std::copy_n(raw[f].data()+size_t(y+sy)*W+sx,w,fs[k].data()+size_t(y)*w);
-                }
-                for(int y=0;y<h;y++)
-                    std::copy_n(snap.data()+(size_t(y+sy-snap_y0)*snap_w+(sx-snap_x0))*3,size_t(w)*3,tmp.data()+size_t(y)*w*3);
-                domain(tmp.data(),h,w,cf,fs,y0-sy,x0-sx,y1-sy,x1-sx,0,0,h,w,strength);
-                const int wy0=std::max(y0,cy0),wy1=std::min(y1,cy1);
-                const int wx0=std::max(x0,cx0),wx1=std::min(x1,cx1);
-                for(int y=wy0;y<wy1;y++)
-                    std::copy_n(tmp.data()+(size_t(y-sy)*w+wx0-sx)*3,size_t(wx1-wx0)*3,rgb+(size_t(y)*W+wx0)*3);
-            }
-        }
-    };
-    const int eff_nt=std::min<int>(std::max(1,n_threads),int(tiles.size()));
-    if(eff_nt<=1){worker();}
-    else{
-        std::vector<std::thread> pool;pool.reserve(eff_nt-1);
-        for(int t=1;t<eff_nt;++t)pool.emplace_back(worker);
-        worker();
-        for(auto& th:pool)th.join();
-    }
-}
-
 namespace detail_flow {
 using P = std::vector<float>;
 using F = std::vector<P>;
@@ -277,7 +127,8 @@ inline void refine_flow(
     double rv, double shot,
     const float wb[3], const float lca[4], const std::vector<float>& ois,
     int band_y, double opt_y, double opt_x, double inv_rad,
-    int core0, int core1, int nt, float strength
+    int core0, int core1, int nt, float strength,
+    const float* global_kr_kb = nullptr
 ) {
     using namespace detail_flow;
     const int h = H / 2, w = W / 2;
@@ -440,29 +291,40 @@ inline void refine_flow(
     Pair u{P(n, 0.f), P(n, 0.f)};
     if (any_supp) {
         {
-            double gsum = 0.0;
-            size_t gcnt = 0;
-            for (size_t i = 0; i < n; i += 4) {
-                if (base_g[i] > 0.0f) {
-                    gsum += double(base_g[i]);
-                    ++gcnt;
+            bool have_neutral = false;
+            float kr = 0.0f, kb = 0.0f;
+            if (global_kr_kb && std::isfinite(global_kr_kb[0]) && std::isfinite(global_kr_kb[1])) {
+                kr = std::clamp(global_kr_kb[0], -0.35f, 0.35f);
+                kb = std::clamp(global_kr_kb[1], -0.35f, 0.35f);
+                have_neutral = true;
+            } else {
+                double gsum = 0.0;
+                size_t gcnt = 0;
+                for (size_t i = 0; i < n; i += 4) {
+                    if (base_g[i] > 0.0f) {
+                        gsum += double(base_g[i]);
+                        ++gcnt;
+                    }
+                }
+                const float glo = float(std::max(1e-4, 0.30 * (gcnt ? (gsum / double(gcnt)) : 0.01)));
+                std::vector<float> rr, rb;
+                rr.reserve(n / 16 + 1);
+                rb.reserve(n / 16 + 1);
+                for (size_t i = 0; i < n; i += 16) {
+                    if (w_s[i] > 0.2f && base_g[i] >= glo && base_g[i] <= 0.75f) {
+                        rr.push_back(base[0][i] / base_g[i]);
+                        rb.push_back(base[1][i] / base_g[i]);
+                    }
+                }
+                if (rr.size() >= 32) {
+                    std::nth_element(rr.begin(), rr.begin() + rr.size() / 2, rr.end());
+                    std::nth_element(rb.begin(), rb.begin() + rb.size() / 2, rb.end());
+                    kr = std::clamp(rr[rr.size() / 2], -0.35f, 0.35f);
+                    kb = std::clamp(rb[rb.size() / 2], -0.35f, 0.35f);
+                    have_neutral = true;
                 }
             }
-            const float glo = float(std::max(1e-4, 0.30 * (gcnt ? (gsum / double(gcnt)) : 0.01)));
-            std::vector<float> rr, rb;
-            rr.reserve(n / 16 + 1);
-            rb.reserve(n / 16 + 1);
-            for (size_t i = 0; i < n; i += 16) {
-                if (w_s[i] > 0.2f && base_g[i] >= glo && base_g[i] <= 0.75f) {
-                    rr.push_back(base[0][i] / base_g[i]);
-                    rb.push_back(base[1][i] / base_g[i]);
-                }
-            }
-            if (rr.size() >= 32) {
-                std::nth_element(rr.begin(), rr.begin() + rr.size() / 2, rr.end());
-                std::nth_element(rb.begin(), rb.begin() + rb.size() / 2, rb.end());
-                const float kr = std::clamp(rr[rr.size() / 2], -0.35f, 0.35f);
-                const float kb = std::clamp(rb[rb.size() / 2], -0.35f, 0.35f);
+            if (have_neutral) {
                 for (size_t i = 0; i < n; ++i) {
                     base[0][i] -= kr * base_g[i];
                     base[1][i] -= kb * base_g[i];

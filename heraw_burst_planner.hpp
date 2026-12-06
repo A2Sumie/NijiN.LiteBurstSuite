@@ -89,6 +89,7 @@ struct RawHeaderInfo {
     float aperture = 0.0f;
     float focal_len = 0.0f;
     float focus_distance_m = 0.0f;
+    bool is_xtrans = false;
     int orig_order = 0;
 };
 
@@ -454,6 +455,7 @@ static std::vector<RawHeaderInfo> scan_raw_headers_fast(
                     libraw_imgother_t* io = dyn.p_get_imgother(dlr);
                     hi.make = (ip && ip->make[0]) ? ip->make : "Camera";
                     hi.model = (ip && ip->model[0]) ? ip->model : "Model";
+                    hi.is_xtrans = (ip && ip->filters == 9);
                     hi.width = dyn.p_get_iwidth(dlr) & ~1;
                     hi.height = dyn.p_get_iheight(dlr) & ~1;
                     if (io) {
@@ -492,6 +494,7 @@ static std::vector<RawHeaderInfo> scan_raw_headers_fast(
             hi.ok = true;
             hi.make = lr->imgdata.idata.make[0] ? lr->imgdata.idata.make : "Camera";
             hi.model = lr->imgdata.idata.model[0] ? lr->imgdata.idata.model : "Model";
+            hi.is_xtrans = (lr->imgdata.idata.filters == 9);
             hi.width = lr->imgdata.sizes.width & ~1;
             hi.height = lr->imgdata.sizes.height & ~1;
             hi.timestamp = (int64_t)lr->imgdata.other.timestamp;

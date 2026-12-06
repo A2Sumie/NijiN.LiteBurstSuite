@@ -4795,8 +4795,7 @@ inline C7LandmarkEvidence evaluate_c7_on_overviews(
 
     PairLandmarkStats best_global_pair{};
     bool any_coherent_mid = false;
-    const int max_graph_n = std::min(N, 32);
-    for (int n = 1; n < max_graph_n; ++n) {
+    for (int n = 1; n < N; ++n) {
         const PairLandmarkStats p_star = get_pair(0, n);
         if (p_star.coherent) {
             if (std::fabs(p_star.center_ev) > 0.65f &&
@@ -4826,8 +4825,8 @@ inline C7LandmarkEvidence evaluate_c7_on_overviews(
         }
     }
 
-    bool all_cert = (N <= max_graph_n);
-    for (int n = 0; n < max_graph_n && all_cert; ++n) {
+    bool all_cert = true;
+    for (int n = 0; n < N && all_cert; ++n) {
         if (!cert[static_cast<size_t>(n)]) all_cert = false;
     }
     if (all_cert) {

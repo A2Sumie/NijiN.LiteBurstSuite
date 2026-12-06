@@ -121,6 +121,8 @@ struct ExifBundle {
     int fp_res_unit = 0;
     float focal_35mm = 0.0f;
     int orientation = 0;
+    uint32_t exif_image_w = 0;
+    uint32_t exif_image_h = 0;
     std::string body_serial;
     heraw_focus::FocusTelemetry focus_meta;
 };
@@ -839,8 +841,15 @@ static ExifBundle extract_source_exif(const std::string& raw_path) {
     }
     for (const auto& it : raw_exif) {
         uint32_t rn = 0, rd = 1;
-        if (it.tag == 40962 && raw_w_1x == 0) raw_w_1x = read_u32_tag(it);
-        else if (it.tag == 40963 && raw_h_1x == 0) raw_h_1x = read_u32_tag(it);
+        if (it.tag == 40962) {
+            const uint32_t ew = read_u32_tag(it);
+            if (ew > 0u) out.exif_image_w = ew;
+            if (raw_w_1x == 0) raw_w_1x = ew;
+        } else if (it.tag == 40963) {
+            const uint32_t eh = read_u32_tag(it);
+            if (eh > 0u) out.exif_image_h = eh;
+            if (raw_h_1x == 0) raw_h_1x = eh;
+        }
         else if (it.tag == 34855) iso_34855 = read_u32_iso(it);
         else if (it.tag == 34864) sens_34864 = read_u32_iso(it);
         else if (it.tag == 34865) sos_34865 = read_u32_iso(it);

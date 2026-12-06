@@ -559,8 +559,16 @@ static void capture_frame_metadata(UnpackedFrame& uf, const libraw_data_t& d,
         const auto& f = d.makernotes.fuji;
         if (f.ShutterType <= 3) uf.shutter_kind = f.ShutterType == 0 || f.ShutterType == 3 ? 0 : 1;
         if (f.FocusPixel[0] != 65535 && f.FocusPixel[1] != 65535) {
-            uf.af_norm_x = (float)f.FocusPixel[0] / std::max(1, uf.W);
-            uf.af_norm_y = (float)f.FocusPixel[1] / std::max(1, uf.H);
+            const int af_den_w = (source_exif.exif_image_w > 0u &&
+                                  (uint32_t)f.FocusPixel[0] <= source_exif.exif_image_w)
+                ? (int)source_exif.exif_image_w
+                : std::max(1, uf.W);
+            const int af_den_h = (source_exif.exif_image_h > 0u &&
+                                  (uint32_t)f.FocusPixel[1] <= source_exif.exif_image_h)
+                ? (int)source_exif.exif_image_h
+                : std::max(1, uf.H);
+            uf.af_norm_x = (float)f.FocusPixel[0] / (float)std::max(1, af_den_w);
+            uf.af_norm_y = (float)f.FocusPixel[1] / (float)std::max(1, af_den_h);
         }
     }
     if (uf.make.find("Sony") != std::string::npos || uf.make.find("SONY") != std::string::npos) {
@@ -1705,6 +1713,35 @@ static float estimate_hh_sigma_lag(const float* img, int H, int W, int lag = 1, 
 
 static inline float estimate_hh_sigma(const float* img, int H, int W, int stride_step = 2) {
     return estimate_hh_sigma_lag(img, H, W, 1, stride_step);
+}
+
+// X-Trans sensor noise std via 2x2 HH MAD strictly on an all-green 2x2 subblock (period 6),
+// avoiding cross-channel R/G/B differences that corrupt raw-mosaic lag-1 Haar estimates.
+static float estimate_xtrans_green_hh_sigma(const float* img, int H, int W, const uint8_t cfa6x6[6][6]) {
+    if (!img || H < 6 || W < 6) return 1e-4f;
+    int gr0 = -1, gc0 = -1;
+    for (int rr = 0; rr < 5 && gr0 < 0; ++rr) {
+        for (int cc = 0; cc < 5; ++cc) {
+            if (cfa6x6[rr][cc] == 1 && cfa6x6[rr][cc + 1] == 1 &&
+                cfa6x6[rr + 1][cc] == 1 && cfa6x6[rr + 1][cc + 1] == 1) {
+                gr0 = rr; gc0 = cc;
+                break;
+            }
+        }
+    }
+    if (gr0 < 0) return estimate_hh_sigma_lag(img, H, W, 6, 6);
+    std::vector<float> diffs;
+    diffs.reserve((size_t)(H / 6 + 1) * (size_t)(W / 6 + 1));
+    for (int r = gr0; r + 1 < H; r += 6) {
+        const float* row0 = img + (size_t)r * W;
+        const float* row1 = row0 + W;
+        for (int c = gc0; c + 1 < W; c += 6) {
+            const float hh = 0.5f * (row0[c] - row0[c + 1] - row1[c] + row1[c + 1]);
+            diffs.push_back(std::fabs(hh));
+        }
+    }
+    if (diffs.empty()) return 1e-4f;
+    return quick_percentile(diffs, 0.50f) / 0.67448975f;
 }
 
 static inline float fast_neg_exp(float x) {
@@ -3400,6 +3437,78 @@ static void morph_close_4x_field(
             for (int c = 0; c < Wh; ++c) {
                 float xs = ((float)c + 0.5f) * ((float)Wq / (float)Wh) - 0.5f;
                 out_closed_half[(size_t)r * Wh + c] = bilerp_clamped(q0.data(), Hq, Wq, ys, xs);
+            }
+        }
+    });
+}
+
+// 4-Axis Directional Green on 1x X-Trans Sensor Grid (H1 x W1), shared by main & LOO paths.
+static void build_xtrans_directional_green_1x_fn(
+    const float* __restrict raw0, float* __restrict dst_g, int H1, int W1,
+    const uint8_t cfa6x6[6][6], int n_threads
+) {
+    parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
+        constexpr int kDirs[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
+        for (int r = r0; r < r1; ++r) {
+            for (int c = 0; c < W1; ++c) {
+                const int cc0 = cfa6x6[r % 6][c % 6];
+                const float c_val = raw0[(size_t)r * W1 + c];
+                if (cc0 == 1) {
+                    dst_g[(size_t)r * W1 + c] = c_val;
+                    continue;
+                }
+                double sum_wg = 0.0;
+                double sum_w = 0.0;
+                for (int d = 0; d < 4; ++d) {
+                    const int dr = kDirs[d][0];
+                    const int dc = kDirs[d][1];
+                    int kp = 0, km = 0, mp = 0, mm = 0;
+                    float gp = 0.0f, gm = 0.0f, cp = 0.0f, cm = 0.0f;
+                    for (int k = 1; k <= 3; ++k) {
+                        const int rp = r + k * dr;
+                        const int cp_x = c + k * dc;
+                        if ((unsigned)rp < (unsigned)H1 && (unsigned)cp_x < (unsigned)W1) {
+                            const int col = cfa6x6[rp % 6][cp_x % 6];
+                            const float val = raw0[(size_t)rp * W1 + cp_x];
+                            if (col == 1 && kp == 0) { kp = k; gp = val; }
+                            if (col == cc0 && mp == 0) { mp = k; cp = val; }
+                        }
+                        const int rm = r - k * dr;
+                        const int cm_x = c - k * dc;
+                        if ((unsigned)rm < (unsigned)H1 && (unsigned)cm_x < (unsigned)W1) {
+                            const int col = cfa6x6[rm % 6][cm_x % 6];
+                            const float val = raw0[(size_t)rm * W1 + cm_x];
+                            if (col == 1 && km == 0) { km = k; gm = val; }
+                            if (col == cc0 && mm == 0) { mm = k; cm = val; }
+                        }
+                    }
+                    if (kp == 0 && km == 0) continue;
+                    const float g_lin = (kp > 0 && km > 0)
+                        ? (float(km) * gp + float(kp) * gm) / float(kp + km)
+                        : (kp > 0 ? gp : gm);
+                    const float grad_g = (kp > 0 && km > 0)
+                        ? std::fabs(gp - gm) * (2.0f / float(kp + km))
+                        : 1.0f;
+                    float lap_c = 0.0f;
+                    float corr = 0.0f;
+                    if (mp > 0 && mm > 0) {
+                        const float c_lin = (float(mm) * cp + float(mp) * cm) / float(mp + mm);
+                        lap_c = c_val - c_lin;
+                        corr = 0.5f * lap_c;
+                    } else if ((unsigned)(r + dr) < (unsigned)H1 && (unsigned)(c + dc) < (unsigned)W1 &&
+                               (unsigned)(r - dr) < (unsigned)H1 && (unsigned)(c - dc) < (unsigned)W1) {
+                        lap_c = 0.25f * (2.0f * c_val -
+                                         raw0[(size_t)(r + dr) * W1 + (c + dc)] -
+                                         raw0[(size_t)(r - dr) * W1 + (c - dc)]);
+                    }
+                    const float g_d = g_lin + corr;
+                    const float grad_d = grad_g + std::fabs(lap_c);
+                    const float w = 1.0f / (1e-8f + grad_d * grad_d);
+                    sum_wg += double(w) * double(g_d);
+                    sum_w += double(w);
+                }
+                dst_g[(size_t)r * W1 + c] =
+                    sum_w > 0.0 ? float(sum_wg / sum_w) : c_val;
             }
         }
     });
@@ -6667,16 +6776,22 @@ static int execute_sr_group(
                                 double sr = 0.0, sg = 0.0, sb = 0.0;
                                 int cr = 0, cg = 0, cb = 0;
                                 if (!src_uf.is_xtrans) {
+                                    const uint8_t ch00 = src_uf.cfa6x6[0][0], ch01 = src_uf.cfa6x6[0][1];
+                                    const uint8_t ch10 = src_uf.cfa6x6[1][0], ch11 = src_uf.cfa6x6[1][1];
+                                    auto acc_bayer = [&](uint8_t ch, double v) noexcept {
+                                        if (ch == 0u) { sr += v; ++cr; }
+                                        else if (ch == 1u) { sg += v; ++cg; }
+                                        else { sb += v; ++cb; }
+                                    };
                                     for (int dr = 0; dr < 6 && r0 + dr + 1 < full_h; dr += 2) {
                                         const size_t ro0 = size_t(r0 + dr) * size_t(full_w);
                                         const size_t ro1 = ro0 + size_t(full_w);
                                         for (int dc = 0; dc < 6 && c0 + dc + 1 < full_w; dc += 2) {
                                             const size_t cc = size_t(c0 + dc);
-                                            sr += double((src_uf.raw_f32(ro0 + cc) - b0) * inv0);
-                                            sg += double((src_uf.raw_f32(ro0 + cc + 1) - b1) * inv1) +
-                                                  double((src_uf.raw_f32(ro1 + cc) - b2) * inv2);
-                                            sb += double((src_uf.raw_f32(ro1 + cc + 1) - b3) * inv3);
-                                            ++cr; cg += 2; ++cb;
+                                            acc_bayer(ch00, double((src_uf.raw_f32(ro0 + cc) - b0) * inv0));
+                                            acc_bayer(ch01, double((src_uf.raw_f32(ro0 + cc + 1) - b1) * inv1));
+                                            acc_bayer(ch10, double((src_uf.raw_f32(ro1 + cc) - b2) * inv2));
+                                            acc_bayer(ch11, double((src_uf.raw_f32(ro1 + cc + 1) - b3) * inv3));
                                         }
                                     }
                                 } else {
@@ -7101,7 +7216,7 @@ static int execute_sr_group(
                             (uf.raw_f32((size_t)r * W1 + c) - b) / std::max(min_sp, uf.white - b);
                     }
             });
-            float x_sig = std::max(1e-4f, estimate_hh_sigma(frames_lin[n].data(), H1, W1, 8));
+            float x_sig = std::max(1e-4f, estimate_xtrans_green_hh_sigma(frames_lin[n].data(), H1, W1, cfa6x6));
             const std::vector<float> orig_xlin = frames_lin[n];
             if (want_ds_anc_cln && n == 0) {
                 dataset_anchor_c13_cln = orig_xlin;
@@ -11493,71 +11608,7 @@ static int execute_sr_group(
     std::vector<float> g0_ha_1x((size_t)H1 * W1);
     std::vector<float> aeb_clean_anchor;
     auto build_xtrans_directional_green_1x = [&](const float* __restrict raw0, float* __restrict dst_g) {
-        parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
-            constexpr int kDirs[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
-            for (int r = r0; r < r1; ++r) {
-                for (int c = 0; c < W1; ++c) {
-                    const int cc0 = cfa6x6[r % 6][c % 6];
-                    const float c_val = raw0[(size_t)r * W1 + c];
-                    if (cc0 == 1) {
-                        dst_g[(size_t)r * W1 + c] = c_val;
-                        continue;
-                    }
-                    double sum_wg = 0.0;
-                    double sum_w = 0.0;
-                    for (int d = 0; d < 4; ++d) {
-                        const int dr = kDirs[d][0];
-                        const int dc = kDirs[d][1];
-                        int kp = 0, km = 0, mp = 0, mm = 0;
-                        float gp = 0.0f, gm = 0.0f, cp = 0.0f, cm = 0.0f;
-                        for (int k = 1; k <= 3; ++k) {
-                            const int rp = r + k * dr;
-                            const int cp_x = c + k * dc;
-                            if ((unsigned)rp < (unsigned)H1 && (unsigned)cp_x < (unsigned)W1) {
-                                const int col = cfa6x6[rp % 6][cp_x % 6];
-                                const float val = raw0[(size_t)rp * W1 + cp_x];
-                                if (col == 1 && kp == 0) { kp = k; gp = val; }
-                                if (col == cc0 && mp == 0) { mp = k; cp = val; }
-                            }
-                            const int rm = r - k * dr;
-                            const int cm_x = c - k * dc;
-                            if ((unsigned)rm < (unsigned)H1 && (unsigned)cm_x < (unsigned)W1) {
-                                const int col = cfa6x6[rm % 6][cm_x % 6];
-                                const float val = raw0[(size_t)rm * W1 + cm_x];
-                                if (col == 1 && km == 0) { km = k; gm = val; }
-                                if (col == cc0 && mm == 0) { mm = k; cm = val; }
-                            }
-                        }
-                        if (kp == 0 && km == 0) continue;
-                        const float g_lin = (kp > 0 && km > 0)
-                            ? (float(km) * gp + float(kp) * gm) / float(kp + km)
-                            : (kp > 0 ? gp : gm);
-                        const float grad_g = (kp > 0 && km > 0)
-                            ? std::fabs(gp - gm) * (2.0f / float(kp + km))
-                            : 1.0f;
-                        float lap_c = 0.0f;
-                        float corr = 0.0f;
-                        if (mp > 0 && mm > 0) {
-                            const float c_lin = (float(mm) * cp + float(mp) * cm) / float(mp + mm);
-                            lap_c = c_val - c_lin;
-                            corr = 0.5f * lap_c;
-                        } else if ((unsigned)(r + dr) < (unsigned)H1 && (unsigned)(c + dc) < (unsigned)W1 &&
-                                   (unsigned)(r - dr) < (unsigned)H1 && (unsigned)(c - dc) < (unsigned)W1) {
-                            lap_c = 0.25f * (2.0f * c_val -
-                                             raw0[(size_t)(r + dr) * W1 + (c + dc)] -
-                                             raw0[(size_t)(r - dr) * W1 + (c - dc)]);
-                        }
-                        const float g_d = g_lin + corr;
-                        const float grad_d = grad_g + std::fabs(lap_c);
-                        const float w = 1.0f / (1e-8f + grad_d * grad_d);
-                        sum_wg += double(w) * double(g_d);
-                        sum_w += double(w);
-                    }
-                    dst_g[(size_t)r * W1 + c] =
-                        sum_w > 0.0 ? float(sum_wg / sum_w) : c_val;
-                }
-            }
-        });
+        build_xtrans_directional_green_1x_fn(raw0, dst_g, H1, W1, cfa6x6, n_threads);
     };
     if (N >= 2) {
         std::vector<float> bayer_clean((size_t)H1 * W1);
@@ -13953,7 +14004,8 @@ static int execute_sr_group(
         }
 
         if (((need_2x && cfg.child_area_centers()) || !need_2x) && reconstruct_any && !is_astro &&
-            cfg.shutter_mode == "anchor" && cfg.motion_mode == "standard" && !cfg.relay_raw && !frames_lin.empty()) {
+            cfg.shutter_mode == "anchor" && cfg.motion_mode == "standard" &&
+            (!cfg.relay_raw || will_finish_rgb_6b) && !frames_lin.empty()) {
             observed_phase = nj_phase::prepare(H1, W1, cfa6x6, frames_lin, flows_fy, flows_fx);
         }
 
@@ -14193,6 +14245,7 @@ static int execute_sr_group(
                 }
             }
             if (flat_band_enabled && !band_frames.empty()) {
+                const float refine_global_kr_kb[2] = {gjob.global_kr_neutral, gjob.global_kb_neutral};
                 nj_noise::refine_flow(
                     band_rgb, sub_H1, W1, cfa6x6,
                     band_frames, band_fy, band_fx, band_mw,
@@ -14202,7 +14255,8 @@ static int execute_sr_group(
                     geom_contract.local_opt_cy_1x(H1, sy0),
                     geom_contract.local_opt_cx_1x(W1),
                     geom_contract.inv_opt_radius_1x(H1, W1),
-                    core_y0_1x, core_y1_1x, n_threads, cfg.chroma_denoise);
+                    core_y0_1x, core_y1_1x, n_threads, cfg.chroma_denoise,
+                    gjob.has_global_neutral ? refine_global_kr_kb : nullptr);
             }
             if (!need_2x && reconstruct_any && !cfg.relay_raw && !is_astro && !bracket_exposures && N >= 2 && !band_frames.empty()) {
                 const float sat0_c1x = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
@@ -14262,14 +14316,21 @@ static int execute_sr_group(
                 (double)std::max(std::fabs(lca_coeffs[0]) + 2.0f * std::fabs(lca_coeffs[1]),
                                  std::fabs(lca_coeffs[2]) + 2.0f * std::fabs(lca_coeffs[3])));
             const int stripe_align = (cfg.chroma_pyr_levels >= 5 || is_xtrans) ? 192 : 96;
-            const int base_halo_1x = need_2x ? 320 : 148;
+            // Cover refine_flow lv=3 support (168 half-px = 336 1x-px) when flat_band_enabled on 1x stripes.
+            const int base_halo_1x = need_2x ? 320 : (flat_band_enabled ? 336 : 148);
             const int halo = std::min(H1, ((base_halo_1x + (int)std::ceil(max_flow_1x) + optics_halo_1x + (int)std::ceil(max_ois) + (stripe_align - 1)) / stripe_align) * stripe_align);
             const uint64_t active_rgb_bytes = (uint64_t)active_H * (uint64_t)active_W * 3ULL * sizeof(float);
-            int min_step_1x = 128;
-            if (H1 >= 1024 && active_rgb_bytes >= stel.budget_bytes) {
-                min_step_1x = std::min(H1 / 2, ((std::max(256, 4 * halo) + 255) / 256) * 256);
-            }
-            const int raw_step = std::max(min_step_1x, splan.stripe_h1);
+            // Size stripe_step monotonically downward with budget_bytes (never inflate when active_rgb >= budget).
+            const uint64_t stripe_row_b = (uint64_t)W1 *
+                (4ULL * (uint64_t)N + 16ULL * (uint64_t)(out_s * out_s));
+            const uint64_t avail_work_b = (stel.budget_bytes > active_rgb_bytes)
+                ? ((stel.budget_bytes - active_rgb_bytes) * 75ULL) / 100ULL
+                : (stel.budget_bytes / 4ULL);
+            const uint64_t max_tot_rows = avail_work_b / std::max<uint64_t>(1ULL, stripe_row_b);
+            const int budget_step = (max_tot_rows > (uint64_t)(2 * halo + 128))
+                ? (int)std::min<uint64_t>((uint64_t)H1, max_tot_rows - (uint64_t)(2 * halo))
+                : 128;
+            const int raw_step = std::max(128, std::min(splan.stripe_h1, budget_step));
             const int step_quantum = (raw_step >= 256 && H1 >= 512) ? 256 : 64;
             const int stripe_step = std::clamp(((raw_step + step_quantum - 1) / step_quantum) * step_quantum, 128, H1);
             stel.stripe_height_1x = stripe_step;
@@ -15468,17 +15529,6 @@ static int execute_sr_group(
                     stats.worker_seconds[0],stats.worker_seconds[1],stats.worker_seconds[2],
                     stats.peak_scratch_bytes,int(opts.phase_balanced));
             }
-            if (reconstruct_any && cfg.m5a_mode == "off" && !cfg.metrics_json_path.empty() && active_rgb != nullptr) {
-            const size_t sl = cfg.metrics_json_path.find_last_of("/\\");
-            const std::string dir_u8 = (sl == std::string::npos || sl == 0u) ? std::string(".") : cfg.metrics_json_path.substr(0, sl);
-            const std::string p_in = dir_u8 + "/m5a_input.npy";
-            const std::string p_out = dir_u8 + "/m5a_output.npy";
-            ensure_parent_dir_utf8(p_in);
-            (void)heraw_eval::write_f32_hwc3_npy(p_in, active_rgb, active_H, active_W);
-            (void)heraw_eval::write_f32_hwc3_npy(p_out, active_rgb, active_H, active_W);
-        }
-        if (!cfg.eval_self && !want_flux_m5b && !want_flux_m5b_6b) release_burst_sources();
-            fusion_eta.clear(); fusion_eta.shrink_to_fit();
             const auto color_start=std::chrono::steady_clock::now();
             heraw_core::color_line_refine(active_rgb, active_H, active_W,
                 {(float)sig_eff_sq,(float)g_eff}, 0.25f, core_execution);
@@ -16002,11 +16052,7 @@ static int execute_sr_group(
 
             std::vector<float> loo_ha((size_t)H1 * W1, 0.0f);
             if (is_xtrans) {
-                parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
-                    for (int r = r0; r < r1; ++r)
-                        for (int c = 0; c < W1; ++c)
-                            loo_ha[(size_t)r * W1 + c] = sample_cfa_channel(loo_frames_lin[0].data(), H1, W1, r, c, 1, cfa6x6);
-                });
+                build_xtrans_directional_green_1x_fn(loo_frames_lin[0].data(), loo_ha.data(), H1, W1, cfa6x6, n_threads);
             } else {
                 build_hamilton_adams_green_1x(loo_frames_lin[0].data(), loo_ha.data(), H1, W1, cfa6x6, n_threads, cam_wb);
             }
@@ -17136,12 +17182,15 @@ static int execute_sr_group(
         do_refocus || do_parallax_html || !cfg.bus_export_path.empty();
     if (finish_rgb_canvas) {
         if (cfg.relay_raw && requested_cfg.denoise_strength > 0) {
+            const float relay_neff = clamp_f(1.0f / (float)std::max(1e-4, eta_eff), 1.0f, (float)std::max(1, N));
             heraw_core::HalfStackOptions opts;
             opts.strength = requested_cfg.denoise_strength;
-            opts.effective_frames = 1;
+            opts.effective_frames = relay_neff;
             opts.kernel_power = kernel_power.data();
+            // Scale fused noise back by relay_neff so half_stack_denoise (which divides by effective_frames)
+            // preserves exact per-pixel variance while enabling the Top-8 BM3D-Lite group axis for N>=2.
             heraw_core::half_stack_denoise(active_rgb, nullptr, nullptr, active_H, active_W,
-                {(float)sig_eff_sq, (float)g_eff}, opts, core_execution);
+                {(float)(sig_eff_sq * (double)relay_neff), (float)(g_eff * (double)relay_neff)}, opts, core_execution);
         }
         if (cfg.relay_raw && requested_cfg.chroma_denoise > 0.0f) {
             heraw_core::color_line_refine(active_rgb, active_H, active_W,
@@ -20204,9 +20253,7 @@ static int run_cli_impl(int argc, char** argv) {
             if (plan_json && cl.size() == 1 && clusters.size() >= 4 && hdr_infos.size() >= 12 &&
                 cfg.policy != heraw_plan::ExecPolicy::FORCE_ALL) {
                 const auto& h0 = cl[0];
-                std::string ext = h0.path;
-                for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
-                const char* cfa_str = (ext.size() >= 4 && ext.substr(ext.size() - 4) == ".raf") ? "xtrans" : "bayer";
+                const char* cfa_str = h0.is_xtrans ? "xtrans" : "bayer";
                 const char* shut_str = (h0.model.find("9M3") != std::string::npos || h0.model.find("A9 III") != std::string::npos)
                     ? "global" : "mechanical";
                 double est_mb = (double)h0.height * 2.0 * (double)h0.width * 2.0 * 2.0 * 0.39 / (1024.0 * 1024.0);
