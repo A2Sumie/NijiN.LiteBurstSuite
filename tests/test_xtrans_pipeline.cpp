@@ -8,6 +8,7 @@
 #include "../heraw_xtrans_refine.hpp"
 #include "../heraw_stage4c_subspace.hpp"
 #include "../heraw_photo_flux_sharp.hpp"
+#include "../heraw_suite_exr_stream.hpp"
 #include "../nj_native_colour.hpp"
 #include "../nj_noise_band.hpp"
 #include "../nj_rigid.hpp"
@@ -51,38 +52,53 @@ static void shift_cfa(const uint8_t src[6][6], int sy, int sx, uint8_t dst[6][6]
             dst[r][c] = src[(r + sy) % 6][(c + sx) % 6];
 }
 
-// B1: Verify budget-aware stripe_step is monotonically non-decreasing in budget
-// even when budget_bytes <= active_rgb_bytes (no 4*halo jump).
+// B1: Verify BOTH plan_streaming_execution() AND the combined execute_sr_group stripe_step
+// are strictly monotonically non-decreasing in budget across active_rgb_bytes (no discontinuity cliff).
 static void test_b1_monotonic_stripe_step() {
-    const int H1 = 5504, W1 = 8256, N = 38, out_s = 2;
-    const int stripe_align = 64, halo = 128;
-    const uint64_t bytes_per_row =
-        uint64_t(N) * uint64_t(W1) * 4ULL +
-        uint64_t(W1) * uint64_t(out_s * out_s) * 16ULL +
-        uint64_t(W1) * 16ULL;
-    const uint64_t active_rgb_bytes = uint64_t(H1) * uint64_t(W1) * uint64_t(out_s * out_s) * 12ULL;
-    auto compute_step = [&](double budget_gb) -> int {
-        const uint64_t budget_bytes = uint64_t(budget_gb * 1073741824.0);
-        const uint64_t avail_b = (budget_bytes > active_rgb_bytes)
-            ? (budget_bytes - active_rgb_bytes)
-            : (budget_bytes / 4ULL);
-        const int target_sub_h = std::max(stripe_align + 2 * halo,
-            int(std::min<uint64_t>(uint64_t(H1), avail_b / std::max<uint64_t>(1ULL, bytes_per_row))));
-        int step = std::max(stripe_align, ((target_sub_h - 2 * halo) / stripe_align) * stripe_align);
-        step = std::min(step, 2048);
-        return step;
+    auto check_monotone = [&](int H1, int W1, int N, int out_s, int halo, int stream_pref,
+                              const double* budgets, int nb) {
+        const uint64_t stripe_row_b = uint64_t(W1) * (4ULL * uint64_t(N) + 16ULL * uint64_t(out_s * out_s));
+        const uint64_t active_rgb_bytes = uint64_t(H1) * uint64_t(W1) * uint64_t(out_s * out_s) * 3ULL * 4ULL;
+        int prev_plan = 0;
+        int prev_step = 0;
+        for (int i = 0; i < nb; ++i) {
+            const auto splan = heraw_stream::plan_streaming_execution(N, H1, W1, out_s, stream_pref, budgets[i]);
+            require(splan.stripe_h1 >= prev_plan,
+                    "B1 plan_streaming_execution stripe_h1 non-monotonic inversion");
+            prev_plan = splan.stripe_h1;
+
+            const uint64_t budget_bytes = uint64_t(std::clamp(budgets[i], 0.0625, 256.0) * 1073741824.0);
+            const uint64_t avail_work_b = std::max(
+                budget_bytes / 4ULL,
+                (budget_bytes > active_rgb_bytes)
+                    ? (((budget_bytes - active_rgb_bytes) * 75ULL) / 100ULL)
+                    : 0ULL);
+            const uint64_t max_tot_rows = avail_work_b / std::max<uint64_t>(1ULL, stripe_row_b);
+            const int budget_step = (max_tot_rows > uint64_t(2 * halo + 128))
+                ? int(std::min<uint64_t>(uint64_t(H1), max_tot_rows - uint64_t(2 * halo)))
+                : 128;
+            const int raw_step = std::max(128, std::min(splan.stripe_h1, budget_step));
+            const int step_quantum = (raw_step >= 256 && H1 >= 512) ? 256 : 64;
+            const int stripe_step = std::clamp(((raw_step + step_quantum - 1) / step_quantum) * step_quantum, 128, H1);
+            require(stripe_step >= 128, "B1 stripe_step below 128");
+            require(stripe_step >= prev_step, "B1 combined stripe_step non-monotonic inversion");
+            prev_step = stripe_step;
+        }
+        return prev_step;
     };
-    const double budgets[] = {0.25, 0.50, 0.65, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0};
-    int prev = 0;
-    for (double gb : budgets) {
-        int s = compute_step(gb);
-        require(s >= stripe_align, "B1 stripe_step below stripe_align");
-        require(s >= prev, "B1 stripe_step non-monotonic inversion");
-        prev = s;
-    }
-    require(compute_step(0.50) <= compute_step(2.0), "B1 tight budget exceeds looser budget");
-    std::printf("B1_monotonic_stripe_step=PASS (0.5G=%d 2G=%d 4G=%d 8G=%d)\n",
-                compute_step(0.5), compute_step(2.0), compute_step(4.0), compute_step(8.0));
+    const double b_dense[] = {
+        0.10, 0.25, 0.50, 0.65, 0.80, 0.90, 0.95, 0.99, 1.00, 1.01,
+        1.05, 1.10, 1.15, 1.25, 1.35, 1.50, 1.75, 2.00, 2.02, 2.05,
+        2.20, 2.50, 3.00, 3.99, 4.00, 6.00, 8.00
+    };
+    const int nb = int(sizeof(b_dense) / sizeof(double));
+    const int s_full = check_monotone(5504, 8256, 38, 2, 384, 1, b_dense, nb);
+    const int s_crop1 = check_monotone(5504, 4096, 1, 2, 384, 1, b_dense, nb);
+    const int s_crop3 = check_monotone(5504, 4096, 3, 2, 384, 1, b_dense, nb);
+    (void)check_monotone(5504, 4096, 1, 2, 384, 0, b_dense, nb);
+    (void)check_monotone(1024, 1024, 4, 1, 192, 1, b_dense, nb);
+    std::printf("B1_monotonic_stripe_step=PASS (full_8G=%d crop1_8G=%d crop3_8G=%d)\n",
+                s_full, s_crop1, s_crop3);
 }
 
 // B2: Verify supercell_stride is strictly coprime to 6 for all camera sizes (X-H2 40MP,
@@ -256,40 +272,64 @@ static void test_b4_xtrans_hot_pixel_sigma() {
             // Must track true noise sigma (~0.002), NOT R/B color offset (~0.40)!
             require(sig > 0.0008f && sig < 0.005f, "B4 estimate_green_hh_sigma inflated by R/B color offset");
 
-            if (sy == 0 && sx == 0) {
-                // Camera-neutral field with realistic WB={1.8, 1.0, 1.5} still has a huge raw
-                // mosaic step (R=0.222, G=0.400, B=0.267); old lag-1 Haar inflated x_sig to ~0.09
-                // and missed +0.12 hot pixels, while B4 2x2-Green HH recovers x_sig ~ 0.002.
-                std::vector<float> neu(size_t(H) * W);
+            // Regression guard (#30): clean saturated Red/Blue field MUST NOT lose R/B chroma!
+            {
+                std::vector<float> sat_red(size_t(H) * W);
                 for (int r = 0; r < H; ++r) {
                     for (int c = 0; c < W; ++c) {
                         const uint8_t ch = cf[r % 6][c % 6];
-                        neu[size_t(r) * W + c] = (0.40f / wb[ch]) + nd(rng);
+                        const bool right_half = (c >= W / 2);
+                        const float base = right_half
+                            ? ((ch == 0) ? 0.85f : 0.04f)
+                            : ((ch == 2) ? 0.85f : 0.04f);
+                        sat_red[size_t(r) * W + c] = base + 0.25f * nd(rng);
                     }
                 }
-                const float sig_neu = heraw_xtrans_preproc::estimate_green_hh_sigma(neu.data(), H, W, spec);
-                require(sig_neu > 0.0008f && sig_neu < 0.005f, "B4 neutral WB sigma out of range");
-
-                // Inject 10 isolated hot pixels across R/G/B sites
-                const std::pair<int, int> hot_pts[10] = {
-                    {20, 20}, {25, 41}, {33, 55}, {44, 62}, {51, 30},
-                    {60, 77}, {71, 48}, {82, 91}, {93, 27}, {101, 66}
-                };
-                std::vector<float> orig_vals(10);
-                for (int i = 0; i < 10; ++i) {
-                    const size_t idx = size_t(hot_pts[i].first) * W + hot_pts[i].second;
-                    orig_vals[size_t(i)] = neu[idx];
-                    neu[idx] += 0.12f;
-                }
-                const size_t fixed = heraw_xtrans_preproc::clean_hot_pixels_xtrans_frame(
-                    neu, nullptr, H, W, spec, wb, true, false, true, false,
+                const size_t false_hot = heraw_xtrans_preproc::clean_hot_pixels_xtrans_frame(
+                    sat_red, nullptr, H, W, spec, wb, true, false, true, false,
                     [](int, float, bool) { return 0.0f; }, 1,
                     [](int rows, int, auto&& fn) { fn(0, rows, 0); });
-                require(fixed >= 10 && fixed < 40, "B4 hot pixel count out of expected range");
-                for (int i = 0; i < 10; ++i) {
-                    const size_t idx = size_t(hot_pts[i].first) * W + hot_pts[i].second;
-                    require(std::fabs(neu[idx] - orig_vals[size_t(i)]) < 0.015f,
-                            "B4 injected hot pixel was not repaired on WB-offset neutral field");
+                require(false_hot == 0u, "B4 false hot-pixel deletion on saturated R/B X-Trans region");
+            }
+
+            if (sy == 0 && sx == 0) {
+                // Camera-neutral field with realistic WB={1.8, 1.0, 1.5} AND saturated R/B field:
+                // injected +0.12 isolated hot pixels across R/G/B sites must ALL be repaired
+                // without touching clean pixels.
+                for (int mode = 0; mode < 2; ++mode) {
+                    std::vector<float> fld(size_t(H) * W);
+                    for (int r = 0; r < H; ++r) {
+                        for (int c = 0; c < W; ++c) {
+                            const uint8_t ch = cf[r % 6][c % 6];
+                            const float base = (mode == 0)
+                                ? (0.40f / wb[ch])
+                                : ((ch == 0) ? 0.70f : ((ch == 1) ? 0.05f : 0.04f));
+                            fld[size_t(r) * W + c] = base + nd(rng);
+                        }
+                    }
+                    const float sig_f = heraw_xtrans_preproc::estimate_green_hh_sigma(fld.data(), H, W, spec);
+                    require(sig_f > 0.0008f && sig_f < 0.005f, "B4 field sigma out of range");
+
+                    const std::pair<int, int> hot_pts[10] = {
+                        {20, 20}, {25, 41}, {33, 55}, {44, 62}, {51, 30},
+                        {60, 77}, {71, 48}, {82, 91}, {93, 27}, {101, 66}
+                    };
+                    std::vector<float> orig_vals(10);
+                    for (int i = 0; i < 10; ++i) {
+                        const size_t idx = size_t(hot_pts[i].first) * W + hot_pts[i].second;
+                        orig_vals[size_t(i)] = fld[idx];
+                        fld[idx] += 0.12f;
+                    }
+                    const size_t fixed = heraw_xtrans_preproc::clean_hot_pixels_xtrans_frame(
+                        fld, nullptr, H, W, spec, wb, true, false, true, false,
+                        [](int, float, bool) { return 0.0f; }, 1,
+                        [](int rows, int, auto&& fn) { fn(0, rows, 0); });
+                    require(fixed >= 10 && fixed <= 15, "B4 hot pixel count out of expected range");
+                    for (int i = 0; i < 10; ++i) {
+                        const size_t idx = size_t(hot_pts[i].first) * W + hot_pts[i].second;
+                        require(std::fabs(fld[idx] - orig_vals[size_t(i)]) < 0.015f,
+                                "B4 injected hot pixel was not repaired");
+                    }
                 }
             }
         }

@@ -757,8 +757,11 @@ inline StripePlan plan_streaming_execution(
         return pl;
     }
 
-    // Subtract active_rgb_b when sizing O(1) working stripe buffers against budget
-    const uint64_t avail_stripe_b = (budget > active_rgb_b) ? (budget - active_rgb_b) : (budget / 8ULL);
+    // Subtract active_rgb_b when sizing O(1) working stripe buffers against budget,
+    // keeping avail_stripe_b continuous and monotone across budget == active_rgb_b.
+    const uint64_t avail_stripe_b = std::max(
+        budget / 8ULL,
+        (budget > active_rgb_b) ? (budget - active_rgb_b) : 0ULL);
     const uint64_t target_pix_budget = std::min<uint64_t>((budget * 65ULL) / 100ULL, (avail_stripe_b * 85ULL) / 100ULL);
     const uint64_t bytes_per_1x_row = static_cast<uint64_t>(std::max(1, W1)) *
         (4ULL * 2ULL + 12ULL * static_cast<uint64_t>(out_scale * out_scale) * 2ULL);
@@ -777,8 +780,8 @@ inline StripePlan plan_streaming_execution(
         pl.effective_tier = "streaming-2pass";
     } else {
         int sh = std::max(static_cast<int>(min_core_rows), std::min(H1, static_cast<int>(max_core_rows) & ~63));
-        if (stream_pref > 0 && eff_gb < 1.0 && H1 >= 192 && sh >= H1) {
-            sh = std::max(96, ((H1 / 2) / 32) * 32);
+        if (stream_pref > 0 && eff_gb < 1.0 && H1 >= 192) {
+            sh = std::min(sh, std::max(96, ((H1 / 2) / 32) * 32));
         }
         if (sh <= 0) sh = 128;
         pl.use_stripe = (sh < H1);

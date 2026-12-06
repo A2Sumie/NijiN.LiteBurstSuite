@@ -364,57 +364,62 @@ inline size_t clean_hot_pixels_xtrans_frame(
                 const size_t idx = size_t(r) * size_t(W1) + size_t(c);
                 const float v = orig_xlin[idx];
                 const int ci = cfa.map[r % 6][c % 6];
-                const float w_self = std::max(0.25f, wb[ci]);
-                float nb_max = -1.0f, nb_sum = 0.0f;
+                // Same-channel neighbors only (never cross-channel 3x3, which has 0 same-channel
+                // R/B neighbors on X-Trans and destroys saturated R/B chroma):
+                //   Green (ci==1): [-1,+1]^2 has exactly 4 same-channel G neighbors.
+                //   Red/Blue (ci!=1): [-2,+2]^2 has exactly 5 same-channel R/B neighbors.
+                const int rad = (ci == 1) ? 1 : 2;
+                float same_vals[8] = {};
                 int same_cnt = 0;
-                float same_sum = 0.0f;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
+                float same_max = -1e30f;
+                for (int dy = -rad; dy <= rad; ++dy) {
+                    const int nr = r + dy;
+                    if (nr < 0 || nr >= H1) continue;
+                    const uint8_t* nrcfa = cfa.map[nr % 6];
+                    const float* nrow = orig_xlin.data() + size_t(nr) * size_t(W1);
+                    for (int dx = -rad; dx <= rad; ++dx) {
                         if (dy == 0 && dx == 0) continue;
-                        const int nr = r + dy, nc = c + dx;
-                        const int nci = cfa.map[nr % 6][nc % 6];
-                        const float nv = orig_xlin[size_t(nr) * size_t(W1) + size_t(nc)];
-                        const float nv_wb = nv * (std::max(0.25f, wb[nci]) / w_self);
-                        nb_max = std::max(nb_max, nv_wb);
-                        nb_sum += nv_wb;
-                        if (nci == ci) { same_sum += nv; ++same_cnt; }
+                        const int nc = c + dx;
+                        if (nc < 0 || nc >= W1) continue;
+                        if (nrcfa[nc % 6] == ci && same_cnt < 8) {
+                            const float nv = nrow[nc];
+                            same_vals[same_cnt++] = nv;
+                            same_max = std::max(same_max, nv);
+                        }
                     }
                 }
-                const float bg = 0.125f * nb_sum;
-                const float diff = v - bg;
+                if (same_cnt < 3) continue;
+                for (int i = 1; i < same_cnt; ++i) {
+                    const float key = same_vals[i];
+                    int j = i - 1;
+                    while (j >= 0 && same_vals[j] > key) {
+                        same_vals[j + 1] = same_vals[j];
+                        --j;
+                    }
+                    same_vals[j + 1] = key;
+                }
+                const float med_same = ((same_cnt & 1) != 0)
+                    ? same_vals[same_cnt >> 1]
+                    : 0.5f * (same_vals[(same_cnt >> 1) - 1] + same_vals[same_cnt >> 1]);
+                const float diff = v - med_same;
+                if (diff <= 0.0f) continue;
                 const float eff_xsig = has_wctx
-                    ? std::hypot(x_sig, eval_plane_qstd(r, std::max(0.0f, bg), ci != 1))
+                    ? std::hypot(x_sig, eval_plane_qstd(r, std::max(0.0f, med_same), ci != 1))
                     : x_sig;
-                if (silicon_clean && diff > 12.0f * eff_xsig && (nb_max - bg) <= (is_astro ? 0.14f : 0.22f) * diff) {
-                    frame_lin[idx] = (same_cnt > 0) ? (same_sum / float(same_cnt)) : bg;
+                const bool has_skirt = (diff > 9.5f * eff_xsig)
+                    ? nj_1x::detail::xtrans_has_chroma_free_psf_skirt(
+                          sample_xlin, r, c, H1, W1, 0, 0, cfa.map, wb, diff, eff_xsig, is_astro)
+                    : true;
+                if (silicon_clean && diff > 12.0f * eff_xsig &&
+                    (same_max - med_same) <= (is_astro ? 0.14f : 0.22f) * diff &&
+                    !has_skirt) {
+                    frame_lin[idx] = med_same;
                     ++local_hot;
                 }
-                if (want_ds) {
-                    float same_vals[8];
-                    int ds_same_cnt = 0;
-                    for (int dy = -2; dy <= 2; ++dy) {
-                        const int nr = std::clamp(r + dy, 0, H1 - 1);
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            if (dy == 0 && dx == 0) continue;
-                            const int nc = std::clamp(c + dx, 0, W1 - 1);
-                            if (cfa.map[nr % 6][nc % 6] == ci && ds_same_cnt < 8) {
-                                same_vals[ds_same_cnt++] = orig_xlin[size_t(nr) * size_t(W1) + size_t(nc)];
-                            }
-                        }
-                    }
-                    if (ds_same_cnt >= 3) {
-                        std::nth_element(same_vals, same_vals + ds_same_cnt / 2, same_vals + ds_same_cnt);
-                        const float med_same = same_vals[ds_same_cnt / 2];
-                        const float ds_diff = v - med_same;
-                        const float ds_xsig = has_wctx
-                            ? std::hypot(x_sig, eval_plane_qstd(r, std::max(0.0f, med_same), ci != 1))
-                            : x_sig;
-                        if (ds_diff > 9.5f * ds_xsig &&
-                            !nj_1x::detail::xtrans_has_chroma_free_psf_skirt(
-                                sample_xlin, r, c, H1, W1, 0, 0, cfa.map, wb, ds_diff, ds_xsig, is_astro)) {
-                            (*dataset_anchor_c13_cln)[idx] = med_same;
-                        }
-                    }
+                if (want_ds && diff > 9.5f * eff_xsig &&
+                    (same_max - med_same) <= (is_astro ? 0.14f : 0.22f) * diff &&
+                    !has_skirt) {
+                    (*dataset_anchor_c13_cln)[idx] = med_same;
                 }
             }
         }

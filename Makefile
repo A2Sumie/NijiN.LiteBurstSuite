@@ -144,11 +144,11 @@ test-gc2s-fold-colour: tests/test_gc2s_fold_colour.cpp heraw_types.hpp heraw_gpu
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror $< -o build/test_gc2s_fold_colour
 	./build/test_gc2s_fold_colour
 
-test-xtrans-pipeline: tests/test_xtrans_pipeline.cpp heraw_cfa_contract.hpp heraw_types.hpp heraw_xtrans_preproc.hpp heraw_xtrans_refine.hpp heraw_stage4c_subspace.hpp heraw_photo_flux_sharp.hpp nj_native_colour.hpp nj_noise_band.hpp nj_rigid.hpp
+test-xtrans-pipeline: tests/test_xtrans_pipeline.cpp heraw_cfa_contract.hpp heraw_types.hpp heraw_xtrans_preproc.hpp heraw_xtrans_refine.hpp heraw_stage4c_subspace.hpp heraw_photo_flux_sharp.hpp heraw_suite_exr_stream.hpp nj_native_colour.hpp nj_noise_band.hpp nj_rigid.hpp
 	@mkdir -p build
 	$(CXX) $(if $(filter Linux,$(UNAME_S)),-std=gnu++20,-std=c++20) -O2 -g \
 		-fsanitize=address,undefined -fsanitize-address-use-after-scope -fno-sanitize-recover=all -fno-omit-frame-pointer \
-		-Wall -Wextra -Werror $< -lm -lpthread -o build/test_xtrans_pipeline_asan
+		-Wall -Wextra -Werror $< -lz -lm -lpthread -o build/test_xtrans_pipeline_asan
 	./build/test_xtrans_pipeline_asan
 
 preview2-module-cli: build/preview2_module_cli

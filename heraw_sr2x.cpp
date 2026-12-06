@@ -13917,9 +13917,12 @@ static int execute_sr_group(
             // Size stripe_step monotonically downward with budget_bytes (never inflate when active_rgb >= budget).
             const uint64_t stripe_row_b = (uint64_t)W1 *
                 (4ULL * (uint64_t)N + 16ULL * (uint64_t)(out_s * out_s));
-            const uint64_t avail_work_b = (stel.budget_bytes > active_rgb_bytes)
-                ? ((stel.budget_bytes - active_rgb_bytes) * 75ULL) / 100ULL
-                : (stel.budget_bytes / 4ULL);
+            // Continuous monotone working-set allowance across active_rgb_bytes (no discontinuity cliff).
+            const uint64_t avail_work_b = std::max(
+                stel.budget_bytes / 4ULL,
+                (stel.budget_bytes > active_rgb_bytes)
+                    ? (((stel.budget_bytes - active_rgb_bytes) * 75ULL) / 100ULL)
+                    : 0ULL);
             const uint64_t max_tot_rows = avail_work_b / std::max<uint64_t>(1ULL, stripe_row_b);
             const int budget_step = (max_tot_rows > (uint64_t)(2 * halo + 128))
                 ? (int)std::min<uint64_t>((uint64_t)H1, max_tot_rows - (uint64_t)(2 * halo))
