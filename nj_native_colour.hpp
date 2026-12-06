@@ -802,7 +802,7 @@ inline void line_at(const std::vector<Frame>& frames,const std::vector<Shift>& s
 }
 // A local low-dimensional chromatic model. Opposed fine signals are inferred from measured CFA and
 // reprojected to other exposures. Flat, censored, moving and multi-component patches retain the base.
-inline void patch_frames(
+inline bool patch_frames(
     float* dst_win, int win_h, int win_w, int win_y0, int win_x0,
     const float* snap, int snap_y0, int snap_x0, int snap_w,
     int H_band, int W_band,
@@ -811,11 +811,14 @@ inline void patch_frames(
     const std::vector<P>* fy_all, const std::vector<P>* fx_all, const std::vector<P>* mw_all,
     const uint8_t* cf, int oy, int ox,
     int y0, int x0, int y1, int x1,
-    double variance, double shot, WorkerWorkspace& ws
+    double variance, double shot, WorkerWorkspace& ws,
+    int wy0 = -1, int wx0 = -1, int wy1 = -1, int wx1 = -1
 ){
     const int halo=22, top=std::max(0,y0-halo),left=std::max(0,x0-halo);
     const int h=std::min(win_h,y1+halo)-top,w=std::min(win_w,x1+halo)-left;const size_t n=size_t(h)*w;
-    if(h<9||w<9||f_idx.empty())return;
+    if(h<9||w<9||f_idx.empty())return false;
+    const int oy0=(wy0>=0)?std::max(top,wy0):y0, ox0=(wx0>=0)?std::max(left,wx0):x0;
+    const int oy1=(wy1>=0)?std::min(top+h,wy1):y1, ox1=(wx1>=0)?std::min(left+w,wx1):x1;
     const int abs_top=win_y0+top,abs_left=win_x0+left;
     const int phy=((top+oy)%6+6)%6,phx=((left+ox)%6+6)%6;
     const double cfa_sc=cfa_sigma_scale(cf);
@@ -841,13 +844,18 @@ inline void patch_frames(
         if(x>2&&y>2){double v=double(av)-double(anchor[p_band-2]);energy+=v*v;}
     }
     const double mean=std::max(1e-8,mag/n);
-    double var=std::max(0.,variance+shot*mean);
+    const double model_var=std::max(0.,variance+shot*mean);
+    double var=model_var;
+    double true_var_ratio=1.0;
     // Smooth/low-SNR data retain pipeline denoising. Two-sample difference E[(X_1 - X_2)^2] = 2 * var.
-    if(f_idx.size()==1 && energy/n<2.25*var)
-        var=single_shutter_variance_bound(anc_frame.raw,h,w,per,variance,shot,mean);
-    if(energy/n<std::max(.000035*mean*mean,2.25*var))return;
+    if(f_idx.size()==1 && model_var>0.){
+        const double vb=single_shutter_variance_bound(anc_frame.raw,h,w,per,variance,shot,mean);
+        true_var_ratio=std::clamp(vb/model_var,0.0,1.0);
+        if(energy/n<2.25*var)var=vb;
+    }
+    if(energy/n<std::max(.000035*mean*mean,2.25*var))return false;
     const int q_oy = ((oy - win_y0) % 6 + 6) % 6, q_ox = ((ox - win_x0) % 6 + 6) % 6;
-    if(quiet_opponents(anchor,W_band,h,w,abs_top,abs_left,cf,q_oy,q_ox,mean))return;
+    if(quiet_opponents(anchor,W_band,h,w,abs_top,abs_left,cf,q_oy,q_ox,mean))return false;
     const int nf_init=static_cast<int>(f_idx.size());
     std::vector<Frame> frames;
     frames.reserve(size_t(nf_init));
@@ -868,7 +876,7 @@ inline void patch_frames(
     std::vector<Shift> shifts;
     filter_registered_frames(frames,ch,phy,phx,h,w,mean,var,ws,cfa_sc,&shifts);
     const int nf=static_cast<int>(frames.size());
-    if(nf_init>1 && nf<2)return;
+    if(nf_init>1 && nf<2)return false;
     // Broad, repeatable chromatic variance relative to the native high-pass distinguishes
     // real boundaries/texture from an otherwise flat noisy burst. The ratio is gain invariant.
     const double s_low=2.4*cfa_sc,s_den=2.3*cfa_sc,s_wide=6.*cfa_sc,s_sig=4.5*cfa_sc;
@@ -885,7 +893,7 @@ inline void patch_frames(
     cre=smooth(cre,h,w,2.,ws);
     size_t resolved=0;for(size_t i=0;i<n;i++)if(cre[i]+mid[i]>.23*(hn[i]+1e-11*mean*mean))resolved++;
     const double mass=double(resolved)/double(n);
-    if(mass<.0025)return;
+    if(mass<.0025)return false;
     // A broad coherent low-frequency landmark should anchor the latent-carrier fit. An
     // isoluminant boundary can have strong opponent structure but no intensity landmark.
     if(shifts.empty())shifts=coarse_flow(frames,h,w,mean,ws);
@@ -955,10 +963,20 @@ inline void patch_frames(
         avg[i]=(sig[0][i]+sig[1][i]+sig[2][i])/3;
         u[i]=resid[i]/(sig[ch[i]][i]+float(.0001*mean));intensity[i]=std::max(float(mean*.04),std::abs(mu[1][i]));
         int y=int(i/size_t(w)),x=int(i%size_t(w));
-        if(y>=6&&y<h-6&&x>=6&&x<w-6&&!(y&1)&&!(x&1))
-            noise_order.push_back(std::min(sig[0][i],std::min(sig[1][i],sig[2][i])));
+        if(y>=6&&y<h-6&&x>=6&&x<w-6&&!(y&1)&&!(x&1)){
+            if(nf==1){
+                double zmin=1e30;
+                for(int c=0;c<3;c++){
+                    const double sd_c=std::sqrt(std::max(0.,true_var_ratio*(variance+shot*std::max(0.,double(mu[c][i])))));
+                    zmin=std::min(zmin,double(sig[c][i])/(sd_c+1e-6*mean));
+                }
+                noise_order.push_back(float(zmin));
+            }else{
+                noise_order.push_back(std::min(sig[0][i],std::min(sig[1][i],sig[2][i])));
+            }
+        }
     }
-    if(noise_order.empty())return;
+    if(noise_order.empty())return false;
     auto quant=[&](double p){size_t i=size_t((noise_order.size()-1)*p);
         std::nth_element(noise_order.begin(),noise_order.begin()+i,noise_order.end());return double(noise_order[i]);};
     const double bg=std::max(1e-9*mean,quant(.18)), bright=quant(.80),spread=bright/bg;
@@ -970,7 +988,7 @@ inline void patch_frames(
             double ratio=(cre[i]+mid[i])/(hn[i]+1e-10*mean*mean);
             strongest=std::max(strongest,ratio);total+=ratio;
         }
-        if(strongest<1.05||total/n<.014)return;
+        if(strongest<1.05||total/n<.014)return false;
     }
     P cost[4],sgR(n),sgB(n);
     for(int j=0;j<4;j++){
@@ -1073,15 +1091,36 @@ inline void patch_frames(
             }
         }
     }
-    for(int Y=y0;Y<y1;Y++)for(int X=x0;X<x1;X++){
+    for(int Y=oy0;Y<oy1;Y++)for(int X=ox0;X<ox1;X++){
         int y=Y-top,x=X-left,i=y*w+x;const auto jp=(size_t(Y)*size_t(win_w)+size_t(X))*3u;
         if(y<3||x<3||y>=h-3||x>=w-3)continue;
         double qr=0;for(auto &p:ps)qr=std::max(qr,double(p[i]));
-        double sn=std::min(sig[0][i],std::min(sig[1][i],sig[2][i]))/intensity[i];
+        const double sig_min=std::min(sig[0][i],std::min(sig[1][i],sig[2][i]));
+        double sn=sig_min/intensity[i];
+        double snr_rank=1.0,snr_edge=1.0;
+        if(nf==1){
+            double zmin=1e30,zmax=0.0;
+            bool has_noise=false;
+            for(int c=0;c<3;c++){
+                const double sd_c=std::sqrt(std::max(0.,true_var_ratio*(variance+shot*std::max(0.,double(mu[c][i])))));
+                if(sd_c>1e-9){
+                    has_noise=true;
+                    const double zc=double(sig[c][i])/sd_c;
+                    zmin=std::min(zmin,zc);
+                    zmax=std::max(zmax,zc);
+                }
+            }
+            if(has_noise){
+                // On s_sig=4.5 averaged noise, max pure-noise zmin <= 1.04, zmax <= 1.27;
+                // true resolved single-frame micro-detail sits >= 1.85 / >= 3.5.
+                snr_rank=ramp((zmin-1.18)/0.45);
+                snr_edge=ramp((zmax-1.35)/0.55);
+            }
+        }
         // Confidence in *high-frequency* texture, not in isolated boundaries. A line edge
         // has weak sign consistency away from its core and is reconstructed by the normal fit.
-        double wt=textured*std::max(coherent,ramp((qr-.7)/.25))*ramp((qr-.47)/.31)*ramp((sn-.003)/.008);
-        if(ax.conf[i]<.01f && wt<=0.)continue;
+        double wt=snr_rank*textured*std::max(coherent,ramp((qr-.7)/.25))*ramp((qr-.47)/.31)*ramp((sn-.003)/.008);
+        if((ax.conf[i]<.01f || snr_edge<=0.) && wt<=0.)continue;
         double out[3];line_at(frames,cshift,ch,ax,ref,h,w,x,y,out);
         if(wt>0){
             double rank[3]={mu[0][i],mu[1][i],mu[2][i]};for(int k=0;k<4;k++){
@@ -1121,7 +1160,7 @@ inline void patch_frames(
         // Transfer only opponent changes; baseline owns the calibrated luminance/contrast/optics.
         const double dg=-.25*((opp_out[0]-(ref[0][i]-ref[1][i]))+(opp_out[1]-(ref[2][i]-ref[1][i])));
         const double green=ref[1][i]+dg;
-        const double w_apply=(1.-motion[i])*(1.-colour_only[i]);
+        const double w_apply=snr_edge*(1.-motion[i])*(1.-colour_only[i]);
         dst_win[jp+0]=float(ref[0][i]+w_apply*(green+opp_out[0]-ref[0][i]));
         dst_win[jp+1]=float(ref[1][i]+w_apply*(green-ref[1][i]));
         dst_win[jp+2]=float(ref[2][i]+w_apply*(green+opp_out[1]-ref[2][i]));
@@ -1130,7 +1169,7 @@ inline void patch_frames(
     // anchor and the other frames. Veto strong over-correction only when both agree.
     if(nf>=2){
         RGB delta{P(n),P(n),P(n)};
-        for(int Y=y0;Y<y1;Y++)for(int X=x0;X<x1;X++){
+        for(int Y=oy0;Y<oy1;Y++)for(int X=ox0;X<ox1;X++){
             size_t i=size_t(Y-top)*w+X-left,j=(size_t(Y)*size_t(win_w)+size_t(X))*3u;
             for(int c=0;c<3;c++)delta[c][i]=dst_win[j+c]-ref[c][i];
         }
@@ -1152,19 +1191,20 @@ inline void patch_frames(
             double upper=std::max(anchor_step,other_step);
             double a=std::min(ramp((upper-.18)/.09),1.-ramp((.30-anchor_step)/.10)*ramp((.55-other_step)/.12));
             if(nf>=4&&textured>0.)a=std::min(a,ramp((other_step-.02)/.10));
-            if(a<1)for(int Y=y0;Y<y1;Y++)for(int X=x0;X<x1;X++){
+            if(a<1)for(int Y=oy0;Y<oy1;Y++)for(int X=ox0;X<ox1;X++){
                 size_t i=size_t(Y-top)*w+X-left,j=(size_t(Y)*size_t(win_w)+size_t(X))*3u;
                 for(int c=0;c<3;c++)dst_win[j+c]=float(ref[c][i]+a*delta[c][i]);
             }
         }
     }
+    return true;
 }
 inline void patch(float* dst,int H,int W,const std::vector<std::vector<float>>& raw,const uint8_t* cf,int oy,int ox,
                   int y0,int x0,int y1,int x1,double variance,double shot,WorkerWorkspace& ws){
     const int nf_init=std::min<int>(9,raw.size());
     std::vector<int> f_idx(static_cast<size_t>(nf_init));
     for(int f=0;f<nf_init;++f)f_idx[size_t(f)]=nf_init==1?0:int(std::lround(double(f)*(raw.size()-1)/(nf_init-1)));
-    patch_frames(dst,H,W,0,0,nullptr,0,0,0,H,W,raw,f_idx,nullptr,nullptr,nullptr,cf,oy,ox,y0,x0,y1,x1,variance,shot,ws);
+    (void)patch_frames(dst,H,W,0,0,nullptr,0,0,0,H,W,raw,f_idx,nullptr,nullptr,nullptr,cf,oy,ox,y0,x0,y1,x1,variance,shot,ws);
 }
 inline void refine_flow(
     float* rgb,int H,int W,const uint8_t (&cf)[6][6],
@@ -1185,65 +1225,130 @@ inline void refine_flow(
     const int cy0=std::max(0,core_y0),cx0=std::max(0,core_x0);
     const int cy1=(core_y1<0)?H:std::min(H,core_y1),cx1=(core_x1<0)?W:std::min(W,core_x1);
     if(cy0>=cy1||cx0>=cx1)return;
-    const int block=256,halo=24;
-    std::vector<std::pair<int,int>> ys,xs;
+    const int block=256,halo=24,feather_max=16;
+    std::vector<int> y_bounds{0},x_bounds{0};
     for(int y0=0;y0<H;){
-        int y1=std::min(H,y0+block-((origin_y+y0)%block));
-        if(y1>cy0&&y0<cy1)ys.emplace_back(y0,y1);
+        const int y1=std::min(H,y0+block-((origin_y+y0)%block));
+        y_bounds.push_back(y1);
         y0=y1;
     }
     for(int x0=0;x0<W;){
-        int x1=std::min(W,x0+block-((origin_x+x0)%block));
-        if(x1>cx0&&x0<cx1)xs.emplace_back(x0,x1);
+        const int x1=std::min(W,x0+block-((origin_x+x0)%block));
+        x_bounds.push_back(x1);
         x0=x1;
     }
-    if(ys.empty()||xs.empty())return;
-    const int snap_y0=std::max(0,ys.front().first-halo),snap_y1=std::min(H,ys.back().second+halo);
-    const int snap_x0=std::max(0,xs.front().first-halo),snap_x1=std::min(W,xs.back().second+halo);
+    const size_t ny_tiles=y_bounds.size()-1,nx_tiles=x_bounds.size()-1;
+    std::vector<int> fy_half(y_bounds.size(),0),fx_half(x_bounds.size(),0);
+    for(size_t k=1;k<ny_tiles;++k){
+        const int b=y_bounds[k];
+        fy_half[k]=std::min({feather_max,(b-y_bounds[k-1])/2,(y_bounds[k+1]-b)/2,std::max(0,b-4),std::max(0,H-4-b)});
+    }
+    for(size_t k=1;k<nx_tiles;++k){
+        const int b=x_bounds[k];
+        fx_half[k]=std::min({feather_max,(b-x_bounds[k-1])/2,(x_bounds[k+1]-b)/2,std::max(0,b-4),std::max(0,W-4-b)});
+    }
+    struct TileSpec{int y0,y1,x0,x1,fl_y,fr_y,fl_x,fr_x;};
+    std::array<std::vector<TileSpec>,4> parity_tiles;
+    int min_y0=H,max_y1=0,min_x0=W,max_x1=0;
+    size_t total_tiles=0;
+    for(size_t ky=0;ky<ny_tiles;++ky){
+        const int y0=y_bounds[ky],y1=y_bounds[ky+1],fl_y=fy_half[ky],fr_y=fy_half[ky+1];
+        if(y1+fr_y<=cy0||y0-fl_y>=cy1)continue;
+        for(size_t kx=0;kx<nx_tiles;++kx){
+            const int x0=x_bounds[kx],x1=x_bounds[kx+1],fl_x=fx_half[kx],fr_x=fx_half[kx+1];
+            if(x1+fr_x<=cx0||x0-fl_x>=cx1)continue;
+            const size_t p=((ky&1u)<<1u)|(kx&1u);
+            parity_tiles[p].push_back({y0,y1,x0,x1,fl_y,fr_y,fl_x,fr_x});
+            min_y0=std::min(min_y0,y0);max_y1=std::max(max_y1,y1);
+            min_x0=std::min(min_x0,x0);max_x1=std::max(max_x1,x1);
+            ++total_tiles;
+        }
+    }
+    if(total_tiles==0)return;
+    const int snap_y0=std::max(0,min_y0-halo),snap_y1=std::min(H,max_y1+halo);
+    const int snap_x0=std::max(0,min_x0-halo),snap_x1=std::min(W,max_x1+halo);
     const int snap_h=snap_y1-snap_y0,snap_w=snap_x1-snap_x0;
     std::vector<float> snap(size_t(snap_h)*snap_w*3);
     for(int r=0;r<snap_h;++r)
         std::copy_n(rgb+(size_t(snap_y0+r)*W+snap_x0)*3,size_t(snap_w)*3,snap.data()+size_t(r)*snap_w*3);
-    struct TileSpec{int y0,y1,x0,x1;};
-    std::vector<TileSpec> tiles;tiles.reserve(ys.size()*xs.size());
-    for(const auto& yp:ys)for(const auto& xp:xs)tiles.push_back({yp.first,yp.second,xp.first,xp.second});
     const int nf=std::min<int>(9,int(uniq.size()));
     std::vector<int> f_idx(static_cast<size_t>(nf));
     for(int n=0;n<nf;++n){
         const int sel=nf==1?0:int(std::lround(double(n)*(uniq.size()-1)/(nf-1)));
         f_idx[size_t(n)]=uniq[size_t(sel)];
     }
-    std::atomic<size_t> next_tile{0};
-    auto worker=[&](){
-        WorkerWorkspace ws;
-        std::vector<float> win;
-        while(true){
-            const size_t ti=next_tile.fetch_add(1,std::memory_order_relaxed);
-            if(ti>=tiles.size())break;
-            const auto& tl=tiles[ti];
-            const int y0=tl.y0,y1=tl.y1,x0=tl.x0,x1=tl.x1;
-            const int sy0=std::max(0,y0-halo),sy1=std::min(H,y1+halo);
-            const int sx0=std::max(0,x0-halo),sx1=std::min(W,x1+halo);
-            const int h=sy1-sy0,w=sx1-sx0;
-            win.resize(size_t(h)*w*3);
-            for(int y=0;y<h;y++)
-                std::copy_n(snap.data()+(size_t(y+sy0-snap_y0)*snap_w+(sx0-snap_x0))*3,size_t(w)*3,win.data()+size_t(y)*w*3);
-            patch_frames(win.data(),h,w,sy0,sx0,snap.data(),snap_y0,snap_x0,snap_w,H,W,
-                         raw,f_idx,fy,fx,mw,&cf[0][0],origin_y+sy0,origin_x+sx0,
-                         y0-sy0,x0-sx0,y1-sy0,x1-sx0,variance,gain,ws);
-            const int wy0=std::max(y0,cy0),wy1=std::min(y1,cy1);
-            const int wx0=std::max(x0,cx0),wx1=std::min(x1,cx1);
-            for(int y=wy0;y<wy1;y++)
-                std::copy_n(win.data()+(size_t(y-sy0)*w+wx0-sx0)*3,size_t(wx1-wx0)*3,rgb+(size_t(y)*W+wx0)*3);
+    auto tile_w1d=[](int u,int a,int b,int fl,int fr) noexcept -> float {
+        constexpr double kPi=3.14159265358979323846;
+        if(fl>0 && u<a+fl){
+            const double t=(double(u-(a-fl))+0.5)/double(2*fl);
+            return float(0.5-0.5*std::cos(kPi*std::clamp(t,0.0,1.0)));
         }
+        if(fr>0 && u>=b-fr){
+            const double t=(double(u-(b-fr))+0.5)/double(2*fr);
+            return float(0.5+0.5*std::cos(kPi*std::clamp(t,0.0,1.0)));
+        }
+        return 1.0f;
     };
-    const int eff_nt=std::min<int>(std::max(1,n_threads),int(tiles.size()));
-    if(eff_nt<=1){worker();}
-    else{
-        std::vector<hqp::Thread> pool;pool.reserve(eff_nt-1);
-        for(int t=1;t<eff_nt;++t)pool.emplace_back(worker);
-        worker();
-        for(auto& th:pool)th.join();
+    // 4-color checkerboard passes guarantee exact C^1 raised-cosine partition of unity across all
+    // 256x256 boundaries with zero extra RAM and zero data races across threads.
+    for(size_t par=0;par<4;++par){
+        const auto& tiles=parity_tiles[par];
+        if(tiles.empty())continue;
+        std::atomic<size_t> next_tile{0};
+        auto worker=[&](){
+            WorkerWorkspace ws;
+            std::vector<float> win;
+            while(true){
+                const size_t ti=next_tile.fetch_add(1,std::memory_order_relaxed);
+                if(ti>=tiles.size())break;
+                const auto& tl=tiles[ti];
+                const int y0=tl.y0,y1=tl.y1,x0=tl.x0,x1=tl.x1;
+                const int ey0=y0-tl.fl_y,ey1=y1+tl.fr_y,ex0=x0-tl.fl_x,ex1=x1+tl.fr_x;
+                const int sy0=std::max(0,y0-halo),sy1=std::min(H,y1+halo);
+                const int sx0=std::max(0,x0-halo),sx1=std::min(W,x1+halo);
+                const int h=sy1-sy0,w=sx1-sx0;
+                win.resize(size_t(h)*w*3);
+                for(int y=0;y<h;y++)
+                    std::copy_n(snap.data()+(size_t(y+sy0-snap_y0)*snap_w+(sx0-snap_x0))*3,size_t(w)*3,win.data()+size_t(y)*w*3);
+                const bool modified=patch_frames(
+                    win.data(),h,w,sy0,sx0,snap.data(),snap_y0,snap_x0,snap_w,H,W,
+                    raw,f_idx,fy,fx,mw,&cf[0][0],origin_y+sy0,origin_x+sx0,
+                    y0-sy0,x0-sx0,y1-sy0,x1-sx0,variance,gain,ws,
+                    ey0-sy0,ex0-sx0,ey1-sy0,ex1-sx0);
+                if(!modified)continue;
+                const int wy0=std::max(ey0,cy0),wy1=std::min(ey1,cy1);
+                const int wx0=std::max(ex0,cx0),wx1=std::min(ex1,cx1);
+                for(int y=wy0;y<wy1;y++){
+                    const float wy_v=tile_w1d(y,y0,y1,tl.fl_y,tl.fr_y);
+                    const float* wrow=win.data()+(size_t(y-sy0)*w+(wx0-sx0))*3;
+                    const float* srow=snap.data()+(size_t(y-snap_y0)*snap_w+(wx0-snap_x0))*3;
+                    float* drow=rgb+(size_t(y)*W+wx0)*3;
+                    if(wy_v>=0.999999f && tl.fl_x==0 && tl.fr_x==0){
+                        std::copy_n(wrow,size_t(wx1-wx0)*3,drow);
+                        continue;
+                    }
+                    for(int x=wx0;x<wx1;x++){
+                        const float wt=wy_v*tile_w1d(x,x0,x1,tl.fl_x,tl.fr_x);
+                        const size_t o=size_t(x-wx0)*3;
+                        if(wt>=0.999999f){
+                            drow[o+0]=wrow[o+0];drow[o+1]=wrow[o+1];drow[o+2]=wrow[o+2];
+                        }else if(wt>0.0f){
+                            drow[o+0]+=wt*(wrow[o+0]-srow[o+0]);
+                            drow[o+1]+=wt*(wrow[o+1]-srow[o+1]);
+                            drow[o+2]+=wt*(wrow[o+2]-srow[o+2]);
+                        }
+                    }
+                }
+            }
+        };
+        const int eff_nt=std::min<int>(std::max(1,n_threads),int(tiles.size()));
+        if(eff_nt<=1){worker();}
+        else{
+            std::vector<hqp::Thread> pool;pool.reserve(eff_nt-1);
+            for(int t=1;t<eff_nt;++t)pool.emplace_back(worker);
+            worker();
+            for(auto& th:pool)th.join();
+        }
     }
 }
 inline void refine(float* rgb,int H,int W,const uint8_t (&cf)[6][6],const std::vector<std::vector<float>>& raw,

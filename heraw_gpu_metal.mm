@@ -3908,34 +3908,44 @@ kernel void k_v3_assemble_rgb(
         dr = dR_1x[i1];
         db = dB_1x[i1];
     } else {
-        int ry0 = clamp(y >> 1, 0, pc.H1 - 1);
-        int ry1 = ((y & 1) != 0) ? min(pc.H1 - 1, ry0 + 1) : ry0;
-        int cx0 = clamp(x >> 1, 0, pc.W1 - 1);
-        int cx1 = ((x & 1) != 0) ? min(pc.W1 - 1, cx0 + 1) : cx0;
-        float wy0 = ((y & 1) != 0) ? 0.5f : 1.0f;
-        float wy1 = ((y & 1) != 0) ? 0.5f : 0.0f;
-        float wx0 = ((x & 1) != 0) ? 0.5f : 1.0f;
-        float wx1 = ((x & 1) != 0) ? 0.5f : 0.0f;
-        float dg00 = green_in[(2 * ry0) * pc.W_out + 2 * cx0] - gv;
-        float dg01 = green_in[(2 * ry0) * pc.W_out + 2 * cx1] - gv;
-        float dg10 = green_in[(2 * ry1) * pc.W_out + 2 * cx0] - gv;
-        float dg11 = green_in[(2 * ry1) * pc.W_out + 2 * cx1] - gv;
+        int ry_base = (y >> 1) - 1;
+        int cx_base = (x >> 1) - 1;
+        int ny = ((y & 1) != 0) ? 4 : 3;
+        int nx = ((x & 1) != 0) ? 4 : 3;
+        float wy[4];
+        float wx[4];
+        if ((y & 1) != 0) {
+            wy[0] = 1.0f / 48.0f; wy[1] = 23.0f / 48.0f; wy[2] = 23.0f / 48.0f; wy[3] = 1.0f / 48.0f;
+        } else {
+            wy[0] = 1.0f / 6.0f;  wy[1] = 4.0f / 6.0f;   wy[2] = 1.0f / 6.0f;   wy[3] = 0.0f;
+        }
+        if ((x & 1) != 0) {
+            wx[0] = 1.0f / 48.0f; wx[1] = 23.0f / 48.0f; wx[2] = 23.0f / 48.0f; wx[3] = 1.0f / 48.0f;
+        } else {
+            wx[0] = 1.0f / 6.0f;  wx[1] = 4.0f / 6.0f;   wx[2] = 1.0f / 6.0f;   wx[3] = 0.0f;
+        }
         float br2_s = br * br * pc.inv_2sig_g2;
         float bb2_s = bb * bb * pc.inv_2sig_g2;
-        int i00 = ry0 * pc.W1 + cx0, i01 = ry0 * pc.W1 + cx1;
-        int i10 = ry1 * pc.W1 + cx0, i11 = ry1 * pc.W1 + cx1;
-        float wr00 = wy0 * wx0 * (fast_exp_neg(dg00 * dg00 * br2_s) + 1e-4f);
-        float wr01 = wy0 * wx1 * (fast_exp_neg(dg01 * dg01 * br2_s) + 1e-4f);
-        float wr10 = wy1 * wx0 * (fast_exp_neg(dg10 * dg10 * br2_s) + 1e-4f);
-        float wr11 = wy1 * wx1 * (fast_exp_neg(dg11 * dg11 * br2_s) + 1e-4f);
-        dr = (wr00 * dR_1x[i00] + wr01 * dR_1x[i01] + wr10 * dR_1x[i10] + wr11 * dR_1x[i11]) /
-             max(1e-12f, wr00 + wr01 + wr10 + wr11);
-        float wb00 = wy0 * wx0 * (fast_exp_neg(dg00 * dg00 * bb2_s) + 1e-4f);
-        float wb01 = wy0 * wx1 * (fast_exp_neg(dg01 * dg01 * bb2_s) + 1e-4f);
-        float wb10 = wy1 * wx0 * (fast_exp_neg(dg10 * dg10 * bb2_s) + 1e-4f);
-        float wb11 = wy1 * wx1 * (fast_exp_neg(dg11 * dg11 * bb2_s) + 1e-4f);
-        db = (wb00 * dB_1x[i00] + wb01 * dB_1x[i01] + wb10 * dB_1x[i10] + wb11 * dB_1x[i11]) /
-             max(1e-12f, wb00 + wb01 + wb10 + wb11);
+        float num_r = 0.0f, den_r = 0.0f, num_b = 0.0f, den_b = 0.0f;
+        for (int ty = 0; ty < ny; ++ty) {
+            int ry = clamp(ry_base + ty, 0, pc.H1 - 1);
+            int g_ro = (2 * ry) * pc.W_out;
+            int c_ro = ry * pc.W1;
+            float wyv = wy[ty];
+            for (int tx = 0; tx < nx; ++tx) {
+                int cx = clamp(cx_base + tx, 0, pc.W1 - 1);
+                float wsp = wyv * wx[tx];
+                float dg = green_in[g_ro + 2 * cx] - gv;
+                float dg2 = dg * dg;
+                float wr = wsp * (fast_exp_neg(dg2 * br2_s) + 1e-4f);
+                float wb = wsp * (fast_exp_neg(dg2 * bb2_s) + 1e-4f);
+                int idx1 = c_ro + cx;
+                num_r += wr * dR_1x[idx1]; den_r += wr;
+                num_b += wb * dB_1x[idx1]; den_b += wb;
+            }
+        }
+        dr = num_r / max(1e-12f, den_r);
+        db = num_b / max(1e-12f, den_b);
     }
     outR[i] = (br * gv + (1.0f - br) * gm + dr) * pc.inv_wb_r;
     outB[i] = (bb * gv + (1.0f - bb) * gm + db) * pc.inv_wb_b;

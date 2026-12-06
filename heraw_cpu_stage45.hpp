@@ -3479,43 +3479,59 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
                 }
             }
         } else {
+            // C^2 bilateral Cubic B-spline 1x->2x chroma upsampling (even: {1/6,4/6,1/6}, odd: {1/48,23/48,23/48,1/48}):
+            // strictly positive (zero ringing/edge overshoot), exact linear reproduction, suppresses 1x-Nyquist imaging
+            // that otherwise produces 2x2/3x3 chroma staircases under area-grid recenter and 4:3 1.5x decimation.
+            constexpr float kWe[4] = {1.0f / 6.0f, 4.0f / 6.0f, 1.0f / 6.0f, 0.0f};
+            constexpr float kWo[4] = {1.0f / 48.0f, 23.0f / 48.0f, 23.0f / 48.0f, 1.0f / 48.0f};
             for (int y = y0; y < y1; ++y) {
-                const int ry0 = clamp_i(y >> 1, 0, H - 1);
-                const int ry1 = (y & 1) ? std::min(H - 1, ry0 + 1) : ry0;
-                const float wy0 = (y & 1) ? 0.5f : 1.0f;
-                const float wy1 = (y & 1) ? 0.5f : 0.0f;
-                const float* rr0 = red + size_t(ry0) * W;
-                const float* rr1 = red + size_t(ry1) * W;
-                const float* br0 = blue + size_t(ry0) * W;
-                const float* br1 = blue + size_t(ry1) * W;
-                const float* gr0 = green + size_t(2 * ry0) * W_out;
-                const float* gr1 = green + size_t(2 * ry1) * W_out;
+                const int ry_base = (y >> 1) - 1;
+                const int ny = (y & 1) ? 4 : 3;
+                const float* wy = (y & 1) ? kWo : kWe;
+                const float* rr_t[4];
+                const float* br_t[4];
+                const float* gr_t[4];
+                for (int ty = 0; ty < ny; ++ty) {
+                    const int ry = clamp_i(ry_base + ty, 0, H - 1);
+                    rr_t[ty] = red + size_t(ry) * W;
+                    br_t[ty] = blue + size_t(ry) * W;
+                    gr_t[ty] = green + size_t(2 * ry) * W_out;
+                }
                 const float* gr = green + size_t(y) * W_out;
                 float* dst = j.rgb_2x_out + size_t(y) * W_out * 3;
                 for (int x = 0; x < W_out; ++x) {
-                    const int cx0 = clamp_i(x >> 1, 0, W - 1);
-                    const int cx1 = (x & 1) ? std::min(W - 1, cx0 + 1) : cx0;
-                    const float wx0 = (x & 1) ? 0.5f : 1.0f;
-                    const float wx1 = (x & 1) ? 0.5f : 0.0f;
+                    const int cx_base = (x >> 1) - 1;
+                    const int nx = (x & 1) ? 4 : 3;
+                    const float* wx = (x & 1) ? kWo : kWe;
+                    int cx_t[4];
+                    for (int tx = 0; tx < nx; ++tx) cx_t[tx] = clamp_i(cx_base + tx, 0, W - 1);
                     const float gv = gr[x];
                     float br = 1.0f, bb = 1.0f, gm = gv;
                     sample_beta_and_mean(y, x, gv, br, bb, gm);
-                    const float dg00 = gr0[2 * cx0] - gv, dg01 = gr0[2 * cx1] - gv;
-                    const float dg10 = gr1[2 * cx0] - gv, dg11 = gr1[2 * cx1] - gv;
                     const float br2_s = br * br * inv_2sig_g2;
                     const float bb2_s = bb * bb * inv_2sig_g2;
-                    const float wr00 = wy0 * wx0 * (weight_exp(dg00 * dg00 * br2_s) + 1e-4f);
-                    const float wr01 = wy0 * wx1 * (weight_exp(dg01 * dg01 * br2_s) + 1e-4f);
-                    const float wr10 = wy1 * wx0 * (weight_exp(dg10 * dg10 * br2_s) + 1e-4f);
-                    const float wr11 = wy1 * wx1 * (weight_exp(dg11 * dg11 * br2_s) + 1e-4f);
-                    const float dr = (wr00 * rr0[cx0] + wr01 * rr0[cx1] + wr10 * rr1[cx0] + wr11 * rr1[cx1]) /
-                                     std::max(1e-12f, wr00 + wr01 + wr10 + wr11);
-                    const float wb00 = wy0 * wx0 * (weight_exp(dg00 * dg00 * bb2_s) + 1e-4f);
-                    const float wb01 = wy0 * wx1 * (weight_exp(dg01 * dg01 * bb2_s) + 1e-4f);
-                    const float wb10 = wy1 * wx0 * (weight_exp(dg10 * dg10 * bb2_s) + 1e-4f);
-                    const float wb11 = wy1 * wx1 * (weight_exp(dg11 * dg11 * bb2_s) + 1e-4f);
-                    const float db = (wb00 * br0[cx0] + wb01 * br0[cx1] + wb10 * br1[cx0] + wb11 * br1[cx1]) /
-                                     std::max(1e-12f, wb00 + wb01 + wb10 + wb11);
+                    float num_r = 0.0f, den_r = 0.0f, num_b = 0.0f, den_b = 0.0f;
+                    const bool same_b = (br2_s == bb2_s);
+                    for (int ty = 0; ty < ny; ++ty) {
+                        const float wyv = wy[ty];
+                        const float* rrp = rr_t[ty];
+                        const float* brp = br_t[ty];
+                        const float* grp = gr_t[ty];
+                        for (int tx = 0; tx < nx; ++tx) {
+                            const int cx = cx_t[tx];
+                            const float wsp = wyv * wx[tx];
+                            const float dg = grp[2 * cx] - gv;
+                            const float dg2 = dg * dg;
+                            const float wr = wsp * (weight_exp(dg2 * br2_s) + 1e-4f);
+                            const float wb = same_b ? wr : (wsp * (weight_exp(dg2 * bb2_s) + 1e-4f));
+                            num_r += wr * rrp[cx];
+                            den_r += wr;
+                            num_b += wb * brp[cx];
+                            den_b += wb;
+                        }
+                    }
+                    const float dr = num_r / std::max(1e-12f, den_r);
+                    const float db = num_b / std::max(1e-12f, den_b);
                     dst[x * 3 + 0] = (br * gv + (1.0f - br) * gm + dr) * inv_wbr;
                     dst[x * 3 + 1] = gv;
                     dst[x * 3 + 2] = (bb * gv + (1.0f - bb) * gm + db) * inv_wbb;
