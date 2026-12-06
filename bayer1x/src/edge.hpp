@@ -137,6 +137,7 @@ struct Accumulator {
     explicit Accumulator(const Frame &);
     double accept(const Frame &, const Frame &, const Noise &, Shift, int threads,
                   int row_origin_delta = 0, std::vector<uint64_t> *row_mass = nullptr);
+    void finish_cells(Frame &, int cell_first, int cell_last);
     void finish(Frame &);
 };
 
@@ -154,4 +155,6 @@ public:
 };
 
 void render(const Frame &, int first, int last, const Noise &, Writer &, Times &);
+void render_fused(Frame &, Accumulator *, int &finished_cells, int first, int last,
+                  const Noise &, Writer &, Times &);
 }  // namespace edge

@@ -17,7 +17,11 @@ int mix(int a, int b, int ga, int gb) {
     return int(std::nearbyint((a * t * t + b * u * u) / (t * t + u * u)));
 }
 
-void green_row(const Frame &f, const Noise &noise, int y, std::vector<int> &g) {
+void green_row(const Frame &f, const Noise &noise,
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+               const exact_colour::FloorLut &fl,
+#endif
+               int y, std::vector<int> &g) {
     int w = f.m.w, h = f.m.h;
     const auto *r = f.raw.data() + size_t(y) * w;
     auto line = [&](int d) { return f.raw.data() + size_t(mirror(y + d, h)) * w; };
@@ -26,7 +30,7 @@ void green_row(const Frame &f, const Noise &noise, int y, std::vector<int> &g) {
 #if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
         if (x >= 2 && !(x & 1) && x + 10 <= w) {
             const int non_g = (f.m.color[phase(x, y)] == 1);
-            exact_colour::gblock(g.data(), x, non_g, f.m.color[phase(x + non_g, y)], r, p, n, pp, nn, noise);
+            exact_colour::gblock(g.data(), x, non_g, f.m.color[phase(x + non_g, y)], r, p, n, pp, nn, fl);
             x += 7;
             continue;
         }
@@ -45,26 +49,38 @@ void green_row(const Frame &f, const Noise &noise, int y, std::vector<int> &g) {
 }  // namespace
 
 template <class Emit>
-static void render_span(const Frame &f, int first, int last, const Noise &noise, Emit emit,
-                        uint16_t *slab = nullptr, int base_y = 0) {
+static void render_span(const Frame &f, int first, int last, const Noise &noise,
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+                        const exact_colour::FloorLut &fl,
+#endif
+                        Emit emit, uint16_t *slab = nullptr, int base_y = 0) {
     const int w = f.m.w, h = f.m.h;
     std::array<std::vector<int>, 3> g;
     for (auto &v : g) v.resize(w);
     auto *gp = &g[0], *gc = &g[1], *gn = &g[2];
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+    green_row(f, noise, fl, mirror(first - 1, h), *gp);
+    green_row(f, noise, fl, first, *gc);
+#else
     green_row(f, noise, mirror(first - 1, h), *gp);
     green_row(f, noise, first, *gc);
+#endif
     std::vector<uint16_t> own(slab ? 0 : size_t(w) * 3);
     for (int y = first; y < last; y++) {
         uint16_t *rgb = slab ? slab + size_t(y - base_y) * w * 3 : own.data();
         const int up = mirror(y - 1, h), dn = mirror(y + 1, h);
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+        green_row(f, noise, fl, dn, *gn);
+#else
         green_row(f, noise, dn, *gn);
+#endif
         const auto *p = f.raw.data() + size_t(up) * w, *r = f.raw.data() + size_t(y) * w, *n = f.raw.data() + size_t(dn) * w;
         for (int x = 0; x < w; x++) {
 #if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
             if (x >= 2 && !(x & 1) && x + 9 <= w) {
                 const int non_g = (f.m.color[phase(x, y)] == 1);
                 exact_colour::rgbblock(rgb, x, non_g, f.m.color[phase(x + non_g, y)], r, p, n,
-                                       gp->data(), gc->data(), gn->data(), noise);
+                                       gp->data(), gc->data(), gn->data(), fl);
                 x += 7;
                 continue;
             }
@@ -101,14 +117,32 @@ void Writer::rows(const uint16_t *p, int count) {
     t.output += ms(begin);
 }
 
-void render(const Frame &f, int first, int last, const Noise &noise, Writer &out, Times &t) {
+void render_fused(Frame &f, Accumulator *sums, int &finished_cells, int first, int last,
+                  const Noise &noise, Writer &out, Times &t) {
     const auto start = Clock::now();
-    double io = t.output;
-    int w = f.m.w;
+    const double io = t.output;
+    const double fu = t.fuse;
+    const int w = f.m.w, h = f.m.h;
+    const int total_cells = (h + 1) / 2;
     const int n_rows = last - first;
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+    const exact_colour::FloorLut fl(noise);
+#endif
+    auto ensure_rows = [&](int end_row) {
+        if (!sums) return;
+        // green_row reads +/-2 rows and render_span reads green_row(y+1) => +3 halo (+4 floor for y=0 mirror).
+        const int need_rows = std::min(h, std::max(4, end_row + 3));
+        const int need_cells = std::min(total_cells, (need_rows + 1) / 2);
+        if (need_cells > finished_cells) {
+            const auto fb = Clock::now();
+            sums->finish_cells(f, finished_cells, need_cells);
+            t.fuse += ms(fb);
+            finished_cells = need_cells;
+        }
+    };
     if (edge_fast::jobs >= 2 && n_rows >= 4) {
-        // All workers compute original row formulae from immutable CFA.
-        // Keep slab fixed at 2 MiB for 2-thread low-RSS targets; scale modestly for wide thread counts.
+        // Keep slab fixed at 2 MiB for 2-thread low-RSS targets; scale modestly for wide thread counts
+        // while keeping finished CFA rows L2-resident across finish_cells -> render_span.
         const size_t slab_bytes = edge_fast::jobs <= 2
                                       ? size_t(2u * 1024u * 1024u)
                                       : std::min<size_t>(size_t(edge_fast::jobs) * 1024u * 1024u, 8u * 1024u * 1024u);
@@ -118,20 +152,49 @@ void render(const Frame &f, int first, int last, const Noise &noise, Writer &out
         for (int y = first; y < last; y += block) {
             const int end = std::min(y + block, last);
             const int span = end - y;
+            ensure_rows(end);
             const int nw = std::min(edge_fast::jobs, std::max(1, span / 2));
             if (nw <= 1) {
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+                render_span(f, y, end, noise, fl, emit, data.data(), y);
+#else
                 render_span(f, y, end, noise, emit, data.data(), y);
+#endif
             } else {
                 edge_fast::pool().parallel_blocks(span, nw, [&](int b, int e, int) {
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+                    render_span(f, y + b, y + e, noise, fl, emit, data.data(), y);
+#else
                     render_span(f, y + b, y + e, noise, emit, data.data(), y);
+#endif
                 });
             }
             out.rows(data.data(), span);
         }
+    } else if (sums) {
+        const int block = 64;
+        for (int y = first; y < last; y += block) {
+            const int end = std::min(y + block, last);
+            ensure_rows(end);
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+            render_span(f, y, end, noise, fl, [&](int, const uint16_t *p) { out.row(p); });
+#else
+            render_span(f, y, end, noise, [&](int, const uint16_t *p) { out.row(p); });
+#endif
+        }
     } else {
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+        render_span(f, first, last, noise, fl, [&](int, const uint16_t *p) { out.row(p); });
+#else
         render_span(f, first, last, noise, [&](int, const uint16_t *p) { out.row(p); });
+#endif
     }
-    t.render += ms(start) - (t.output - io);
+    t.render += ms(start) - (t.output - io) - (t.fuse - fu);
+}
+
+void render(const Frame &f, int first, int last, const Noise &noise, Writer &out, Times &t) {
+    int dummy = 0;
+    render_fused(const_cast<Frame &>(f), nullptr, dummy, first, last, noise, out, t);
 }
 
 Writer::Writer(const char *dst, const Meta &m, Times &timing) : path(dst), w(m.w), h(m.h), t(timing) {

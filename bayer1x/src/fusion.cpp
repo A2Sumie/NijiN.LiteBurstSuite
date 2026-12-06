@@ -246,7 +246,7 @@ double Accumulator::accept(const Frame &a, const Frame &b, const Noise &noise, S
     return double(accepted) / (16. * w * h);
 }
 
-void Accumulator::finish(Frame &a) {
+void Accumulator::finish_cells(Frame &a, int cell_first, int cell_last) {
     // All four sites in a Bayer cell share the same accepted weight, including
     // a short right/bottom cell. Compute one reciprocal for the whole cell.
     static const auto recip = [] {
@@ -254,7 +254,10 @@ void Accumulator::finish(Frame &a) {
         for (unsigned k = 16; k < r.size(); k++) r[k] = UINT32_MAX / k + 1;
         return r;
     }();
-    const int w = a.m.w, h = a.m.h, cw = (w + 1) / 2;
+    const int w = a.m.w, h = a.m.h, cw = (w + 1) / 2, total_cells = (h + 1) / 2;
+    const int c0 = std::clamp(cell_first, 0, total_cells);
+    const int c1 = std::clamp(cell_last, c0, total_cells);
+    if (c1 <= c0) return;
     auto run = [&](int first, int last) {
         for (int yc = first; yc < last; ++yc) {
             const int y = 2 * yc;
@@ -262,7 +265,40 @@ void Accumulator::finish(Frame &a) {
             const uint16_t *ww = weight.data() + size_t(yc) * cw;
             const int32_t *ss = sum.data() + size_t(y) * w;
             Sample *aa = a.raw.data() + size_t(y) * w;
-            for (int x = 0; x < w; x += 2) {
+            int x = 0;
+#if defined(__aarch64__)
+            for (; x + 8 <= w; x += 8) {
+                const int xc = x >> 1;
+                const unsigned k0 = ww[xc], k1 = ww[xc + 1], k2 = ww[xc + 2], k3 = ww[xc + 3];
+                const uint32_t ka[4] = {k0, k0, k1, k1};
+                const uint32_t kb[4] = {k2, k2, k3, k3};
+                const uint32_t ma[4] = {recip[k0], recip[k0], recip[k1], recip[k1]};
+                const uint32_t mb[4] = {recip[k2], recip[k2], recip[k3], recip[k3]};
+                const uint32x4_t vk0 = vld1q_u32(ka), vk1 = vld1q_u32(kb);
+                const uint32x4_t vm0 = vld1q_u32(ma), vm1 = vld1q_u32(mb);
+                const uint32x4_t vh0 = vshrq_n_u32(vk0, 1), vh1 = vshrq_n_u32(vk1, 1);
+                const bool big_k = (k0 | k1 | k2 | k3) > 256u;
+                auto finish4 = [&](const int32_t *sp, uint32x4_t vk, uint32x4_t vm, uint32x4_t vh) -> int16x4_t {
+                    const int32x4_t sv = vld1q_s32(sp);
+                    const int32x4_t sign = vshrq_n_s32(sv, 31);
+                    const uint32x4_t u = vaddq_u32(vreinterpretq_u32_s32(vabsq_s32(sv)), vh);
+                    const uint32x2_t qlo = vshrn_n_u64(vmull_u32(vget_low_u32(u), vget_low_u32(vm)), 32);
+                    const uint32x2_t qhi = vshrn_n_u64(vmull_high_u32(u, vm), 32);
+                    uint32x4_t q = vcombine_u32(qlo, qhi);
+                    if (big_k) [[unlikely]] {
+                        q = vaddq_u32(q, vcgtq_u32(vmulq_u32(q, vk), u));
+                    }
+                    return vmovn_s32(vsubq_s32(veorq_s32(vreinterpretq_s32_u32(q), sign), sign));
+                };
+                vst1q_s16(aa + x, vcombine_s16(finish4(ss + x, vk0, vm0, vh0),
+                                               finish4(ss + x + 4, vk1, vm1, vh1)));
+                if (second) {
+                    vst1q_s16(aa + w + x, vcombine_s16(finish4(ss + w + x, vk0, vm0, vh0),
+                                                       finish4(ss + w + x + 4, vk1, vm1, vh1)));
+                }
+            }
+#endif
+            for (; x < w; x += 2) {
                 const unsigned k = ww[x / 2], m = recip[k];
                 const bool shortx = x + 1 == w;
                 auto write = [&](int offset) {
@@ -281,10 +317,15 @@ void Accumulator::finish(Frame &a) {
             }
         }
     };
-    const int rows = (h + 1) / 2;
-    if (edge_fast::jobs >= 2 && rows > 1)
-        edge_fast::pool().parallel_blocks(rows, edge_fast::jobs, [&](int first, int last, int) { run(first, last); });
+    const int n_cells = c1 - c0;
+    if (edge_fast::jobs >= 2 && n_cells >= 4)
+        edge_fast::pool().parallel_blocks(n_cells, edge_fast::jobs,
+                                          [&](int first, int last, int) { run(c0 + first, c0 + last); });
     else
-        run(0, rows);
+        run(c0, c1);
+}
+
+void Accumulator::finish(Frame &a) {
+    finish_cells(a, 0, (a.m.h + 1) / 2);
 }
 }  // namespace edge
