@@ -12,6 +12,7 @@
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
+#include "heraw_xtrans_refine.hpp"
 
 namespace nj_col {
 using P=std::vector<float>;
@@ -57,11 +58,19 @@ struct TextureWitness1x {
     struct View { const float *raw=nullptr,*fy=nullptr,*fx=nullptr; };
     std::array<View,4> views{};
     int h=0,w=0,n=0;
+    int period=2,xt_gr0=0,xt_gc0=0;
 
     TextureWitness1x(int H,int W,const uint8_t (&cf)[6][6],const std::vector<P>& frames,
                      const std::vector<P>& fy,const std::vector<P>& fx,const std::vector<uint8_t>* dup)
-        : h(H),w(W) {
-        if(H<28||W<28||cfa_period(&cf[0][0])!=2)return;
+        : h(H),w(W),period(cfa_period(&cf[0][0])) {
+        if(period==2){
+            if(H<28||W<28)return;
+        }else if(period==6){
+            if(!heraw_xtrans_refine::find_stride3_green_block(cf,xt_gr0,xt_gc0))return;
+            if(H<41+xt_gr0||W<41+xt_gc0)return;
+        }else{
+            return;
+        }
         const size_t half=size_t(H/2)*(W/2);
         for(size_t f=0;f<frames.size()&&n<int(views.size());++f){
             if((f&&dup&&f<dup->size()&&(*dup)[f])||frames[f].size()!=size_t(H)*W)continue;
@@ -72,6 +81,10 @@ struct TextureWitness1x {
         }
     }
     float shutter(const View& v,int y,int x) const noexcept {
+        if(period==6){
+            return heraw_xtrans_refine::eval_xtrans_texture_shutter(
+                v.raw,v.fy,v.fx,h,w,xt_gr0,xt_gc0,y,x);
+        }
         if(v.fy){
             const size_t t=size_t(std::clamp(y/2,0,h/2-1))*(w/2)+std::clamp(x/2,0,w/2-1);
             const float yy=y+2.f*v.fy[t],xx=x+2.f*v.fx[t];

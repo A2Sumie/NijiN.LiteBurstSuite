@@ -274,8 +274,27 @@ using ParallelForFn = std::function<void(int, const std::function<void(int, int)
 
 struct FrameCensorSpec {
     std::array<float, 4> clip_level{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 36> clip_level_6x6{};
+    bool has_clip_6x6 = false;
     float adc_step = 1.0f / 16383.0f;
     float sigma_read = 1.5f / 16383.0f;
+
+    float clip_at(int r, int c) const noexcept {
+        if (has_clip_6x6) {
+            int rm = r % 6; if (rm < 0) rm += 6;
+            int cm = c % 6; if (cm < 0) cm += 6;
+            return clip_level_6x6[size_t(rm * 6 + cm)];
+        }
+        return clip_level[size_t(((r & 1) << 1) | (c & 1))];
+    }
+    float min_clip_level() const noexcept {
+        if (has_clip_6x6) {
+            float m = clip_level_6x6[0];
+            for (int i = 1; i < 36; ++i) m = std::min(m, clip_level_6x6[size_t(i)]);
+            return m;
+        }
+        return std::min({clip_level[0], clip_level[1], clip_level[2], clip_level[3]});
+    }
 };
 
 struct Stage4cOpticsShift {
@@ -335,17 +354,16 @@ inline size_t enforce_censored_site_projections(
         if (frames_lin[n].size() < size_t(H1) * size_t(W1)) continue;
         const auto& sp = fspecs[n];
         const float half_s = 0.5f * sp.adc_step;
-        const float thr_min = std::min({sp.clip_level[0], sp.clip_level[1], sp.clip_level[2], sp.clip_level[3]}) - half_s;
+        const float thr_min = sp.min_clip_level() - half_s;
         const float* fp = frames_lin[n].data();
         const float* mwp = (n < int(mw_half.size()) && mw_half[n].size() >= size_t(Hh) * size_t(Wh)) ? mw_half[n].data() : nullptr;
         for (int r = quick_r0; r < quick_r1 && !any_core_clip; ++r) {
             const float* frow = fp + size_t(r) * size_t(W1);
             const int rh = detail::clamp_i(r >> 1, 0, std::max(0, Hh - 1));
-            const int p_row = (r & 1) << 1;
             for (int c = 0; c < W1; ++c) {
                 const float v = frow[c];
                 if (v < thr_min) continue;
-                if (v >= sp.clip_level[p_row | (c & 1)] - half_s) {
+                if (v >= sp.clip_at(r, c) - half_s) {
                     const float mw = mwp ? mwp[size_t(rh) * size_t(Wh) + detail::clamp_i(c >> 1, 0, std::max(0, Wh - 1))] : 1.0f;
                     if (mw >= 0.35f) { any_core_clip = true; break; }
                 }
@@ -361,17 +379,16 @@ inline size_t enforce_censored_site_projections(
         if (frames_lin[n].size() < size_t(H1) * size_t(W1)) continue;
         const auto& sp = fspecs[n];
         const float half_s = 0.5f * sp.adc_step;
-        const float thr_min = std::min({sp.clip_level[0], sp.clip_level[1], sp.clip_level[2], sp.clip_level[3]}) - half_s;
+        const float thr_min = sp.min_clip_level() - half_s;
         const float* fp = frames_lin[n].data();
         const float* mwp = (n < int(mw_half.size()) && mw_half[n].size() >= size_t(Hh) * size_t(Wh)) ? mw_half[n].data() : nullptr;
         for (int r = scan_r0; r < scan_r1; ++r) {
             const float* frow = fp + size_t(r) * size_t(W1);
             const int rh = detail::clamp_i(r >> 1, 0, std::max(0, Hh - 1));
-            const int p_row = (r & 1) << 1;
             for (int c = 0; c < W1; ++c) {
                 const float v = frow[c];
                 if (v < thr_min) continue;
-                const float clip_p = sp.clip_level[p_row | (c & 1)];
+                const float clip_p = sp.clip_at(r, c);
                 if (v >= clip_p - half_s) {
                     const float mw = mwp ? mwp[size_t(rh) * size_t(Wh) + detail::clamp_i(c >> 1, 0, std::max(0, Wh - 1))] : 1.0f;
                     if (mw >= 0.35f) {
@@ -405,8 +422,7 @@ inline size_t enforce_censored_site_projections(
         if (n >= int(flows_fx.size()) || flows_fx[n].empty() || flows_fy[n].empty()) continue;
         const float* fp_n = (frames_lin[n].size() >= size_t(H1) * size_t(W1)) ? frames_lin[n].data() : nullptr;
         const float* mwp_n = (n < int(mw_half.size()) && mw_half[n].size() >= size_t(Hh) * size_t(Wh)) ? mw_half[n].data() : nullptr;
-        const float unsat_lim = 0.85f * std::min({fspecs[n].clip_level[0], fspecs[n].clip_level[1],
-                                                  fspecs[n].clip_level[2], fspecs[n].clip_level[3]});
+        const float unsat_lim = 0.85f * fspecs[n].min_clip_level();
         std::vector<float> sx, sy;
         const size_t step = std::max<size_t>(1u, flows_fx[n].size() / 1024u);
         sx.reserve(1032); sy.reserve(1032);
@@ -501,14 +517,13 @@ inline size_t enforce_censored_site_projections(
         for (int rr = wr0; rr < wr1; ++rr) {
             const float* frow = fp + size_t(rr) * size_t(W1);
             const uint8_t* rcfa = cfa6x6[rr % 6];
-            const int p_row = (rr & 1) << 1;
             const float yh = 0.5f * float(rr);
             for (int cc = wc0; cc < wc1; ++cc) {
                 const float mw = (n == 0) ? 1.0f : (mwp ? detail::bilerp_clamped(mwp, Hh, Wh, yh, 0.5f * float(cc)) : 1.0f);
                 if (mw < 0.35f) continue;
                 const uint8_t ch = rcfa[cc % 6];
                 const float v = frow[cc];
-                const float clip_p = sp.clip_level[p_row | (cc & 1)];
+                const float clip_p = sp.clip_at(rr, cc);
                 const bool is_sat = (v >= clip_p - half_s);
                 float dy = 0.0f, dx = 0.0f;
                 ch_shift(n, ch, rr, cc, is_sat || (v >= 0.85f * clip_p), dy, dx);
@@ -675,7 +690,7 @@ inline size_t enforce_censored_site_projections(
                 for (int c6 = 0; c6 < 6; ++c6) {
                     const uint8_t ch = cfa6x6[r6][c6];
                     if (ch < 3u) {
-                        const float cl = fspecs[0].clip_level[((r6 & 1) << 1) | (c6 & 1)];
+                        const float cl = fspecs[0].clip_at(r6, c6);
                         obs_clip[ch] = std::max(obs_clip[ch], cl);
                     }
                 }
@@ -817,14 +832,13 @@ inline size_t enforce_censored_site_projections(
                 for (int rr = rr_lo; rr < rr_hi; ++rr) {
                     const float* frow = fp + size_t(rr) * size_t(W1);
                     const uint8_t* rcfa = cfa6x6[rr % 6];
-                    const int p_row = (rr & 1) << 1;
                     const float yh = 0.5f * float(rr);
                     for (int cc = cc_lo; cc < cc_hi; ++cc) {
                         const uint8_t ch = rcfa[cc % 6];
                         const float mw = (n == 0) ? 1.0f : (mwp ? detail::bilerp_clamped(mwp, Hh, Wh, yh, 0.5f * float(cc)) : 1.0f);
                         if (mw < 0.35f) continue;
                         const float v = frow[cc];
-                        const float clip_p = sp.clip_level[p_row | (cc & 1)];
+                        const float clip_p = sp.clip_at(rr, cc);
                         if (v >= clip_p - half_s) continue;
                         float dy = 0.0f, dx = 0.0f;
                         ch_shift(n, ch, rr, cc, v >= 0.85f * clip_p, dy, dx);
@@ -1357,15 +1371,14 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                 if (n < int(fspecs.size())) {
                     const auto& sp = fspecs[n];
                     const float half_s = 0.5f * sp.adc_step;
-                    const float thr_min = std::min({sp.clip_level[0], sp.clip_level[1], sp.clip_level[2], sp.clip_level[3]}) - half_s;
+                    const float thr_min = sp.min_clip_level() - half_s;
                     const float* fp = frames_lin[n].data();
                     int clip_cnt = 0;
                     for (int rr = std::max(0, ty0 - 2); rr < std::min(H1, ty0 + TILE_1X + 2) && !tile_clipped; ++rr) {
-                        const int p_row = (rr & 1) << 1;
                         const float* frow = fp + size_t(rr) * size_t(W1);
                         for (int cc = std::max(0, tx0 - 2); cc < std::min(W1, tx0 + TILE_1X + 2); ++cc) {
                             const float v = frow[cc];
-                            if (v >= thr_min && v >= sp.clip_level[p_row | (cc & 1)] - half_s) {
+                            if (v >= thr_min && v >= sp.clip_at(rr, cc) - half_s) {
                                 tile_any_clip_px = true;
                                 ++clip_cnt;
                                 if (bracket_exposures || clip_cnt > 16) {
@@ -1417,7 +1430,6 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                     bsums.fill(0.0);
                     for (int r = 0; r < TILE_1X; ++r) {
                         const int rr = ty0 + r;
-                        const int p_row = (rr & 1) << 1;
                         const uint8_t* rcfa = cfa6x6[rr & 1];
                         const float* frow = fp + size_t(rr) * size_t(W1);
                         const int br4 = (r >> 3) * 4;
@@ -1426,7 +1438,7 @@ inline void reconstruct_sublattice_and_nyquist_subspace(
                             const int cc = tx0 + c;
                             const uint8_t ch = rcfa[cc & 1];
                             const float v_raw = frow[cc];
-                            if (tile_any_clip_px && have_sp && v_raw >= fspecs[size_t(n)].clip_level[p_row | (cc & 1)] - half_s) {
+                            if (tile_any_clip_px && have_sp && v_raw >= fspecs[size_t(n)].clip_at(rr, cc) - half_s) {
                                 rdst[c] = 0.0;
                                 continue;
                             }

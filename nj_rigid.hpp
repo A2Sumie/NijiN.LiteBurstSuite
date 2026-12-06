@@ -128,11 +128,14 @@ inline void censored_points(float* rgb,int h,int w,const uint8_t (&cf)[6][6],con
             }
         }
         for(int ch=0;ch<3;ch++){er[ch]=smooth(er[ch],sh,sw,.86);wr[ch]=smooth(wr[ch],sh,sw,.86);}
+        double ch_dens[3]{0.,0.,0.};
+        for(int r6=0;r6<6;++r6)for(int c6=0;c6<6;++c6)if(cf[r6][c6]<3u)ch_dens[cf[r6][c6]]+=1./36.;
+        for(int ch=0;ch<3;++ch)if(!(ch_dens[ch]>0.))ch_dens[ch]=(ch==1?.5:.25);
         for(int y=iy;y<ey;y++)for(int x=ix;x<ex;x++){
             float* z=rgb+3*(size_t(y)*W+x);double bound=1;double d[3]{};
             for(int ch=0;ch<3;ch++){
                 double weight=bil(wr[ch],sh,sw,.5*x-left,.5*y-top);
-                bound=std::min(bound,ramp((weight/(seen*(ch==1?.5:.25))-.37)/.39));
+                bound=std::min(bound,ramp((weight/(seen*ch_dens[ch])-.37)/.39));
                 d[ch]=bil(er[ch],sh,sw,.5*x-left,.5*y-top)/std::max(1e-9,weight);
             }
             const double mix=.95*bound*ramp((.965-std::max({z[0],z[1],z[2]}))/.08);

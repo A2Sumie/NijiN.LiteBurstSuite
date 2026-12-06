@@ -7307,12 +7307,16 @@ static int execute_sr_group(
     std::vector<double> frame_exposures_s(N, (double)exposure_seconds);
     std::vector<float> frame_whites((size_t)N, anchor_white_level);
     std::vector<std::array<float, 4>> frame_blacks_c((size_t)N);
+    std::vector<std::array<float, 36>> frame_blacks_6x6((size_t)N);
     for (int n = 0; n < N; ++n) {
         const auto& ufn_pre = uframes[light_indices[n]];
         burst_clocks[n] = ufn_pre.clock_prov;
         frame_exposures_s[n] = (double)ufn_pre.shutter_s;
         frame_whites[(size_t)n] = ufn_pre.white;
         for (int p = 0; p < 4; ++p) frame_blacks_c[(size_t)n][(size_t)p] = ufn_pre.black_c[p];
+        for (int r6 = 0; r6 < 6; ++r6)
+            for (int c6 = 0; c6 < 6; ++c6)
+                frame_blacks_6x6[(size_t)n][(size_t)(r6 * 6 + c6)] = ufn_pre.black_6x6[r6][c6];
     }
     {
         float blk_drift_max = 0.0f;
@@ -12333,11 +12337,19 @@ static int execute_sr_group(
                 ? (((65500.0f - b_np) / span_np) * g_n)
                 : std::max(0.1f, ((frame_whites[size_t(n)] - b_np) / span_np) * g_n);
         }
+        if (cfa_spec.is_xtrans()) {
+            const float min_sp_n = frame_is_float[size_t(n)] ? 1e-6f : 1.0f;
+            censor_specs[size_t(n)].has_clip_6x6 = true;
+            for (int i36 = 0; i36 < 36; ++i36) {
+                const float b_36 = frame_blacks_6x6[size_t(n)][size_t(i36)];
+                const float span_36 = std::max(min_sp_n, frame_whites[size_t(n)] - b_36);
+                censor_specs[size_t(n)].clip_level_6x6[size_t(i36)] = frame_is_ext_float[size_t(n)]
+                    ? (((65500.0f - b_36) / span_36) * g_n)
+                    : std::max(0.1f, ((frame_whites[size_t(n)] - b_36) / span_36) * g_n);
+            }
+        }
         if (!bracket_exposures && !frame_is_ext_float[size_t(n)]) {
-            const float min_cl = std::min({
-                censor_specs[size_t(n)].clip_level[0], censor_specs[size_t(n)].clip_level[1],
-                censor_specs[size_t(n)].clip_level[2], censor_specs[size_t(n)].clip_level[3]
-            }) - 0.5f * censor_specs[size_t(n)].adc_step;
+            const float min_cl = censor_specs[size_t(n)].min_clip_level() - 0.5f * censor_specs[size_t(n)].adc_step;
             non_aeb_sat_levels[size_t(n)] = frame_is_float[size_t(n)]
                 ? std::min(non_aeb_sat_levels[size_t(n)], min_cl)
                 : std::max(0.1f, std::min(non_aeb_sat_levels[size_t(n)], min_cl));
@@ -12346,11 +12358,10 @@ static int execute_sr_group(
             const uint8_t* cm = raw_clipped_mask[n].data();
             float* fl = frames_lin[n].data();
             for (int r = 0; r < H1; ++r) {
-                const int p_row = (r & 1) << 1;
                 const size_t roff = size_t(r) * size_t(W1);
                 for (int c = 0; c < W1; ++c) {
                     if (cm[roff + size_t(c)]) {
-                        const float cl = censor_specs[size_t(n)].clip_level[size_t(p_row | (c & 1))];
+                        const float cl = censor_specs[size_t(n)].clip_at(r, c);
                         if (fl[roff + size_t(c)] < cl) fl[roff + size_t(c)] = cl;
                     }
                 }
@@ -12361,10 +12372,7 @@ static int execute_sr_group(
         }
         if (!any_clipped_in_burst && frames_lin[n].size() == size_t(H1) * size_t(W1)) {
             const float half_s = 0.5f * censor_specs[size_t(n)].adc_step;
-            const float thr_min = std::min({
-                censor_specs[size_t(n)].clip_level[0], censor_specs[size_t(n)].clip_level[1],
-                censor_specs[size_t(n)].clip_level[2], censor_specs[size_t(n)].clip_level[3]
-            }) - half_s;
+            const float thr_min = censor_specs[size_t(n)].min_clip_level() - half_s;
             for (float v : frames_lin[n]) {
                 if (v >= thr_min) { any_clipped_in_burst = true; break; }
             }
@@ -13508,6 +13516,7 @@ static int execute_sr_group(
             gjob.global_min_g = mn_g;
             gjob.global_max_g = mx_g;
             gjob.has_global_g_range = true;
+            heraw_gpu::ensure_v3_global_chroma_stats(gjob);
         }
 
         // Track 5 (A14): Streaming <= 4.75 MiB 16-patch Split-Half Stage-4A Linear-Green Repeatability
@@ -13626,7 +13635,8 @@ static int execute_sr_group(
                         allow_photo_hl_prior, band_bmask,
                         band_completion.empty() ? nullptr : band_completion.data());
                 }
-                if (need_2x && !is_xtrans && N >= 4) {
+                // Bayer-only 2x sublattice/Nyquist subspace + passband lock (X-Trans bypasses by contract)
+                if (cfa_spec.is_bayer() && need_2x && N >= 4) {
                     const bool lock_s4c_pb = (N >= 5 && !is_astro && !bracket_exposures && !cfg.relay_raw &&
                                               sub_H1 >= 32 && W1 >= 32);
                     std::vector<float> pre_s4c;
@@ -13653,7 +13663,8 @@ static int execute_sr_group(
                     }
                 }
             }
-            if (reconstruct_any && !cfg.relay_raw && !need_2x && !is_xtrans && N >= 4 && !is_astro &&
+            // Bayer-only 1x same-color risk router (X-Trans bypasses by contract)
+            if (cfa_spec.is_bayer() && reconstruct_any && !cfg.relay_raw && !need_2x && N >= 4 && !is_astro &&
                 !band_frames.empty() && cfg.rgb_1x_tier != "fast" && cfg.direct1x_mode != "off") {
                 const auto t_d1 = std::chrono::steady_clock::now();
                 const auto rmode = (cfg.direct1x_mode == "2fold")
@@ -13754,7 +13765,8 @@ static int execute_sr_group(
                         &band_fy, &band_fx, &band_mw, &resident_is_dup_exposure);
                 }
             }
-            if (want_hq_manifold && !band_frames.empty() && sub_H1 >= 24 && W1 >= 24) {
+            // Bayer-only HQ colour manifold & raw R/B peaks (X-Trans bypasses by contract)
+            if (cfa_spec.is_bayer() && want_hq_manifold && !band_frames.empty() && sub_H1 >= 24 && W1 >= 24) {
                 const auto t_hqm = std::chrono::steady_clock::now();
                 const float sat0_hqm = core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[0] : 0.985f;
                 int hq_y0 = std::max(0, core_y0_1x - 48);

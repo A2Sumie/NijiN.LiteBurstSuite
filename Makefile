@@ -64,7 +64,7 @@ LINUX_WVDC_LIB := build/wvdc_linux/libnijinWVDC.a
 LINUX_ZLIB := $(SVT_DIR)/zlib-linux64/libzs.a
 LINUX_LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s -Wl,-z,noexecstack -ldl -lm -lpthread
 
-HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_types.hpp heraw_cfa_contract.hpp heraw_bayer_preproc.hpp heraw_xtrans_preproc.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
+HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_types.hpp heraw_cfa_contract.hpp heraw_bayer_preproc.hpp heraw_xtrans_preproc.hpp heraw_xtrans_refine.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
 	heraw_wvdc_router.hpp heraw_wavelet_noise.hpp heraw_stage4c_subspace.hpp heraw_preview2_modules.hpp \
 	heraw_hq_manifold.hpp heraw_motion_surface_ref.hpp \
 	heraw_gpu_backend.hpp heraw_gpu_vulkan.hpp heraw_gpu_spirv.hpp heraw_cpu_stage45.hpp heraw_bayer_stage45.hpp heraw_xtrans_stage45.hpp $(wildcard heraw_suite_*.hpp)
@@ -137,12 +137,19 @@ $(LINUX_WVDC_LIB): $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_linux/%.o,$(WVDC_
 nijinLBS_linux: heraw_sr2x.cpp $(HDRS) $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) heraw_sr2x.cpp $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
 
-.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour preview2-module-cli dmg windows-zip linux-tar clean
+.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-xtrans-pipeline preview2-module-cli dmg windows-zip linux-tar clean
 
 test-gc2s-fold-colour: tests/test_gc2s_fold_colour.cpp heraw_types.hpp heraw_gpu_backend.hpp
 	@mkdir -p build
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror $< -o build/test_gc2s_fold_colour
 	./build/test_gc2s_fold_colour
+
+test-xtrans-pipeline: tests/test_xtrans_pipeline.cpp heraw_cfa_contract.hpp heraw_types.hpp heraw_xtrans_preproc.hpp heraw_xtrans_refine.hpp heraw_stage4c_subspace.hpp heraw_photo_flux_sharp.hpp nj_native_colour.hpp nj_noise_band.hpp nj_rigid.hpp
+	@mkdir -p build
+	$(CXX) $(if $(filter Linux,$(UNAME_S)),-std=gnu++20,-std=c++20) -O2 -g \
+		-fsanitize=address,undefined -fsanitize-address-use-after-scope -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-Wall -Wextra -Werror $< -lm -lpthread -o build/test_xtrans_pipeline_asan
+	./build/test_xtrans_pipeline_asan
 
 preview2-module-cli: build/preview2_module_cli
 
