@@ -2795,6 +2795,90 @@ inline void ordered_gaussian(const double* src,int h,int w,double sigma,double* 
         }
     });
 }
+template<class Rows>
+inline void fast_gaussian_f32(const float* src,int h,int w,double sigma,float* dst,Rows&& rows) {
+    const int rad=std::max(1,int(4.*sigma+.5));
+    std::vector<float> kw(size_t(rad+1));
+    const double inv2s2=.5/(sigma*sigma);
+    double norm=1.0;
+    kw[0]=1.0f;
+    for(int d=1;d<=rad;++d){const double v=std::exp(-double(d*d)*inv2s2);kw[size_t(d)]=float(v);norm+=2.0*v;}
+    const float inv_n=float(1.0/norm);
+    for(auto& k:kw)k*=inv_n;
+    std::vector<float> tmp(size_t(h)*size_t(w));
+    const float k0=kw[0];
+    rows(h,[&](int lo,int hi,int){
+        for(int y=lo;y<hi;++y){
+            const float* __restrict s=src+size_t(y)*size_t(w);
+            float* __restrict t=tmp.data()+size_t(y)*size_t(w);
+            const int l=std::min(w,rad),r=std::max(l,w-rad);
+            auto fringe=[&](int x){
+                float a=k0*s[x];
+                for(int d=1;d<=rad;++d)a=std::fma(kw[size_t(d)],s[reflect_half_sym(x-d,w)]+s[reflect_half_sym(x+d,w)],a);
+                t[x]=a;
+            };
+            for(int x=0;x<l;++x)fringe(x);
+            int i=l;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            for(;i+16<=r;i+=16){
+                float32x4_t t0=vmulq_n_f32(vld1q_f32(s+i),k0);
+                float32x4_t t1=vmulq_n_f32(vld1q_f32(s+i+4),k0);
+                float32x4_t t2=vmulq_n_f32(vld1q_f32(s+i+8),k0);
+                float32x4_t t3=vmulq_n_f32(vld1q_f32(s+i+12),k0);
+                for(int d=1;d<=rad;++d){
+                    const float kd=kw[size_t(d)];
+                    const float* sm=s+i-d; const float* sp=s+i+d;
+                    t0=vfmaq_n_f32(t0,vaddq_f32(vld1q_f32(sm),vld1q_f32(sp)),kd);
+                    t1=vfmaq_n_f32(t1,vaddq_f32(vld1q_f32(sm+4),vld1q_f32(sp+4)),kd);
+                    t2=vfmaq_n_f32(t2,vaddq_f32(vld1q_f32(sm+8),vld1q_f32(sp+8)),kd);
+                    t3=vfmaq_n_f32(t3,vaddq_f32(vld1q_f32(sm+12),vld1q_f32(sp+12)),kd);
+                }
+                vst1q_f32(t+i,t0);vst1q_f32(t+i+4,t1);vst1q_f32(t+i+8,t2);vst1q_f32(t+i+12,t3);
+            }
+#endif
+            for(;i<r;++i){
+                float a=k0*s[i];
+                for(int d=1;d<=rad;++d)a=std::fma(kw[size_t(d)],s[i-d]+s[i+d],a);
+                t[i]=a;
+            }
+            for(int x=r;x<w;++x)fringe(x);
+        }
+    });
+    rows(h,[&](int lo,int hi,int){
+        std::vector<const float*> rm(size_t(rad+1)),rp(size_t(rad+1));
+        for(int y=lo;y<hi;++y){
+            const float* __restrict rc=tmp.data()+size_t(y)*size_t(w);
+            float* __restrict t=dst+size_t(y)*size_t(w);
+            for(int d=1;d<=rad;++d){
+                rm[size_t(d)]=tmp.data()+size_t(reflect_half_sym(y-d,h))*size_t(w);
+                rp[size_t(d)]=tmp.data()+size_t(reflect_half_sym(y+d,h))*size_t(w);
+            }
+            int i=0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            for(;i+16<=w;i+=16){
+                float32x4_t t0=vmulq_n_f32(vld1q_f32(rc+i),k0);
+                float32x4_t t1=vmulq_n_f32(vld1q_f32(rc+i+4),k0);
+                float32x4_t t2=vmulq_n_f32(vld1q_f32(rc+i+8),k0);
+                float32x4_t t3=vmulq_n_f32(vld1q_f32(rc+i+12),k0);
+                for(int d=1;d<=rad;++d){
+                    const float kd=kw[size_t(d)];
+                    const float* am=rm[size_t(d)]+i; const float* ap=rp[size_t(d)]+i;
+                    t0=vfmaq_n_f32(t0,vaddq_f32(vld1q_f32(am),vld1q_f32(ap)),kd);
+                    t1=vfmaq_n_f32(t1,vaddq_f32(vld1q_f32(am+4),vld1q_f32(ap+4)),kd);
+                    t2=vfmaq_n_f32(t2,vaddq_f32(vld1q_f32(am+8),vld1q_f32(ap+8)),kd);
+                    t3=vfmaq_n_f32(t3,vaddq_f32(vld1q_f32(am+12),vld1q_f32(ap+12)),kd);
+                }
+                vst1q_f32(t+i,t0);vst1q_f32(t+i+4,t1);vst1q_f32(t+i+8,t2);vst1q_f32(t+i+12,t3);
+            }
+#endif
+            for(;i<w;++i){
+                float a=k0*rc[i];
+                for(int d=1;d<=rad;++d)a=std::fma(kw[size_t(d)],rm[size_t(d)][i]+rp[size_t(d)][i],a);
+                t[i]=a;
+            }
+        }
+    });
+}
 
 template<class Rows>
 inline void ordered_tensor(
@@ -2915,17 +2999,32 @@ inline size_t apply_bayer_1x_flow_router(
         return static_cast<double>(p * scale);
     };
 
-    auto sample_flow_1x = [&](int n, float y1, float x1, float& out_dy, float& out_dx, float& out_mw) {
+    auto sample_flow_1x = [&](int n, float y1, float x1, float& out_dy, float& out_dx, float& out_mw) noexcept {
         if (n == 0 || flows_fy[static_cast<size_t>(n)].empty()) {
             out_dy = 0.0f; out_dx = 0.0f; out_mw = 1.0f;
             return;
         }
         const float hy = heraw_geom::clamp_val(0.5f * y1, 0.0f, static_cast<float>(Hh - 1));
         const float hx = heraw_geom::clamp_val(0.5f * x1, 0.0f, static_cast<float>(Wh - 1));
-        out_dy = 2.0f * static_cast<float>(bilerp_reflect101(flows_fy[static_cast<size_t>(n)].data(), Hh, Wh, hx, hy));
-        out_dx = 2.0f * static_cast<float>(bilerp_reflect101(flows_fx[static_cast<size_t>(n)].data(), Hh, Wh, hx, hy));
-        out_mw = mw_half[static_cast<size_t>(n)].empty() ? 1.0f
-            : heraw_geom::clamp_val(static_cast<float>(bilerp_reflect101(mw_half[static_cast<size_t>(n)].data(), Hh, Wh, hx, hy)), 0.0f, 1.0f);
+        const int x0 = int(hx), y0 = int(hy);
+        const float tx = hx - float(x0), ty = hy - float(y0);
+        const float tx0 = 1.0f - tx, ty0 = 1.0f - ty;
+        const int rx0 = reflect_101(x0, Wh), rx1 = reflect_101(x0 + 1, Wh);
+        const int ry0 = reflect_101(y0, Hh), ry1 = reflect_101(y0 + 1, Hh);
+        const size_t i00 = size_t(ry0) * size_t(Wh) + size_t(rx0);
+        const size_t i01 = size_t(ry0) * size_t(Wh) + size_t(rx1);
+        const size_t i10 = size_t(ry1) * size_t(Wh) + size_t(rx0);
+        const size_t i11 = size_t(ry1) * size_t(Wh) + size_t(rx1);
+        const float w00 = ty0 * tx0, w01 = ty0 * tx, w10 = ty * tx0, w11 = ty * tx;
+        const float* py = flows_fy[size_t(n)].data();
+        const float* px = flows_fx[size_t(n)].data();
+        out_dy = 2.0f * (w00 * py[i00] + w01 * py[i01] + w10 * py[i10] + w11 * py[i11]);
+        out_dx = 2.0f * (w00 * px[i00] + w01 * px[i01] + w10 * px[i10] + w11 * px[i11]);
+        if (mw_half[size_t(n)].empty()) out_mw = 1.0f;
+        else {
+            const float* pm = mw_half[size_t(n)].data();
+            out_mw = heraw_geom::clamp_val(w00 * pm[i00] + w01 * pm[i01] + w10 * pm[i10] + w11 * pm[i11], 0.0f, 1.0f);
+        }
     };
 
     const int phases[2][3] = {{0, ph_r_y, ph_r_x}, {2, ph_b_y, ph_b_x}};
@@ -3038,7 +3137,7 @@ inline size_t apply_bayer_1x_flow_router(
         std::vector<double> lin_fold[2], mw_fold[2];
         std::vector<double> f_wide(np), f_bil(np);std::vector<double> fw_fold[2],fn_fold[2];
         const bool streaming=!sparse && mode==RiskMode::ON_LOO;
-        std::vector<std::vector<double>> hist_w,hist_n;
+        std::vector<std::vector<float>> hist_w,hist_n;
         if(streaming){
             hist_w.resize(N);hist_n.resize(N);
             for(int f=1;f<N;++f){hist_w[f].resize(np);hist_n[f].resize(np);}
@@ -3055,54 +3154,78 @@ inline size_t apply_bayer_1x_flow_router(
                     for(int n=1;n<N;++n){
                         const float* cp=frames[n].data();
                         int pt=0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_NEON)
                         for(;pt+4<=len;pt+=4){
                             const size_t first=size_t(qr)*qw+off+pt;
-                            int ix[4],iy[4];double pxs[4],pys[4],xms[4],yms[4],ml[4],wts[4],ivals[4],jvals[4];
-                            double uxs[4],uys[4];bool pass[4],ordered=true;int active=0;
+                            int ix[4],iy[4];
+                            alignas(16) float xms[4],yms[4],wts[4],ivals[4],jvals[4],uxs[4],uys[4];
+                            double ml[4];bool pass[4],ordered=true;int active=0;
                             for(int l=0;l<4;l++){
                                 int qc=off+pt+l;float xx=float(2*(qc+ox)+phx),dy,dx,mw;sample_flow_1x(n,yy,xx,dy,dx,mw);
                                 if(!std::isfinite(dy)||!std::isfinite(dx)||!std::isfinite(mw)){ordered=false;break;}
-                                xms[l]=double(xx+dx);yms[l]=double(yy+dy);wts[l]=mw;size_t i=first+l;
-                                pxs[l]=(xms[l]-double(phx))*.5-ox;pys[l]=(yms[l]-double(phy))*.5-oy;
-                                ix[l]=int(std::floor(pxs[l]));iy[l]=int(std::floor(pys[l]));
+                                const float xm=xx+dx,ym=yy+dy;xms[l]=xm;yms[l]=ym;wts[l]=mw;const size_t i=first+l;
+                                const double px=(double(xm)-double(phx))*.5-ox,py=(double(ym)-double(phy))*.5-oy;
+                                ix[l]=int(std::floor(px));iy[l]=int(std::floor(py));
                                 int x0=reflect_101(ix[l],qw),x1=reflect_101(ix[l]+1,qw),y0=reflect_101(iy[l],qh),y1=reflect_101(iy[l]+1,qh);
                                 auto obs=[&](int y,int x){return double(cp[size_t(2*(y+oy)+phy)*W1+2*(x+ox)+phx]);};
-                                double tx=pxs[l]-ix[l],ty=pys[l]-iy[l];
+                                double tx=px-ix[l],ty=py-iy[l];
                                 ml[l]=(1.-ty)*((1.-tx)*obs(y0,x0)+tx*obs(y0,x1))+ty*((1.-tx)*obs(y1,x0)+tx*obs(y1,x1));
                                 pass[l]=mw>=.2f&&ml[l]<double(sat_lim);active+=int(pass[l]);
-                                ivals[l]=1./(sn[i]*sn[i]);jvals[l]=1./(st[i]*st[i]);uxs[l]=nx[i];uys[l]=ny[i];
+                                ivals[l]=float(1./(sn[i]*sn[i]));jvals[l]=float(1./(st[i]*st[i]));uxs[l]=float(nx[i]);uys[l]=float(ny[i]);
                                 if(!std::isfinite(ml[l]+ivals[l]+jvals[l]+uxs[l]+uys[l])){ordered=false;break;}
                             }
                             if(!ordered)break;
                             if(!active)continue;
-                            using V=float64x2_t;using F=float32x4_t;
-                            V sm[2][9]{},nx2[2],ny2[2],sn2[2],st2[2],wm[2],pxv[4][2],pyv[4][2];int cols[4][4],ys[4][4];
-                            for(int d=0;d<4;d++)for(int l=0;l<4;l++){
-                                cols[d][l]=std::clamp(ix[l]+d-1,0,qw-1);ys[d][l]=std::clamp(iy[l]+d-1,0,qh-1);
-                                pxs[l]=double(2*(cols[d][l]+ox)+phx)-xms[l];pys[l]=double(2*(ys[d][l]+oy)+phy)-yms[l];
-                                if(l&1){pxv[d][l/2]=vld1q_f64(pxs+l-1);pyv[d][l/2]=vld1q_f64(pys+l-1);}
+                            using F=float32x4_t;
+                            F sm[9]{};
+                            const F nx4=vld1q_f32(uxs),ny4=vld1q_f32(uys),wm4=vld1q_f32(wts);
+                            const F sn4=vld1q_f32(ivals),st4=vld1q_f32(jvals);
+                            F pxv[4],pyv[4];int cols[4][4],ys[4][4];
+                            for(int d=0;d<4;d++){
+                                alignas(16) float pxf[4],pyf[4];
+                                for(int l=0;l<4;l++){
+                                    cols[d][l]=std::clamp(ix[l]+d-1,0,qw-1);ys[d][l]=std::clamp(iy[l]+d-1,0,qh-1);
+                                    pxf[l]=float(2*(cols[d][l]+ox)+phx)-xms[l];
+                                    pyf[l]=float(2*(ys[d][l]+oy)+phy)-yms[l];
+                                }
+                                pxv[d]=vld1q_f32(pxf);pyv[d]=vld1q_f32(pyf);
                             }
-                            for(int j=0;j<2;j++){nx2[j]=vld1q_f64(uxs+2*j);ny2[j]=vld1q_f64(uys+2*j);wm[j]=vld1q_f64(wts+2*j);
-                                sn2[j]=vld1q_f64(ivals+2*j);st2[j]=vld1q_f64(jvals+2*j);}
-                            for(int r=0;r<4;r++)for(int c=0;c<4;c++){
-                                V ev[2];for(int j=0;j<2;j++){const V x=pxv[c][j],y=pyv[r][j];
-                                    const V dn=vfmaq_f64(ny2[j]*y,nx2[j],x),dt=vfmaq_f64(nx2[j]*y,-ny2[j],x);
-                                    ev[j]=vmaxq_f64(vdupq_n_f64(0.),vminq_f64(vdupq_n_f64(40.),.5*vfmaq_f64((dt*dt)*st2[j],dn*dn,sn2[j])));}
-                                const F xf=-vcombine_f32(vcvt_f32_f64(ev[0]),vcvt_f32_f64(ev[1]));
-                                const int32x4_t ki=vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-.5f),xf,1.4426950408889634f));const F kf=vcvtq_f32_s32(ki);
-                                const F z=vfmsq_n_f32(vfmsq_n_f32(xf,kf,.693145751953125f),kf,1.4286067653301870e-6f);
-                                F pp=vdupq_n_f32(.00138888889f);for(float a:{.00833333333f,.0416666667f,.166666667f,.5f,1.f,1.f})pp=vfmaq_f32(vdupq_n_f32(a),pp,z);
-                                pp*=vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(ki+127),23));V ww[2]={wm[0]*vcvt_f64_f32(vget_low_f32(pp)),wm[1]*vcvt_high_f64_f32(pp)};
-                                for(int j=0;j<2;j++){int l=2*j;auto obs=[&](int i){return double(cp[size_t(2*(ys[r][i]+oy)+phy)*W1+2*(cols[c][i]+ox)+phx]);};
-                                    const V val={obs(l),obs(l+1)},x=pxv[c][j],y=pyv[r][j],wt=ww[j],wx=wt*x,wy=wt*y;auto* m=sm[j];
-                                    m[0]+=wt;m[1]=vfmaq_f64(m[1],wt,x);m[2]=vfmaq_f64(m[2],wt,y);m[3]=vfmaq_f64(m[3],wt,val);
-                                    m[4]=vfmaq_f64(m[4],wx,x);m[5]=vfmaq_f64(m[5],wy,y);m[6]=vfmaq_f64(m[6],wx,y);m[7]=vfmaq_f64(m[7],wx,val);m[8]=vfmaq_f64(m[8],wy,val);}
+                            const F vzero=vdupq_n_f32(0.f),v40=vdupq_n_f32(40.f);
+                            const F c0=vdupq_n_f32(0.00138888889f),c1=vdupq_n_f32(0.00833333333f),c2=vdupq_n_f32(0.0416666667f);
+                            const F c3=vdupq_n_f32(0.166666667f),c4=vdupq_n_f32(0.5f),c5=vdupq_n_f32(1.0f);
+                            for(int r=0;r<4;r++){
+                                const F y=pyv[r];
+                                const F ny_y=vmulq_f32(ny4,y),nx_y=vmulq_f32(nx4,y);
+                                const float* rptrs[4]={
+                                    cp+size_t(2*(ys[r][0]+oy)+phy)*W1+2*ox+phx,
+                                    cp+size_t(2*(ys[r][1]+oy)+phy)*W1+2*ox+phx,
+                                    cp+size_t(2*(ys[r][2]+oy)+phy)*W1+2*ox+phx,
+                                    cp+size_t(2*(ys[r][3]+oy)+phy)*W1+2*ox+phx};
+                                for(int c=0;c<4;c++){
+                                    const F x=pxv[c];
+                                    const F dn=vfmaq_f32(ny_y,nx4,x),dt=vfmsq_f32(nx_y,ny4,x);
+                                    const F ev=vmaxq_f32(vzero,vminq_f32(v40,vmulq_n_f32(vfmaq_f32(vmulq_f32(vmulq_f32(dt,dt),st4),vmulq_f32(dn,dn),sn4),0.5f)));
+                                    const F xf=vnegq_f32(ev);
+                                    const int32x4_t ki=vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-0.5f),xf,1.4426950408889634f));
+                                    const F kf=vcvtq_f32_s32(ki);
+                                    const F z=vfmsq_n_f32(vfmsq_n_f32(xf,kf,0.693145751953125f),kf,1.4286067653301870e-6f);
+                                    F pp=vfmaq_f32(c1,c0,z);pp=vfmaq_f32(c2,pp,z);pp=vfmaq_f32(c3,pp,z);
+                                    pp=vfmaq_f32(c4,pp,z);pp=vfmaq_f32(c5,pp,z);pp=vfmaq_f32(c5,pp,z);
+                                    pp=vmulq_f32(pp,vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(ki,vdupq_n_s32(127))),23)));
+                                    const F wt=vmulq_f32(wm4,pp);
+                                    const F val={rptrs[0][2*cols[c][0]],rptrs[1][2*cols[c][1]],rptrs[2][2*cols[c][2]],rptrs[3][2*cols[c][3]]};
+                                    const F wx=vmulq_f32(wt,x),wy=vmulq_f32(wt,y);
+                                    sm[0]=vaddq_f32(sm[0],wt);
+                                    sm[1]=vfmaq_f32(sm[1],wt,x);sm[2]=vfmaq_f32(sm[2],wt,y);sm[3]=vfmaq_f32(sm[3],wt,val);
+                                    sm[4]=vfmaq_f32(sm[4],wx,x);sm[5]=vfmaq_f32(sm[5],wy,y);sm[6]=vfmaq_f32(sm[6],wx,y);
+                                    sm[7]=vfmaq_f32(sm[7],wx,val);sm[8]=vfmaq_f32(sm[8],wy,val);
+                                }
                             }
-                            for(int l=0;l<4;l++)if(pass[l]){Stats9 v;for(int m=0;m<9;m++)v.s[m]=sm[l/2][m][l&1];int t=pt+l;
-                                all[t]+=v;ls[t]+=wts[l]*ml[l];ms[t]+=wts[l];saved[n*B+t]=v;lin[n*B+t]=wts[l]*ml[l];mass[n*B+t]=wts[l];}
+                            alignas(16) float sm_out[9][4];
+                            for(int m=0;m<9;++m)vst1q_f32(sm_out[m],sm[m]);
+                            for(int l=0;l<4;l++)if(pass[l]){Stats9 v;for(int m=0;m<9;m++)v.s[m]=double(sm_out[m][l]);int t=pt+l;
+                                all[t]+=v;ls[t]+=double(wts[l])*ml[l];ms[t]+=double(wts[l]);saved[n*B+t]=v;lin[n*B+t]=double(wts[l])*ml[l];mass[n*B+t]=double(wts[l]);}
                         }
-
 #endif
                         for(int t=pt;t<len;++t){const int qc=off+t;
                             const size_t i=size_t(qr)*qw+qc;const float xx=float(2*(qc+ox)+phx);
@@ -3150,9 +3273,10 @@ inline size_t apply_bayer_1x_flow_router(
                         mw_sum[i]=ms[t];f_wide[i]=solve_from_stats9(tot,ridge[i]);
                         f_bil[i]=ms[t]>1e-6?(ls[t]+(av<double(sat_lim)?av:0.))/(ms[t]+(av<double(sat_lim)?1.:0.)):av;
                         for(int n=1;n<N;n++){
-                            hist_w[n][i]=solve_from_stats9(all[t]-saved[n*B+t],ridge[i]);
+                            const double fw_n=solve_from_stats9(all[t]-saved[n*B+t],ridge[i]);
+                            hist_w[n][i]=float(fw_n);
                             const double rem=ms[t]-mass[n*B+t];
-                            hist_n[n][i]=rem>1e-6?(ls[t]-lin[n*B+t])/rem:hist_w[n][i];
+                            hist_n[n][i]=float(rem>1e-6?(ls[t]-lin[n*B+t])/rem:fw_n);
                         }
                     }
                 }
@@ -3259,58 +3383,71 @@ inline size_t apply_bayer_1x_flow_router(
         }
 
         }
-        std::vector<double> aa(np, 0.0), bb(np, 0.0), nmap(np, 0.0);
-        std::vector<double> fw_pred(streaming?0:np), fn_pred(streaming?0:np);
-        std::vector<double> dl2_grid(np), dlr_grid(np), inb_grid(np);
+        std::vector<float> aa(np, 0.0f), bb(np, 0.0f), nmap(np, 0.0f);
+        std::vector<float> fw_pred(streaming?0:np), fn_pred(streaming?0:np);
+        std::vector<float> dl2_grid(np), dlr_grid(np), inb_grid(np);
         for (int n = 1; n < N; ++n) {
-            extract_subplane(n, cp_cur);
-            const float* cp = cp_cur.data();
-            const double* fw_src = nullptr;
-            const double* fn_src = nullptr;
+            const float* fraw = frames[size_t(n)].data();
+            const float* fw_src = nullptr;
+            const float* fn_src = nullptr;
             if(streaming){fw_src=hist_w[n].data();fn_src=hist_n[n].data();}
             else if (mode == RiskMode::ON_LOO) {
                 rows(qh, [&](int r0, int r1, int) {
                     for (size_t i = static_cast<size_t>(r0) * qw; i < static_cast<size_t>(r1) * qw; ++i) {
                         const double rem_mw = mw_sum[i] - per_mw[static_cast<size_t>(n)][i];
-                        fw_pred[i] = solve_from_stats9(st_all[i] - per_w[static_cast<size_t>(n)][i], ridge[i]);
-                        fn_pred[i] = (rem_mw > 1e-6) ? ((lin_sum[i] - per_lin[static_cast<size_t>(n)][i]) / rem_mw) : fw_pred[i];
+                        const double fw_v = solve_from_stats9(st_all[i] - per_w[static_cast<size_t>(n)][i], ridge[i]);
+                        fw_pred[i] = float(fw_v);
+                        fn_pred[i] = float((rem_mw > 1e-6) ? ((lin_sum[i] - per_lin[static_cast<size_t>(n)][i]) / rem_mw) : fw_v);
                     }
                 });
                 fw_src = fw_pred.data();
                 fn_src = fn_pred.data();
             } else {
                 const int opp = 1 - ((n - 1) & 1);
-                fw_src = fw_fold[opp].data();
-                fn_src = fn_fold[opp].data();
+                rows(qh, [&](int r0, int r1, int) {
+                    for (size_t i = static_cast<size_t>(r0) * qw; i < static_cast<size_t>(r1) * qw; ++i) {
+                        fw_pred[i] = float(fw_fold[opp][i]);
+                        fn_pred[i] = float(fn_fold[opp][i]);
+                    }
+                });
+                fw_src = fw_pred.data();
+                fn_src = fn_pred.data();
             }
 
             // Deterministic gather-ready risk planes per native site (qr, qc) -> zero thread race!
             rows(qh, [&](int r0, int r1, int) {
                 for (int qr = r0; qr < r1; ++qr) {
-                    const float yy = static_cast<float>(2 * (qr+oy) + phy);
+                    const int yi = 2 * (qr + oy) + phy;
+                    const float yy = static_cast<float>(yi);
+                    const float* frow = fraw + size_t(yi) * size_t(W1) + size_t(2 * ox + phx);
                     for (int qc = 0; qc < qw; ++qc) {
                         const size_t i = static_cast<size_t>(qr) * qw + qc;
                         if (qr < 2 || qr >= qh - 2 || qc < 2 || qc >= qw - 2) {
-                            dl2_grid[i] = 0.0; dlr_grid[i] = 0.0; inb_grid[i] = 0.0;
+                            dl2_grid[i] = 0.0f; dlr_grid[i] = 0.0f; inb_grid[i] = 0.0f;
                             continue;
                         }
                         const float xx = static_cast<float>(2 * (qc+ox) + phx);
                         float dy = 0.0f, dx = 0.0f, mw = 1.0f;
                         sample_flow_1x(n, yy, xx, dy, dx, mw);
-                        const double qxa = (static_cast<double>(qc+ox) - 0.5 * static_cast<double>(dx))-ox;
-                        const double qya = (static_cast<double>(qr+oy) - 0.5 * static_cast<double>(dy))-oy;
-                        const double obs = static_cast<double>(cp[i]);
-                        if (mw < 0.50f || obs >= static_cast<double>(sat_lim) ||
-                            qxa < 1.0 || qya < 1.0 || qxa >= static_cast<double>(qw - 2) || qya >= static_cast<double>(qh - 2)) {
-                            dl2_grid[i] = 0.0; dlr_grid[i] = 0.0; inb_grid[i] = 0.0;
+                        const float qxa = float(qc) - 0.5f * dx;
+                        const float qya = float(qr) - 0.5f * dy;
+                        const float obs = frow[2 * qc];
+                        if (mw < 0.50f || obs >= sat_lim ||
+                            qxa < 1.0f || qya < 1.0f || qxa >= float(qw - 2) || qya >= float(qh - 2)) {
+                            dl2_grid[i] = 0.0f; dlr_grid[i] = 0.0f; inb_grid[i] = 0.0f;
                             continue;
                         }
-                        const double fw_n = bilerp_zero_border(fw_src, qh, qw, qxa, qya);
-                        const double fn_n = bilerp_zero_border(fn_src, qh, qw, qxa, qya);
-                        const double dl = fn_n - fw_n;
+                        const int x0 = int(qxa), y0 = int(qya);
+                        const float tx = qxa - float(x0), ty = qya - float(y0);
+                        const float w00 = (1.f - ty) * (1.f - tx), w01 = (1.f - ty) * tx, w10 = ty * (1.f - tx), w11 = ty * tx;
+                        const size_t p00 = size_t(y0) * size_t(qw) + size_t(x0);
+                        const size_t p10 = p00 + size_t(qw);
+                        const float fw_n = w00 * fw_src[p00] + w01 * fw_src[p00 + 1] + w10 * fw_src[p10] + w11 * fw_src[p10 + 1];
+                        const float fn_n = w00 * fn_src[p00] + w01 * fn_src[p00 + 1] + w10 * fn_src[p10] + w11 * fn_src[p10 + 1];
+                        const float dl = fn_n - fw_n;
                         dl2_grid[i] = dl * dl;
                         dlr_grid[i] = dl * (obs - fw_n);
-                        inb_grid[i] = 1.0;
+                        inb_grid[i] = 1.0f;
                     }
                 }
             });
@@ -3322,24 +3459,38 @@ inline size_t apply_bayer_1x_flow_router(
                         const float xx = static_cast<float>(2 * (qc+ox) + phx);
                         float dy = 0.0f, dx = 0.0f, mw = 1.0f;
                         sample_flow_1x(n, yy, xx, dy, dx, mw);
-                        const double qx = (static_cast<double>(qc+ox) + 0.5 * static_cast<double>(dx))-ox;
-                        const double qy = (static_cast<double>(qr+oy) + 0.5 * static_cast<double>(dy))-oy;
-                        aa[i] += bilerp_zero_border(dl2_grid.data(), qh, qw, qx, qy);
-                        bb[i] += bilerp_zero_border(dlr_grid.data(), qh, qw, qx, qy);
-                        nmap[i] += bilerp_zero_border(inb_grid.data(), qh, qw, qx, qy);
+                        const float qx = float(qc) + 0.5f * dx;
+                        const float qy = float(qr) + 0.5f * dy;
+                        const int x0 = int(std::floor(qx)), y0 = int(std::floor(qy));
+                        const float tx = qx - float(x0), ty = qy - float(y0);
+                        const float w00 = (1.f - ty) * (1.f - tx), w01 = (1.f - ty) * tx, w10 = ty * (1.f - tx), w11 = ty * tx;
+                        if (x0 >= 0 && x0 + 1 < qw && y0 >= 0 && y0 + 1 < qh) {
+                            const size_t p00 = size_t(y0) * size_t(qw) + size_t(x0);
+                            const size_t p10 = p00 + size_t(qw);
+                            aa[i] += w00 * dl2_grid[p00] + w01 * dl2_grid[p00 + 1] + w10 * dl2_grid[p10] + w11 * dl2_grid[p10 + 1];
+                            bb[i] += w00 * dlr_grid[p00] + w01 * dlr_grid[p00 + 1] + w10 * dlr_grid[p10] + w11 * dlr_grid[p10 + 1];
+                            nmap[i] += w00 * inb_grid[p00] + w01 * inb_grid[p00 + 1] + w10 * inb_grid[p10] + w11 * inb_grid[p10 + 1];
+                        } else {
+                            auto rd = [&](const float* g, int r, int c) noexcept -> float {
+                                return (unsigned(r) < unsigned(qh) && unsigned(c) < unsigned(qw)) ? g[size_t(r) * size_t(qw) + size_t(c)] : 0.0f;
+                            };
+                            aa[i] += w00 * rd(dl2_grid.data(), y0, x0) + w01 * rd(dl2_grid.data(), y0, x0 + 1) + w10 * rd(dl2_grid.data(), y0 + 1, x0) + w11 * rd(dl2_grid.data(), y0 + 1, x0 + 1);
+                            bb[i] += w00 * rd(dlr_grid.data(), y0, x0) + w01 * rd(dlr_grid.data(), y0, x0 + 1) + w10 * rd(dlr_grid.data(), y0 + 1, x0) + w11 * rd(dlr_grid.data(), y0 + 1, x0 + 1);
+                            nmap[i] += w00 * rd(inb_grid.data(), y0, x0) + w01 * rd(inb_grid.data(), y0, x0 + 1) + w10 * rd(inb_grid.data(), y0 + 1, x0) + w11 * rd(inb_grid.data(), y0 + 1, x0 + 1);
+                        }
                     }
                 }
             });
         }
 
-        std::vector<double> a_s(np), b_s(np), nm_s(np), a_m(np), b_m(np), nm_m(np);
-        std::vector<double> f_mix(np), s5_cur(np), hf_diff(np), lf_diff(np);
-        ordered_gaussian(aa.data(), qh, qw, 6.0, a_s.data(),rows);
-        ordered_gaussian(bb.data(), qh, qw, 6.0, b_s.data(),rows);
-        ordered_gaussian(nmap.data(), qh, qw, 6.0, nm_s.data(),rows);
-        ordered_gaussian(aa.data(), qh, qw, 10.0, a_m.data(),rows);
-        ordered_gaussian(bb.data(), qh, qw, 10.0, b_m.data(),rows);
-        ordered_gaussian(nmap.data(), qh, qw, 10.0, nm_m.data(),rows);
+        std::vector<float> a_s(np), b_s(np), nm_s(np), a_m(np), b_m(np), nm_m(np);
+        std::vector<float> s5_cur(np), hf_diff(np), lf_diff(np);
+        fast_gaussian_f32(aa.data(), qh, qw, 6.0, a_s.data(), rows);
+        fast_gaussian_f32(bb.data(), qh, qw, 6.0, b_s.data(), rows);
+        fast_gaussian_f32(nmap.data(), qh, qw, 6.0, nm_s.data(), rows);
+        fast_gaussian_f32(aa.data(), qh, qw, 10.0, a_m.data(), rows);
+        fast_gaussian_f32(bb.data(), qh, qw, 10.0, b_m.data(), rows);
+        fast_gaussian_f32(nmap.data(), qh, qw, 10.0, nm_m.data(), rows);
         const double sig2_fl = static_cast<double>(sig_g) * static_cast<double>(sig_g);
         const double gain_fl = std::max(0.0, static_cast<double>(pg_gain_eff));
         double w_loc_sum = 0.0;
@@ -3349,36 +3500,36 @@ inline size_t apply_bayer_1x_flow_router(
                 const int xi = 2 * (qc+ox) + phx;
                 const size_t i = static_cast<size_t>(qr) * qw + qc;
                 const double noise_fl = 1.0 * std::max(1e-12, sig2_fl + gain_fl * std::max(0.0, gstar[i]));
-                const double den_m = a_m[i] + noise_fl * std::max(1.0, nm_m[i]);
-                const double ag_loc = (den_m > 0.0) ? heraw_geom::clamp_val(b_m[i] / den_m, 0.0, 1.0) : 0.0;
-                const double pr = (0.10 * a_m[i] / std::max(1.0, nm_m[i]) + noise_fl) * std::max(1.0, nm_s[i]);
-                const double den = a_s[i] + pr;
-                const double w = heraw_geom::clamp_val((den > 0.0) ? ((b_s[i] + pr * ag_loc) / den) : ag_loc, 0.0, 1.0);
-                a_m[i]=w;
-                f_mix[i] = f_wide[i] + w * (f_bil[i] - f_wide[i]);
-                s5_cur[i] = sparse ? static_cast<double>(source_ch[size_t(qr+oy)*fullw+qc+ox]) : static_cast<double>(rgb_1x[(static_cast<size_t>(yi) * W1 + xi) * 3 + ch]);
-                hf_diff[i] = f_mix[i] - s5_cur[i];
+                const double den_m = double(a_m[i]) + noise_fl * std::max(1.0, double(nm_m[i]));
+                const double ag_loc = (den_m > 0.0) ? heraw_geom::clamp_val(double(b_m[i]) / den_m, 0.0, 1.0) : 0.0;
+                const double pr = (0.10 * double(a_m[i]) / std::max(1.0, double(nm_m[i])) + noise_fl) * std::max(1.0, double(nm_s[i]));
+                const double den = double(a_s[i]) + pr;
+                const double w = heraw_geom::clamp_val((den > 0.0) ? ((double(b_s[i]) + pr * ag_loc) / den) : ag_loc, 0.0, 1.0);
+                a_m[i]=float(w);
+                const double f_mix = f_wide[i] + w * (f_bil[i] - f_wide[i]);
+                s5_cur[i] = sparse ? source_ch[size_t(qr+oy)*fullw+qc+ox] : rgb_1x[(static_cast<size_t>(yi) * W1 + xi) * 3 + ch];
+                hf_diff[i] = float(f_mix - double(s5_cur[i]));
             }
         }
-        });for(double wi:a_m)w_loc_sum+=wi;
+        });for(float wi:a_m)w_loc_sum+=double(wi);
         partial[id].w = w_loc_sum / static_cast<double>(std::max<size_t>(1, np));
 
         // Preserve Stage 5B low-frequency chroma denoise (< 1/6 cyc/1xpx, sigma = 1.5 subgrid = 3.0 1xpx)
         // and inject only structure-gated high-frequency same-color R/B detail on well-covered multi-frame sites.
-        ordered_gaussian(hf_diff.data(), qh, qw, 1.5, lf_diff.data(),rows);
+        fast_gaussian_f32(hf_diff.data(), qh, qw, 1.5, lf_diff.data(), rows);
         for (int qr = 0; qr < qh; ++qr) {
             const int yi = 2 * (qr+oy) + phy;
             for (int qc = 0; qc < qw; ++qc) {
                 const int xi = 2 * (qc+ox) + phx;
                 const size_t i = static_cast<size_t>(qr) * qw + qc;
                 if(qr+oy<box.y || qr+oy>=box.y+box.h || qc+ox<box.x || qc+ox>=box.x+box.w)continue;
-                if (mw_sum[i] < 1.5 || s5_cur[i] >= static_cast<double>(0.88f * sat_lim)) continue;
+                if (mw_sum[i] < 1.5 || s5_cur[i] >= 0.88f * sat_lim) continue;
                 const double cov_g = heraw_geom::clamp_val((mw_sum[i] - 1.5) / 2.0, 0.0, 1.0);
                 const double str_g = heraw_geom::clamp_val((e_map[i] - 0.20) / 0.35, 0.0, 1.0);
                 const double gain = 0.65 * cov_g * (str_g * str_g * (3.0 - 2.0 * str_g));
                 if (gain <= 1e-4) continue;
-                const double delta = gain * (hf_diff[i] - lf_diff[i]);
-                rgb_1x[(static_cast<size_t>(yi) * W1 + xi) * 3 + ch] = static_cast<float>(s5_cur[i] + delta);
+                const double delta = gain * (double(hf_diff[i]) - double(lf_diff[i]));
+                rgb_1x[(static_cast<size_t>(yi) * W1 + xi) * 3 + ch] = static_cast<float>(double(s5_cur[i]) + delta);
                 ++partial[id].changed;
             }
         }

@@ -11868,41 +11868,75 @@ static int execute_sr_group(
                                 const float yh = clamp_f(0.5f * Y0 - 0.25f, 0.0f, float(Hh - 1));
 #if defined(__aarch64__)
                                 if(!is_xtrans && N<=32 && rh>=2 && rh+3<Hh && ch>=2 && ch+3<Wh){
-                                    using F=float32x4_t;const F one=vdupq_n_f32(1.f);
+                                    using F=float32x4_t;const F one=vdupq_n_f32(1.f),zero=vdupq_n_f32(0.f);
+                                    auto exp_neg4=[](F x) noexcept -> F {
+                                        const F xc=vminq_f32(vmaxq_f32(x,vdupq_n_f32(0.f)),vdupq_n_f32(80.f));
+                                        const F xf=vnegq_f32(xc);
+                                        const int32x4_t ki=vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-0.5f),xf,1.4426950408889634f));
+                                        const F kf=vcvtq_f32_s32(ki);
+                                        const F r=vfmsq_n_f32(vfmsq_n_f32(xf,kf,0.693145751953125f),kf,1.4286067653301870e-6f);
+                                        F p=vdupq_n_f32(0.00138888889f);
+                                        p=vfmaq_f32(vdupq_n_f32(0.00833333333f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(0.0416666667f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(0.166666667f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(0.5f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(1.0f),p,r);
+                                        p=vfmaq_f32(vdupq_n_f32(1.0f),p,r);
+                                        return vmulq_f32(p,vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(ki,vdupq_n_s32(127))),23)));
+                                    };
                                     const F xbase={float(2*ch),float(2*ch)+.5f,float(2*ch+1),float(2*ch)+1.5f};
                                     const F ybase=vdupq_n_f32(Y0);
-                                    // Four half-grid abscissae equal ch-.25, ch, ch+.25 and ch+.5.
-                                    const int hx[4]={ch-1,ch,ch,ch};const float wx[4]={.75f,0.f,.25f,.5f};
+                                    const int ry0=int(yh),ry1=std::min(ry0+1,Hh-1);
+                                    const float wy=yh-float(ry0),wy0=1.f-wy;
+                                    const size_t ro0=size_t(ry0)*Wh+size_t(ch-1),ro1=size_t(ry1)*Wh+size_t(ch-1);
+                                    const int32x4_t v_gpar=vdupq_n_s32(bayer_g_par),v_one_i=vdupq_n_s32(1);
+                                    const uint32x4_t v_h1=vdupq_n_u32(unsigned(H1)),v_w1=vdupq_n_u32(unsigned(W1));
                                     F sm{},mx{},my{},xx{},xy{},yy{},sv{},xv{},yv{},mn=vdupq_n_f32(1.e30f),hi=vdupq_n_f32(-1.e30f);
                                     for(int f=0;f<N;++f){
                                         F mw=one,sy=ybase,sx=xbase;
                                         if(f){
-                                            auto proj=[&](const std::vector<float>& v){
-                                                // Use the public front-end's original per-lane interpolation.
-                                                F out;for(int l=0;l<4;l++)out[l]=bilerp_clamped(v.data(),Hh,Wh,yh,float(hx[l])+wx[l]);return out;};
-                                            mw=proj(mw_half[f]);sy=ybase+2.f*proj(flows_fy[f]);sx=xbase+2.f*proj(flows_fx[f]);
+                                            auto proj=[&](const std::vector<float>& v)->F{
+                                                const float* p0=v.data()+ro0,*p1=v.data()+ro1;
+                                                const float a=wy0*p0[0]+wy*p1[0],b=wy0*p0[1]+wy*p1[1],c=wy0*p0[2]+wy*p1[2];
+                                                return F{0.25f*a+0.75f*b, b, 0.75f*b+0.25f*c, 0.5f*b+0.5f*c};
+                                            };
+                                            mw=proj(mw_half[f]);sy=vfmaq_n_f32(ybase,proj(flows_fy[f]),2.f);sx=vfmaq_n_f32(xbase,proj(flows_fx[f]),2.f);
                                         }
                                         auto good=vcgeq_f32(mw,vdupq_n_f32(.05f))&vcgeq_f32(sy,vdupq_n_f32(-.5f))&vcleq_f32(sy,vdupq_n_f32(float(H1)-.5f))&
                                             vcgeq_f32(sx,vdupq_n_f32(-.5f))&vcleq_f32(sx,vdupq_n_f32(float(W1)-.5f));
                                         if(!vmaxvq_u32(good))continue;
                                         const auto ry=vcvtmq_s32_f32(sy),rx=vcvtmq_s32_f32(sx);
                                         const float sat=.94f*(core_noise.frame_saturation_levels?core_noise.frame_saturation_levels[f]:.985f);
+                                        const F vsat=vdupq_n_f32(sat);
                                         const auto* raw=frames_lin[f].data();
                                         for(int j=-1;j<=2;j++){
-                                            F vj=vcvtq_f32_s32(ry+j)-sy;
+                                            const int32x4_t ia=vaddq_s32(ry,vdupq_n_s32(j));
+                                            const uint32x4_t in_y=vandq_u32(good,vcltq_u32(vreinterpretq_u32_s32(ia),v_h1));
+                                            if(!vmaxvq_u32(in_y))continue;
+                                            const F vj=vsubq_f32(vcvtq_f32_s32(ia),sy);
+                                            const F vj2=vmulq_f32(vj,vj);
                                             for(int k=-1;k<=2;k++){
-                                                F vi=vcvtq_f32_s32(rx+k)-sx,d2=vfmaq_f32(vj*vj,vi,vi);auto use=good&vcleq_f32(d2,vdupq_n_f32(1.35f));
-                                                F wt{},val{};for(int l=0;l<4;l++)if(use[l]){
-                                                    const int ia=ry[l]+j,ib=rx[l]+k;
-                                                    if(unsigned(ia)>=unsigned(H1)||unsigned(ib)>=unsigned(W1)||(((ia^ib)&1)!=bayer_g_par)){use[l]=0;continue;}
-                                                    const float v=raw[size_t(ia)*W1+ib];if(v>=sat){use[l]=0;continue;}
-                                                    val[l]=v;wt[l]=mw[l]*std::exp(-4.5f*d2[l]);
-                                                }
+                                                const int32x4_t ib=vaddq_s32(rx,vdupq_n_s32(k));
+                                                const uint32x4_t par_ok=vceqq_s32(vandq_s32(veorq_s32(ia,ib),v_one_i),v_gpar);
+                                                auto use=vandq_u32(vandq_u32(in_y,par_ok),vcltq_u32(vreinterpretq_u32_s32(ib),v_w1));
                                                 if(!vmaxvq_u32(use))continue;
-                                                auto add=[&](F a,F b,F c){return vbslq_f32(use,vfmaq_f32(c,a,b),c);};
-                                                const F wx0=wt*vi,wy0=wt*vj;sm=vbslq_f32(use,sm+wt,sm);
-                                                mx=add(wt,vi,mx);my=add(wt,vj,my);xx=add(wx0,vi,xx);xy=add(wx0,vj,xy);yy=add(wy0,vj,yy);
-                                                sv=add(wt,val,sv);xv=add(wx0,val,xv);yv=add(wy0,val,yv);
+                                                const F vi=vsubq_f32(vcvtq_f32_s32(ib),sx);
+                                                const F d2=vfmaq_f32(vj2,vi,vi);
+                                                use=vandq_u32(use,vcleq_f32(d2,vdupq_n_f32(1.35f)));
+                                                if(!vmaxvq_u32(use))continue;
+                                                alignas(16) uint32_t um[4];alignas(16) int32_t ia_s[4],ib_s[4];
+                                                vst1q_u32(um,use);vst1q_s32(ia_s,ia);vst1q_s32(ib_s,ib);
+                                                alignas(16) float vf[4]{};
+                                                for(int l=0;l<4;++l)if(um[l])vf[l]=raw[size_t(ia_s[l])*W1+size_t(ib_s[l])];
+                                                const F val=vld1q_f32(vf);
+                                                use=vandq_u32(use,vcltq_f32(val,vsat));
+                                                if(!vmaxvq_u32(use))continue;
+                                                const F wt=vbslq_f32(use,vmulq_f32(mw,exp_neg4(vmulq_n_f32(d2,4.5f))),zero);
+                                                const F wx0=vmulq_f32(wt,vi),wy0_v=vmulq_f32(wt,vj);
+                                                sm=vaddq_f32(sm,wt);
+                                                mx=vfmaq_f32(mx,wt,vi);my=vfmaq_f32(my,wt,vj);
+                                                xx=vfmaq_f32(xx,wx0,vi);xy=vfmaq_f32(xy,wx0,vj);yy=vfmaq_f32(yy,wy0_v,vj);
+                                                sv=vfmaq_f32(sv,wt,val);xv=vfmaq_f32(xv,wx0,val);yv=vfmaq_f32(yv,wy0_v,val);
                                                 mn=vbslq_f32(use,vminq_f32(mn,val),mn);hi=vbslq_f32(use,vmaxq_f32(hi,val),hi);
                                             }
                                         }
@@ -12027,6 +12061,108 @@ static int execute_sr_group(
                                         const float axx_p = inv_perp * nx_p * nx_p + inv_para * ny_p * ny_p;
                                         const float axy_p = (inv_perp - inv_para) * nx_p * ny_p;
                                         const float ayy_p = inv_perp * ny_p * ny_p + inv_para * nx_p * nx_p;
+#if defined(__aarch64__)
+                                        if (!is_xtrans && N <= 32 && rh >= 2 && rh + 3 < Hh && ch >= 2 && ch + 3 < Wh) {
+                                            using F = float32x4_t;
+                                            auto exp_neg4 = [](F x) noexcept -> F {
+                                                const F xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(80.f));
+                                                const F xf = vnegq_f32(xc);
+                                                const int32x4_t ki = vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-0.5f), xf, 1.4426950408889634f));
+                                                const F kf = vcvtq_f32_s32(ki);
+                                                const F r = vfmsq_n_f32(vfmsq_n_f32(xf, kf, 0.693145751953125f), kf, 1.4286067653301870e-6f);
+                                                F p = vdupq_n_f32(0.00138888889f);
+                                                p = vfmaq_f32(vdupq_n_f32(0.00833333333f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(0.0416666667f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(0.166666667f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                                                p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                                                return vmulq_f32(p, vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(ki, vdupq_n_s32(127))), 23)));
+                                            };
+                                            const F one = vdupq_n_f32(1.f), zero = vdupq_n_f32(0.f);
+                                            const F ybase = {float(2 * rh), float(2 * rh), float(2 * rh + 1), float(2 * rh + 1)};
+                                            const F xbase = {float(2 * ch), float(2 * ch + 1), float(2 * ch), float(2 * ch + 1)};
+                                            const F v_axx = vdupq_n_f32(axx_p), v_2axy = vdupq_n_f32(2.f * axy_p), v_ayy = vdupq_n_f32(ayy_p);
+                                            const int32x4_t v_gpar = vdupq_n_s32(bayer_g_par), v_one_i = vdupq_n_s32(1);
+                                            const uint32x4_t v_h1 = vdupq_n_u32(unsigned(H1)), v_w1 = vdupq_n_u32(unsigned(W1));
+                                            const size_t r_m1 = size_t(rh - 1) * Wh + size_t(ch - 1);
+                                            const size_t r_00 = size_t(rh) * Wh + size_t(ch - 1);
+                                            const size_t r_p1 = size_t(rh + 1) * Wh + size_t(ch - 1);
+                                            F sm{}, mx{}, my{}, xx{}, xy{}, yy{}, sv{}, xv{}, yv{}, mn = vdupq_n_f32(1.e30f), hi_v = vdupq_n_f32(-1.e30f);
+                                            for (int f = 0; f < N; ++f) {
+                                                F mw = one, sy = ybase, sx = xbase;
+                                                if (f) {
+                                                    auto proj4 = [&](const std::vector<float>& v) -> F {
+                                                        const float *pm = v.data() + r_m1, *p0 = v.data() + r_00, *pp = v.data() + r_p1;
+                                                        // yh = {rh-0.25, rh-0.25, rh+0.25, rh+0.25}, xh = {ch-0.25, ch+0.25, ch-0.25, ch+0.25}
+                                                        const float ym0 = 0.25f * pm[0] + 0.75f * p0[0], ym1 = 0.25f * pm[1] + 0.75f * p0[1], ym2 = 0.25f * pm[2] + 0.75f * p0[2];
+                                                        const float yp0 = 0.75f * p0[0] + 0.25f * pp[0], yp1 = 0.75f * p0[1] + 0.25f * pp[1], yp2 = 0.75f * p0[2] + 0.25f * pp[2];
+                                                        return F{0.25f * ym0 + 0.75f * ym1, 0.75f * ym1 + 0.25f * ym2,
+                                                                 0.25f * yp0 + 0.75f * yp1, 0.75f * yp1 + 0.25f * yp2};
+                                                    };
+                                                    mw = proj4(mw_half[f]);
+                                                    sy = vfmaq_n_f32(ybase, proj4(flows_fy[f]), 2.f);
+                                                    sx = vfmaq_n_f32(xbase, proj4(flows_fx[f]), 2.f);
+                                                }
+                                                auto good = vcgeq_f32(mw, vdupq_n_f32(.05f)) & vcgeq_f32(sy, vdupq_n_f32(-.5f)) & vcleq_f32(sy, vdupq_n_f32(float(H1) - .5f)) &
+                                                            vcgeq_f32(sx, vdupq_n_f32(-.5f)) & vcleq_f32(sx, vdupq_n_f32(float(W1) - .5f));
+                                                if (!vmaxvq_u32(good)) continue;
+                                                const auto ry = vcvtmq_s32_f32(sy), rx = vcvtmq_s32_f32(sx);
+                                                const float sat = .94f * (core_noise.frame_saturation_levels ? core_noise.frame_saturation_levels[f] : .985f);
+                                                const F vsat = vdupq_n_f32(sat);
+                                                const float* raw = frames_lin[f].data();
+                                                for (int j = -2; j <= 3; ++j) {
+                                                    const int32x4_t ia = vaddq_s32(ry, vdupq_n_s32(j));
+                                                    const uint32x4_t in_y = vandq_u32(good, vcltq_u32(vreinterpretq_u32_s32(ia), v_h1));
+                                                    if (!vmaxvq_u32(in_y)) continue;
+                                                    const F vj = vsubq_f32(vcvtq_f32_s32(ia), sy);
+                                                    const F ayy_y2 = vmulq_f32(v_ayy, vmulq_f32(vj, vj));
+                                                    const F axy2_y = vmulq_f32(v_2axy, vj);
+                                                    for (int k = -2; k <= 3; ++k) {
+                                                        const int32x4_t ib = vaddq_s32(rx, vdupq_n_s32(k));
+                                                        const uint32x4_t par_ok = vceqq_s32(vandq_s32(veorq_s32(ia, ib), v_one_i), v_gpar);
+                                                        auto use = vandq_u32(vandq_u32(in_y, par_ok), vcltq_u32(vreinterpretq_u32_s32(ib), v_w1));
+                                                        if (!vmaxvq_u32(use)) continue;
+                                                        const F vi = vsubq_f32(vcvtq_f32_s32(ib), sx);
+                                                        const F da = vfmaq_f32(vfmaq_f32(ayy_y2, axy2_y, vi), v_axx, vmulq_f32(vi, vi));
+                                                        use = vandq_u32(use, vcltq_f32(da, vdupq_n_f32(9.f)));
+                                                        if (!vmaxvq_u32(use)) continue;
+                                                        alignas(16) uint32_t um[4]; alignas(16) int32_t ia_s[4], ib_s[4];
+                                                        vst1q_u32(um, use); vst1q_s32(ia_s, ia); vst1q_s32(ib_s, ib);
+                                                        alignas(16) float vf[4]{};
+                                                        for (int l = 0; l < 4; ++l) if (um[l]) vf[l] = raw[size_t(ia_s[l]) * W1 + size_t(ib_s[l])];
+                                                        const F val = vld1q_f32(vf);
+                                                        use = vandq_u32(use, vcltq_f32(val, vsat));
+                                                        if (!vmaxvq_u32(use)) continue;
+                                                        const F wt = vbslq_f32(use, vmulq_f32(mw, exp_neg4(vmulq_n_f32(da, 0.5f))), zero);
+                                                        const F wx0 = vmulq_f32(wt, vi), wy0_v = vmulq_f32(wt, vj);
+                                                        sm = vaddq_f32(sm, wt);
+                                                        mx = vfmaq_f32(mx, wt, vi); my = vfmaq_f32(my, wt, vj);
+                                                        xx = vfmaq_f32(xx, wx0, vi); xy = vfmaq_f32(xy, wx0, vj); yy = vfmaq_f32(yy, wy0_v, vj);
+                                                        sv = vfmaq_f32(sv, wt, val); xv = vfmaq_f32(xv, wx0, val); yv = vfmaq_f32(yv, wy0_v, val);
+                                                        mn = vbslq_f32(use, vminq_f32(mn, val), mn); hi_v = vbslq_f32(use, vmaxq_f32(hi_v, val), hi_v);
+                                                    }
+                                                }
+                                            }
+                                            for (int q = 0; q < 4; ++q) {
+                                                const float S0 = sm[q];
+                                                if (S0 > 1e-6f) {
+                                                    const float inv_s0 = 1.f / S0;
+                                                    const float Sx = mx[q], Sy = my[q], T0 = sv[q], Tx = xv[q], Ty = yv[q];
+                                                    const float mx0 = Sx * inv_s0, my0 = Sy * inv_s0, reg = 0.02f * S0;
+                                                    const float F00 = std::max(0.f, xx[q] - Sx * mx0) + reg;
+                                                    const float F01 = xy[q] - Sx * my0;
+                                                    const float F11 = std::max(0.f, yy[q] - Sy * my0) + reg;
+                                                    const float det = std::max(1e-12f, F00 * F11 - F01 * F01);
+                                                    const float bx = (F11 * (Tx - mx0 * T0) - F01 * (Ty - my0 * T0)) / det;
+                                                    const float by = (F00 * (Ty - my0 * T0) - F01 * (Tx - mx0 * T0)) / det;
+                                                    const float q_lev = std::max(0.f, S0 * (F11 * mx0 * mx0 - 2.f * F01 * mx0 * my0 + F00 * my0 * my0) / det);
+                                                    const float lev = (q_lev > 0.5f) ? std::sqrt(0.5f / q_lev) : 1.f;
+                                                    q_upd[q] = clamp_f(T0 * inv_s0 - lev * (bx * mx0 + by * my0), mn[q], hi_v[q]);
+                                                }
+                                            }
+                                        } else
+#endif
                                         for (int dy1 = 0; dy1 < 2; ++dy1) {
                                             const float Y0 = float(2 * rh + dy1);
                                             const float yh = clamp_f(0.5f * Y0 - 0.25f, 0.0f, float(Hh - 1));
