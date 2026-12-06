@@ -212,6 +212,8 @@ enum CtrlId {
     ID_CMB_CPU_CORES,
     ID_CMB_PRIORITY,
     ID_CMB_EXR_PARTS,
+    ID_CMB_TELE_MODE,
+    ID_CMB_AUTO_FRAME,
     ID_CMB_CODEC_CONSTRAINT,
     ID_CMB_SAT_MODEL,
 
@@ -462,7 +464,9 @@ static const wchar_t* const kFieldScaleCodes[3]  = {L"native", L"1x", L"2x"};
 static const wchar_t* const kFieldFormatCodes[7] = {L"auto", L"png", L"tiff", L"jxl", L"exr", L"webp", L"nib"};
 static const wchar_t* const kFieldPrecCodes[7]   = {L"auto", L"u8", L"u16", L"f16", L"f32", L"log16", L"oct32"};
 static const wchar_t* const kFieldCompCodes[2]   = {L"lossless", L"vis-lossless"};
-static const wchar_t* const kRgbScaleCodes[3]  = {L"2x", L"1x", L"both"};
+static const wchar_t* const kRgbScaleCodes[4]  = {L"2x", L"1x", L"both", L"1.5x"};
+static const wchar_t* const kTeleModeCodes[3]  = {L"off", L"1.5x", L"2x"};
+static const wchar_t* const kAutoFrameCodes[3] = {L"off", L"af", L"auto"};
 static const wchar_t* const kFieldModeCodes[kNumFieldModes] = {L"tiff-alpha", L"split", L"rgb", L"motion", L"phase", L"focus"};
 static const wchar_t* const kBackendCodes[3]   = {L"auto", L"gpu", L"cpu"};
 static const wchar_t* const kCpuCoresCodes[5]  = {L"auto", L"perf", L"physical", L"eff", L"all"};
@@ -755,6 +759,7 @@ struct AppState {
     // V3 extra controls
     HWND hCmbMotionProfile = nullptr, hCmbRgb1xTier = nullptr, hCmbExrPrec = nullptr;
     HWND hCmbExrParts = nullptr, hCmbCodecConstraint = nullptr, hCmbSatModel = nullptr;
+    HWND hCmbTeleMode = nullptr, hCmbAutoFrame = nullptr;
     HWND hCmbHighlightMode = nullptr, hCmbM5bMode = nullptr, hCmbStreaming = nullptr, hEdtMemBudget = nullptr;
     HWND hCmbShutterMode = nullptr, hEdtFlowKappa = nullptr, hCmbIntraDeblur = nullptr;
     HWND hCmbDiffusionMode = nullptr, hEdtDiffStrength = nullptr;
@@ -1428,7 +1433,7 @@ static std::wstring selected_rgb_fmt_code() {
 
 static std::wstring selected_rgb_scale_code() {
     int sel = g_app.hSegRgbScale ? seg_pill_get_sel(g_app.hSegRgbScale) : 0;
-    return (sel >= 0 && sel < 3) ? kRgbScaleCodes[sel] : L"2x";
+    return (sel >= 0 && sel < 4) ? kRgbScaleCodes[sel] : L"2x";
 }
 
 template <size_t N>
@@ -4785,7 +4790,10 @@ static void relayout_right_dock_r3_context() {
     if (g_app.hCmbExrPrec) ShowWindow(g_app.hCmbExrPrec, is_exr_fmt ? SW_SHOW : SW_HIDE);
     if (g_app.hCmbExrParts)ShowWindow(g_app.hCmbExrParts,is_exr_fmt ? SW_SHOW : SW_HIDE);
 
-    const int recTop = is_exr_fmt ? S(612) : S(584);
+    const int frameRowY = is_exr_fmt ? S(610) : S(582);
+    if (g_app.hCmbTeleMode)  MoveWindow(g_app.hCmbTeleMode,  curRxDock + S(14),  frameRowY, S(148), S(140), TRUE);
+    if (g_app.hCmbAutoFrame) MoveWindow(g_app.hCmbAutoFrame, curRxDock + S(168), frameRowY, S(154), S(140), TRUE);
+    const int recTop = frameRowY + S(28);
     const int lblTop = recTop + S(26);
     const int lblH   = std::max(S(30), workBot - S(12) - lblTop);
     MoveWindow(g_app.hLblLiveReceipt, curRxDock + S(14), lblTop, S(308), lblH, TRUE);
@@ -7021,13 +7029,23 @@ static std::vector<std::wstring> build_group_job_args_win(
         (g_app.hChkEvalSelf && get_chk(g_app.hChkEvalSelf)) ||
         (g_app.hChkBusExport && get_chk(g_app.hChkBusExport)) ||
         want_ref || want_par;
-    if (want_raw && sc_code != L"2x") {
+    std::wstring tele_code = g_app.hCmbTeleMode ? selected_cmb_code(g_app.hCmbTeleMode, kTeleModeCodes, L"off") : L"off";
+    std::wstring af_code   = g_app.hCmbAutoFrame ? selected_cmb_code(g_app.hCmbAutoFrame, kAutoFrameCodes, L"off") : L"off";
+    if (want_raw && sc_code != L"2x" && tele_code == L"off") {
         job.push_back(L"--raw-scale");
         job.push_back(sc_code);
     }
-    if (eff_rgb || want_canvas_consumer || sc_code != L"2x") {
+    if ((eff_rgb || want_canvas_consumer || sc_code != L"2x") && tele_code == L"off") {
         job.push_back(L"--rgb-scale");
         job.push_back(sc_code);
+    }
+    if (tele_code != L"off") {
+        job.push_back(L"--tele");
+        job.push_back(tele_code);
+    }
+    if (af_code != L"off") {
+        job.push_back(L"--auto-frame");
+        job.push_back(af_code);
     }
     if (rgb_code == L"jxs") add_edt_opt(L"--jxs-bpp", g_app.hEdtJxsBpp);
     if (rgb_code == L"jxl") add_edt_opt(L"--jxl-distance", g_app.hEdtJxlDist);
@@ -7860,8 +7878,24 @@ static void apply_ui_language_win() {
     });
     seg_pill_set_items(g_app.hSegRgbScale, {
         heraw_i18n::tr_w("t1.scale_2x"), heraw_i18n::tr_w("t1.scale_1x"),
-        heraw_i18n::tr_w("t1.scale_both")
+        heraw_i18n::tr_w("t1.scale_both"), heraw_i18n::tr_w("t1.scale_15x")
     });
+    if (g_app.hCmbTeleMode) {
+        int cur = (int)SendMessageW(g_app.hCmbTeleMode, CB_GETCURSEL, 0, 0);
+        SendMessageW(g_app.hCmbTeleMode, CB_RESETCONTENT, 0, 0);
+        for (const char* k : {"t1.tele_off", "t1.tele_15x", "t1.tele_2x"}) {
+            SendMessageW(g_app.hCmbTeleMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
+        }
+        SendMessageW(g_app.hCmbTeleMode, CB_SETCURSEL, (cur >= 0 && cur < 3) ? cur : 0, 0);
+    }
+    if (g_app.hCmbAutoFrame) {
+        int cur = (int)SendMessageW(g_app.hCmbAutoFrame, CB_GETCURSEL, 0, 0);
+        SendMessageW(g_app.hCmbAutoFrame, CB_RESETCONTENT, 0, 0);
+        for (const char* k : {"t1.af_off", "t1.af_point", "t1.af_auto"}) {
+            SendMessageW(g_app.hCmbAutoFrame, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
+        }
+        SendMessageW(g_app.hCmbAutoFrame, CB_SETCURSEL, (cur >= 0 && cur < 3) ? cur : 0, 0);
+    }
     seg_pill_set_items(g_app.hSegT2Anchor, {
         heraw_i18n::tr_w("t2.pose_auto"), heraw_i18n::tr_w("t2.pose_first"),
         heraw_i18n::tr_w("t2.pose_middle"), heraw_i18n::tr_w("t2.pose_follow")
@@ -9273,6 +9307,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 SendMessageW(g_app.hCmbExrParts, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
             }
             SendMessageW(g_app.hCmbExrParts, CB_SETCURSEL, 0, 0);
+            g_app.hCmbTeleMode = mk_cmb(-1, 1200, 610, 148, 140, ID_CMB_TELE_MODE);
+            for (const char* k : {"t1.tele_off", "t1.tele_15x", "t1.tele_2x"}) {
+                SendMessageW(g_app.hCmbTeleMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
+            }
+            SendMessageW(g_app.hCmbTeleMode, CB_SETCURSEL, 0, 0);
+            g_app.hCmbAutoFrame = mk_cmb(-1, 1354, 610, 154, 140, ID_CMB_AUTO_FRAME);
+            for (const char* k : {"t1.af_off", "t1.af_point", "t1.af_auto"}) {
+                SendMessageW(g_app.hCmbAutoFrame, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(heraw_i18n::tr_w(k).c_str()));
+            }
+            SendMessageW(g_app.hCmbAutoFrame, CB_SETCURSEL, 0, 0);
 
             g_app.hLblLiveReceipt = mk_lbl(-1, L"", 1208, 608, 292, 212);
             SendMessageW(g_app.hLblLiveReceipt, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.hFontSmall), TRUE);
@@ -10310,6 +10354,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 case ID_CMB_RGB1X_TIER:
                 case ID_CMB_EXR_PREC:
                 case ID_CMB_EXR_PARTS:
+                case ID_CMB_TELE_MODE:
+                case ID_CMB_AUTO_FRAME:
                 case ID_CMB_CODEC_CONSTRAINT:
                 case ID_CMB_SAT_MODEL:
                 case ID_CMB_HIGHLIGHT_MODE:

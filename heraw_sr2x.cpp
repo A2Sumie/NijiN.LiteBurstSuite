@@ -91,6 +91,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "heraw_motion_surface_ref.hpp"
 #include "heraw_scale_4to3.hpp"
 #include "heraw_tele_roi.hpp"
+#include "heraw_autoframe.hpp"
 #if !defined(__APPLE__)
 #include "heraw_gpu_vulkan.hpp"
 #endif
@@ -6100,6 +6101,9 @@ struct PipelineConfig {
     int tele_mode = 0; // 0=off, 15=1.5x, 20=2.0x
     bool tele_center_set = false;
     float tele_center_xy[2] = {0.5f, 0.5f};
+    // Commit 4: lightweight subject-aware auto-framing (0 B NN weights in core CLI)
+    heraw_autoframe::AutoFrameMode auto_frame_mode = heraw_autoframe::AutoFrameMode::Off;
+    std::string auto_frame_plugin;
     bool crop_pre_applied_roi = false;
     int crop_pre_core_y0_1x = 0;
     int crop_pre_core_x0_1x = 0;
@@ -6446,7 +6450,10 @@ static void print_cli_help(const char* prog) {
         "  --crop-photometry <mode>   Auto-exposure metering domain on --crop-box: full (default) | local\n"
         "  --tele <off|1.5x|2x>       Native-pixel digital teleconverter: ROI crop + 1.5x/2x SR -> exact W1xH1 + DigitalZoomRatio\n"
         "  --tele-center <nx,ny>      Normalized upright ROI center in [0,1]x[0,1] for --tele (default: 0.5,0.5)\n"
+        "  --auto-frame <off|af|auto> Lightweight auto-framing (Tier 1 macOS Vision / Tier 2 plugin / Tier 0 optical+AF; 0 B weights)\n"
+        "  --auto-frame-plugin <path> Optional Tier-2 auto-framing sidecar plugin (.dylib/.dll/.so)\n"
         "  --probe-af <raw>           Print EXIF/MakerNote 2D AF-point & DoF JSON (zero RAW decode) and exit\n"
+        "  --probe-autoframe <raw>    Run zero-RAW preview + AF + subject auto-framing probe JSON and exit\n"
         "  --from-picks [auto|dop|xmp] Harvest bursts anchored at .dop / rated .xmp hero picks\n"
         "  --skip-frames <csv>        1-based frame exclusions after time ordering\n\n"
         "Inspection, Utility & Automation Options:\n"
@@ -19308,6 +19315,7 @@ static int run_cli_impl(int argc, char** argv) {
     apply_preset_defaults(cfg, PipelinePreset::PHOTO);
 
     std::string out_raw_path, out_rgb_path, out_field_path, out_dir_path, custom_libraw_path;
+    std::string probe_autoframe_path;
     std::string dec_jxs_in, dec_jxs_out;
     bool emit_raw_in_dir = false, emit_rgb_in_dir = false, emit_rgb_1x_in_dir = false, emit_field_in_dir = false;
     bool inspect_only = false;
@@ -19650,6 +19658,19 @@ static int run_cli_impl(int argc, char** argv) {
             cfg.tele_center_xy[0] = nx;
             cfg.tele_center_xy[1] = ny;
         }
+        else if (a == "--auto-frame" && i + 1 < cli_args.size()) {
+            const std::string v = next_s();
+            if (v == "off" || v == "none") cfg.auto_frame_mode = heraw_autoframe::AutoFrameMode::Off;
+            else if (v == "af") cfg.auto_frame_mode = heraw_autoframe::AutoFrameMode::Af;
+            else if (v == "auto" || v == "vision" || v == "subject") cfg.auto_frame_mode = heraw_autoframe::AutoFrameMode::Auto;
+            else {
+                log_err("Error: unknown --auto-frame '%s' (expected: off | af | auto)\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--auto-frame-plugin" && i + 1 < cli_args.size()) {
+            cfg.auto_frame_plugin = next_s();
+        }
         else if (a == "--from-picks") {
             cfg.from_picks_mode = "auto";
             if (i + 1 < cli_args.size() && (cli_args[i + 1] == "auto" || cli_args[i + 1] == "dop" || cli_args[i + 1] == "xmp")) {
@@ -19943,6 +19964,9 @@ static int run_cli_impl(int argc, char** argv) {
             }
         }
         else if (a == "--inspect" || a == "--inspect-af") inspect_only = true;
+        else if (a == "--probe-autoframe" && i + 1 < cli_args.size()) {
+            probe_autoframe_path = next_s();
+        }
         else if (a == "--probe-af" && i + 1 < cli_args.size()) {
             const std::string probe_path = next_s();
             const auto ex = heraw_io::extract_source_exif(probe_path);
@@ -20211,6 +20235,51 @@ static int run_cli_impl(int argc, char** argv) {
             }
         }
     }
+    if (!probe_autoframe_path.empty()) {
+        const auto mode_use = (cfg.auto_frame_mode == heraw_autoframe::AutoFrameMode::Off)
+            ? heraw_autoframe::AutoFrameMode::Auto
+            : cfg.auto_frame_mode;
+        const auto ex = heraw_io::extract_source_exif(probe_autoframe_path);
+        const auto afr = heraw_autoframe::run_auto_frame_on_raw(
+            probe_autoframe_path, mode_use, ex.focus_meta.af_2d, ex.focus_meta,
+            cfg.tele_mode, 640, cfg.auto_frame_plugin, ex.orientation);
+        auto json_esc = [](const std::string& s) {
+            std::string o;
+            o.reserve(s.size() + 8);
+            for (unsigned char c : s) {
+                if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back((char)c); }
+                else if (c == '\n') o += "\\n";
+                else if (c == '\r') o += "\\r";
+                else if (c == '\t') o += "\\t";
+                else if (c >= 0x20) o.push_back((char)c);
+            }
+            return o;
+        };
+        std::fprintf(stdout,
+            "{\"path\":\"%s\",\"valid\":%s,\"tier\":%d,\"backend\":\"%s\",\"confidence\":%.4f,"
+            "\"orientation\":%d,\"tele_mode\":%d,"
+            "\"preview\":{\"width\":%d,\"height\":%d,\"source\":\"%s\",\"ms\":%.2f},"
+            "\"detect_ms\":%.2f,"
+            "\"af_2d\":{\"valid\":%s,\"source\":\"%s\",\"upright_x\":%.6f,\"upright_y\":%.6f,\"upright_w\":%.6f,\"upright_h\":%.6f},"
+            "\"subject_box\":{\"valid\":%s,\"x\":%.6f,\"y\":%.6f,\"w\":%.6f,\"h\":%.6f},"
+            "\"crop_box\":{\"valid\":%s,\"x\":%.6f,\"y\":%.6f,\"w\":%.6f,\"h\":%.6f},"
+            "\"tele_center\":{\"x\":%.6f,\"y\":%.6f}}\n",
+            json_esc(probe_autoframe_path).c_str(), afr.valid ? "true" : "false",
+            afr.tier, json_esc(afr.backend).c_str(), afr.confidence,
+            afr.exif_orientation, cfg.tele_mode,
+            afr.preview_w, afr.preview_h, json_esc(afr.preview_source).c_str(), afr.preview_ms,
+            afr.detect_ms,
+            afr.af_2d.valid ? "true" : "false", heraw_focus::af_source_name(afr.af_2d.source),
+            afr.af_upright_x, afr.af_upright_y, afr.af_upright_w, afr.af_upright_h,
+            afr.subject_box.valid ? "true" : "false",
+            afr.subject_box.x, afr.subject_box.y, afr.subject_box.w, afr.subject_box.h,
+            afr.crop_box.valid ? "true" : "false",
+            afr.crop_box.x, afr.crop_box.y, afr.crop_box.w, afr.crop_box.h,
+            afr.tele_center_x, afr.tele_center_y);
+        std::fflush(stdout);
+        return afr.valid ? 0 : 1;
+    }
+
     if (cfg.export_topk && out_dir_path.empty()) {
         log_err("Error: --export-topk requires --out-dir.\n"); return 2;
     }
@@ -20821,7 +20890,8 @@ static int run_cli_impl(int argc, char** argv) {
         PipelineConfig cluster_cfg = cfg;
         std::vector<UnpackedFrame> uframes;
         bool cluster_bad = false;
-        const bool try_roi_first = (cluster_cfg.has_crop_box || cluster_cfg.tele_mode > 0) &&
+        const bool try_roi_first = (cluster_cfg.has_crop_box || cluster_cfg.tele_mode > 0 ||
+            cluster_cfg.auto_frame_mode != heraw_autoframe::AutoFrameMode::Off) &&
             !paths.empty() && cluster_cfg.dataset_dir.empty();
         if (try_roi_first) {
             uframes.resize(paths.size());
@@ -20837,6 +20907,42 @@ static int run_cli_impl(int argc, char** argv) {
                 const int full_h = u0.H, full_w = u0.W;
                 const int disp_h = flip_swaps_axes(u0.flip) ? full_w : full_h;
                 const int disp_w = flip_swaps_axes(u0.flip) ? full_h : full_w;
+                if (cluster_cfg.auto_frame_mode != heraw_autoframe::AutoFrameMode::Off &&
+                    ((cluster_cfg.tele_mode > 0 && !cluster_cfg.tele_center_set) ||
+                     (cluster_cfg.tele_mode == 0 && !cluster_cfg.has_crop_box))) {
+                    const auto af_ex = heraw_io::extract_source_exif(paths[0]);
+                    const int orient_u0 = flip_to_exif_orientation(u0.flip);
+                    const auto afr = heraw_autoframe::run_auto_frame_on_raw(
+                        paths[0], cluster_cfg.auto_frame_mode, af_ex.focus_meta.af_2d, af_ex.focus_meta,
+                        cluster_cfg.tele_mode, 640, cluster_cfg.auto_frame_plugin, orient_u0);
+                    if (afr.valid) {
+                        log_err("[AutoFrame] tier=%d backend=%s af=(%.3f,%.3f) subj=(%.3f,%.3f %.3fx%.3f) -> center=(%.3f,%.3f) (prev=%.1fms det=%.1fms).\n",
+                            afr.tier, afr.backend.c_str(), afr.af_upright_x, afr.af_upright_y,
+                            afr.subject_box.x, afr.subject_box.y, afr.subject_box.w, afr.subject_box.h,
+                            afr.tele_center_x, afr.tele_center_y, afr.preview_ms, afr.detect_ms);
+                        if (cluster_cfg.tele_mode > 0) {
+                            cluster_cfg.tele_center_xy[0] = afr.tele_center_x;
+                            cluster_cfg.tele_center_xy[1] = afr.tele_center_y;
+                            cluster_cfg.tele_center_set = true;
+                        } else if (!cluster_cfg.has_crop_box && afr.crop_box.valid) {
+                            int bx = static_cast<int>(std::lround(afr.crop_box.x * disp_w)) & ~1;
+                            int by = static_cast<int>(std::lround(afr.crop_box.y * disp_h)) & ~1;
+                            int bw = std::max(64, static_cast<int>(std::lround(afr.crop_box.w * disp_w)) & ~1);
+                            int bh = std::max(64, static_cast<int>(std::lround(afr.crop_box.h * disp_h)) & ~1);
+                            bx = std::clamp(bx, 0, std::max(0, disp_w - 64));
+                            by = std::clamp(by, 0, std::max(0, disp_h - 64));
+                            bw = std::min(bw, (disp_w - bx) & ~1);
+                            bh = std::min(bh, (disp_h - by) & ~1);
+                            if (bw >= 64 && bh >= 64) {
+                                cluster_cfg.has_crop_box = true;
+                                cluster_cfg.crop_box_xywh[0] = bx;
+                                cluster_cfg.crop_box_xywh[1] = by;
+                                cluster_cfg.crop_box_xywh[2] = bw;
+                                cluster_cfg.crop_box_xywh[3] = bh;
+                            }
+                        }
+                    }
+                }
                 if (cluster_cfg.tele_mode > 0) {
                     const float cx = cluster_cfg.tele_center_set ? cluster_cfg.tele_center_xy[0] : 0.5f;
                     const float cy = cluster_cfg.tele_center_set ? cluster_cfg.tele_center_xy[1] : 0.5f;

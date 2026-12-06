@@ -36,8 +36,8 @@ LIBRAW_LIB := $(LIBRAW_DIR)/lib/.libs/libraw_r.a
 SVT_HOST_LIB := $(SVT_DIR)/build-mac/libSvtJpegxs.a
 WVDC_HOST_LIB := build/wvdc/libnijinWVDC.a
 LCMS2_MAC_LIB := $(shell [ -f /opt/homebrew/opt/little-cms2/lib/liblcms2.a ] && echo /opt/homebrew/opt/little-cms2/lib/liblcms2.a || echo -llcms2)
-LDFLAGS := $(LCMS2_MAC_LIB) -lz -lm -lpthread -framework Metal -framework Foundation
-HOST_GPU_OBJ := heraw_gpu_metal.o
+LDFLAGS := $(LCMS2_MAC_LIB) -lz -lm -lpthread -framework Metal -framework Foundation -framework Vision -framework CoreGraphics -framework CoreVideo
+HOST_GPU_OBJ := heraw_gpu_metal.o heraw_autoframe_mac.o
 HOST_TARGETS := nijinLBS nijinLBS_observer build/nijinLBS_observer nijinLBS_gui nijinLBS.exe nijinLBS_gui.exe nijinLBS_linux
 endif
 
@@ -65,11 +65,11 @@ LINUX_WVDC_LIB := build/wvdc_linux/libnijinWVDC.a
 LINUX_ZLIB := $(SVT_DIR)/zlib-linux64/libzs.a
 LINUX_LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s -Wl,-z,noexecstack -ldl -lm -lpthread
 
-HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_scale_4to3.hpp heraw_tele_roi.hpp heraw_types.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
+HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_scale_4to3.hpp heraw_tele_roi.hpp heraw_preview_jpeg.hpp heraw_autoframe.hpp heraw_types.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
 	heraw_wvdc_router.hpp heraw_wavelet_noise.hpp heraw_stage4c_subspace.hpp heraw_preview2_modules.hpp \
 	heraw_hq_manifold.hpp heraw_motion_surface_ref.hpp \
 	heraw_gpu_backend.hpp heraw_gpu_vulkan.hpp heraw_gpu_spirv.hpp heraw_cpu_stage45.hpp $(wildcard heraw_suite_*.hpp)
-GUI_HDRS := heraw_fs_utf8.hpp heraw_brand_assets.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_gui_i18n.hpp
+GUI_HDRS := heraw_fs_utf8.hpp heraw_brand_assets.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_gui_i18n.hpp heraw_preview_jpeg.hpp heraw_focus_meta.hpp
 VERSION := $(shell awk '$$2 == "NIJIN_VERSION" { gsub(/"/, "", $$3); print $$3 }' heraw_version.hpp)
 
 all: $(HOST_TARGETS)
@@ -97,6 +97,9 @@ build/wvdc_asan/libnijinWVDC.a: $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_asan
 
 heraw_gpu_metal.o: heraw_gpu_metal.mm heraw_gpu_backend.hpp heraw_types.hpp
 	$(CXX) -std=c++20 -fobjc-arc -O3 -mcpu=apple-m1 $(PMAP_FLAGS) -Wall -Wextra -Werror -c heraw_gpu_metal.mm -o heraw_gpu_metal.o
+
+heraw_autoframe_mac.o: heraw_autoframe_mac.mm heraw_autoframe.hpp heraw_focus_meta.hpp heraw_fs_utf8.hpp
+	$(CXX) -std=c++20 -fobjc-arc -O3 -mcpu=apple-m1 $(PMAP_FLAGS) -Wall -Wextra -Werror -c heraw_autoframe_mac.mm -o heraw_autoframe_mac.o
 
 nijinLBS: heraw_sr2x.cpp $(HOST_GPU_OBJ) $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
 	$(CXX) $(CXXFLAGS) heraw_sr2x.cpp $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS
@@ -138,7 +141,13 @@ $(LINUX_WVDC_LIB): $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_linux/%.o,$(WVDC_
 nijinLBS_linux: heraw_sr2x.cpp $(HDRS) $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) heraw_sr2x.cpp $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
 
-.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-af2d test-scale-4to3 test-tele-roi preview2-module-cli dmg windows-zip linux-tar clean
+.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-af2d test-scale-4to3 test-tele-roi test-autoframe preview2-module-cli dmg windows-zip linux-tar clean
+
+test-autoframe: tests/test_autoframe.cpp tests/mock_autoframe_plugin.c heraw_autoframe.hpp heraw_preview_jpeg.hpp heraw_focus_meta.hpp heraw_exif_io.hpp heraw_fs_utf8.hpp $(if $(filter Linux,$(UNAME_S)),,heraw_autoframe_mac.o)
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -Werror -shared -fPIC tests/mock_autoframe_plugin.c -o build/libtest_autoframe_plugin.$(if $(filter Linux,$(UNAME_S)),so,dylib)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-function $(PMAP_FLAGS) -I. -I$(LIBRAW_DIR) $(CODEC_HOST_INC) tests/test_autoframe.cpp $(if $(filter Linux,$(UNAME_S)),,heraw_autoframe_mac.o) $(CODEC_DIR)/$(if $(filter Linux,$(UNAME_S)),linux64,mac)/lib/libjpeg.a -lz $(if $(filter Linux,$(UNAME_S)),-ldl -lm -lpthread,-lm -lpthread -framework Foundation -framework Vision -framework CoreGraphics -framework CoreVideo) -o build/test_autoframe
+	NIJIN_TEST_PLUGIN_PATH=build/libtest_autoframe_plugin.$(if $(filter Linux,$(UNAME_S)),so,dylib) ./build/test_autoframe
 
 test-tele-roi: tests/test_tele_roi.cpp heraw_tele_roi.hpp
 	@mkdir -p build
@@ -181,11 +190,13 @@ nijinLBS_asan: heraw_sr2x.cpp $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_a
 	$(CXX) -std=gnu++20 -O2 -g -mavx2 -mfma -ffp-contract=fast -DLIBRAW_NODLL $(WVDC_FLAGS) $(CODEC_HOST_INC) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
 		heraw_sr2x.cpp $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
 else
-nijinLBS_asan: heraw_sr2x.cpp heraw_gpu_metal.mm $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
+nijinLBS_asan: heraw_sr2x.cpp heraw_gpu_metal.mm heraw_autoframe_mac.mm $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
 	$(CXX) -std=c++20 -fobjc-arc -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
 		-c heraw_gpu_metal.mm -o heraw_gpu_metal_asan.o
+	$(CXX) -std=c++20 -fobjc-arc -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
+		-c heraw_autoframe_mac.mm -o heraw_autoframe_mac_asan.o
 	$(CXX) -std=c++20 -O2 -g $(WVDC_FLAGS) $(CODEC_HOST_INC) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
-		heraw_sr2x.cpp heraw_gpu_metal_asan.o $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
+		heraw_sr2x.cpp heraw_gpu_metal_asan.o heraw_autoframe_mac_asan.o $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
 endif
 
 dmg: nijinLBS nijinLBS_gui
@@ -199,5 +210,5 @@ linux-tar: nijinLBS_linux
 
 clean:
 	rm -rf build nijinLBS nijinLBS_observer nijinLBS_gui nijinLBS.exe nijinLBS_gui.exe nijinLBS_linux nijinLBS_asan \
-		heraw_gpu_metal.o heraw_gpu_metal_asan.o heraw_sr2x_gui_res.o \
+		heraw_gpu_metal.o heraw_gpu_metal_asan.o heraw_autoframe_mac.o heraw_autoframe_mac_asan.o heraw_sr2x_gui_res.o \
 		NijiN.LiteBurstSuite.app NijiN.LiteBurstScaler.app *.dSYM shaders/*.spv
