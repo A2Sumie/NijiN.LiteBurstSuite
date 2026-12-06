@@ -2837,20 +2837,102 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     [self syncAllUiState];
 }
 
+- (NSArray<NSString*>*)buildQuickFastPreviewArgsForGroup:(BurstGroupModel*)grp outDir:(NSString*)outDir {
+    NSMutableArray<NSString*>* a = [NSMutableArray array];
+    if (self.customLibRawPath.length > 0) {
+        [a addObjectsFromArray:@[@"--libraw", self.customLibRawPath]];
+    }
+    if (self.decoderModeCode.length > 0 && ![self.decoderModeCode isEqualToString:@"auto"]) {
+        [a addObjectsFromArray:@[@"--decoder", self.decoderModeCode]];
+    }
+    if (self.nevFramesSpec.length > 0 && ![self.nevFramesSpec isEqualToString:@"all"]) {
+        [a addObjectsFromArray:@[@"--nev-frames", self.nevFramesSpec]];
+    }
+    [a addObject:@"--no-sort-time"];
+    if (self.chkRecursive && self.chkRecursive.state == NSControlStateValueOn) [a addObject:@"--recursive"];
+    [a addObjectsFromArray:@[@"--policy", @"force-all", @"--single-group", @"--engine", @"fast-preview"]];
+
+    // Clamp astro -> photo so one-shot Fast Preview never falls back on --preset astro
+    NSInteger pIdx = self.segPreset ? self.segPreset.selectedSegment : 0;
+    if (pIdx < 0 || pIdx > 3 || pIdx == 1) pIdx = 0;
+    [a addObjectsFromArray:@[@"--preset", [NSString stringWithUTF8String:kPresets[pIdx].code]]];
+
+    NSMutableArray<NSString*>* skips = [NSMutableArray array];
+    for (FrameDiagItem* f in grp.frames) {
+        if (!f.enabled) [skips addObject:[NSString stringWithFormat:@"%d", f.idx1Based]];
+    }
+    if (skips.count > 0) {
+        [a addObjectsFromArray:@[@"--skip-frames", [skips componentsJoinedByString:@","]]];
+    }
+    if (self.edtThreads && self.edtThreads.integerValue > 0) {
+        [a addObjectsFromArray:@[@"--threads", self.edtThreads.stringValue]];
+    }
+    [a addObjectsFromArray:@[@"--no-tool-exif", (self.chkNoToolExif && self.chkNoToolExif.state == NSControlStateValueOn) ? @"on" : @"off"]];
+
+    // Honor user's RGB format unless EXR/JXS (which fast-preview rejects to standard)
+    NSString* rgbCode = [self selectedRgbFormatCode];
+    if ([rgbCode isEqualToString:@"exr"] || [rgbCode hasPrefix:@"jxs"]) {
+        rgbCode = @"tiff-deflate";
+    }
+    [a addObjectsFromArray:@[@"--rgb-format", rgbCode]];
+    if ([rgbCode isEqualToString:@"jxl"] && self.edtJxlDist && self.edtJxlDist.stringValue.length > 0) {
+        [a addObjectsFromArray:@[@"--jxl-distance", self.edtJxlDist.stringValue]];
+    } else if ([rgbCode isEqualToString:@"jp2"] && self.edtJp2Rate && self.edtJp2Rate.stringValue.length > 0) {
+        [a addObjectsFromArray:@[@"--jp2-rate", self.edtJp2Rate.stringValue]];
+    } else if ([rgbCode isEqualToString:@"jpg"] && self.edtJpgQual && self.edtJpgQual.stringValue.length > 0) {
+        [a addObjectsFromArray:@[@"--jpg-quality", self.edtJpgQual.stringValue]];
+    }
+    [a addObjectsFromArray:@[@"--color-space", (self.segColorSpace && self.segColorSpace.selectedSegment == 1) ? @"adobergb" : @"srgb"]];
+
+    // Clamp dual ("both") -> 1x so bayer1x runs directly; omit --emit-raw / --tele / --auto-frame / fields
+    NSString* scCode = [self selectedRgbScaleCode];
+    if ([scCode isEqualToString:@"both"]) scCode = @"1x";
+    [a addObjectsFromArray:@[@"--rgb-scale", scCode]];
+    [a addObjectsFromArray:@[@"--out-dir", outDir, @"--progress-json"]];
+    [a addObject:[scCode isEqualToString:@"1x"] ? @"--emit-rgb-1x" : @"--emit-rgb"];
+
+    [a addObjectsFromArray:grp.filePaths];
+    return a;
+}
+
 - (void)onQuickFastPreview:(id)sender {
     (void)sender;
-    if (self.popEngineMode) {
-        selectCodeInPop(self.popEngineMode, engineModeCodes(), @"fast-preview");
+    if (self.currentTask) return;
+    if (self.groupingDirty || self.planTask) {
+        self.lblStageStatus.stringValue = heraw_i18n::tr_ns("st.regroup_first");
+        return;
     }
-    [self syncAllUiState];
-    [self saveUiPrefs];
-    BOOL hasChecked = NO;
+    NSMutableArray<BurstGroupModel*>* targetGroups = [NSMutableArray array];
     for (BurstGroupModel* g in self.burstGroups) {
-        if (g.checked) { hasChecked = YES; break; }
+        if (g.checked && g.filePaths.count > 0) [targetGroups addObject:g];
     }
-    if (hasChecked && !self.currentTask && !self.planTask && !self.groupingDirty) {
-        [self onRunOrStop:nil];
+    if (targetGroups.count == 0) {
+        BurstGroupModel* sel = [self selectedBurstGroup] ?: self.burstGroups.firstObject;
+        if (sel && sel.filePaths.count > 0) [targetGroups addObject:sel];
     }
+    if (targetGroups.count == 0) {
+        NSAlert* a = [[NSAlert alloc] init];
+        a.messageText = (self.burstGroups.count == 0)
+            ? heraw_i18n::tr_ns("st.alert_no_input")
+            : heraw_i18n::tr_ns("st.alert_no_checked");
+        [a runModal];
+        return;
+    }
+    NSString* cliPath = [self resolveActiveCliOrPrompt];
+    if (!cliPath) return;
+    NSString* outDir = [self effectiveOutputDirectory];
+    if (self.edtOutDir.stringValue.length == 0) self.edtOutDir.stringValue = outDir;
+
+    NSMutableArray<NSArray<NSString*>*>* jobs = [NSMutableArray array];
+    for (BurstGroupModel* g in targetGroups) {
+        [jobs addObject:[self buildQuickFastPreviewArgsForGroup:g outDir:outDir]];
+    }
+    self.queuedArguments = jobs;
+    self.userStoppedJob = NO;
+    self.progView.progress = 0.0;
+    [self.progView setNeedsDisplay:YES];
+    self.lblPct.stringValue = @"0%";
+    [self runQueuedGroups:targetGroups atIndex:0 succeeded:0 skipped:0 cliPath:cliPath outDir:outDir];
 }
 
 - (void)onOpenFramingSheet:(id)sender {
@@ -11647,7 +11729,50 @@ static NSArray<NSString*>* olpfModeCodes(void) {
                      [s15Opt(@"--rgb-scale") isEqualToString:@"1.5x"] &&
                      [s15Opt(@"--raw-scale") isEqualToString:@"1.5x"] &&
                      [s15Opt(@"--raw-format") isEqualToString:@"dng-linear"];
-        v3Ok = v3Ok && rawLocked && teleLocked && s15Ok;
+        // Verify one-shot buildQuickFastPreviewArgsForGroup NEVER mutates Engine/RAW/Tele prefs and emits valid fast-preview RGB-only argv
+        selectCodeInPop(self.popEngineMode, engineModeCodes(), @"hq");
+        selectCodeInPop(self.popTeleMode, teleModeCodes(), @"1.5x");
+        selectCodeInPop(self.popAutoFrame, autoFrameModeCodes(), @"auto");
+        selectCodeInPop(self.popRgbFmt, rgbFormatCodes(), @"exr");
+        self.segPreset.selectedSegment = 1; // astro -> must clamp to photo
+        self.segRgbScale.selectedSegment = 2; // both -> must clamp to 1x + --emit-rgb-1x
+        self.chkEmitRaw.state = NSControlStateValueOn;
+        self.chkEmitField.state = NSControlStateValueOn;
+        NSArray<NSString*>* qfpComplex = [self buildQuickFastPreviewArgsForGroup:sample outDir:@"/fp_out"];
+        auto qfpOpt = [&](NSArray<NSString*>* arr, NSString* key) -> NSString* {
+            NSUInteger idx = [arr indexOfObject:key];
+            return idx != NSNotFound && idx + 1 < arr.count ? arr[idx + 1] : @"";
+        };
+        BOOL qfpComplexOk =
+            [qfpOpt(qfpComplex, @"--engine") isEqualToString:@"fast-preview"] &&
+            [qfpOpt(qfpComplex, @"--preset") isEqualToString:@"photo"] &&
+            [qfpOpt(qfpComplex, @"--rgb-format") isEqualToString:@"tiff-deflate"] &&
+            [qfpOpt(qfpComplex, @"--rgb-scale") isEqualToString:@"1x"] &&
+            [qfpComplex containsObject:@"--emit-rgb-1x"] &&
+            ![qfpComplex containsObject:@"--emit-rgb"] &&
+            ![qfpComplex containsObject:@"--emit-raw"] &&
+            ![qfpComplex containsObject:@"--tele"] &&
+            ![qfpComplex containsObject:@"--auto-frame"] &&
+            ![qfpComplex containsObject:@"--emit-field"] &&
+            // Persistent UI controls untouched!
+            [selectedCodeInPop(self.popEngineMode, engineModeCodes(), @"") isEqualToString:@"hq"] &&
+            (self.chkEmitRaw.state == NSControlStateValueOn) &&
+            [selectedCodeInPop(self.popTeleMode, teleModeCodes(), @"") isEqualToString:@"1.5x"];
+        // Default 1.5x JPG quick fast preview -> emits --engine fast-preview --rgb-scale 1.5x --rgb-format jpg --emit-rgb
+        selectCodeInPop(self.popRgbFmt, rgbFormatCodes(), @"jpg");
+        self.segPreset.selectedSegment = 0; // photo
+        self.segRgbScale.selectedSegment = 3; // 1.5x
+        NSArray<NSString*>* qfp15 = [self buildQuickFastPreviewArgsForGroup:sample outDir:@"/fp_out"];
+        BOOL qfp15Ok =
+            [qfpOpt(qfp15, @"--engine") isEqualToString:@"fast-preview"] &&
+            [qfpOpt(qfp15, @"--rgb-scale") isEqualToString:@"1.5x"] &&
+            [qfpOpt(qfp15, @"--rgb-format") isEqualToString:@"jpg"] &&
+            [qfp15 containsObject:@"--emit-rgb"] &&
+            ![qfp15 containsObject:@"--emit-rgb-1x"] &&
+            ![qfp15 containsObject:@"--emit-raw"];
+        self.chkEmitField.state = NSControlStateValueOff;
+        selectCodeInPop(self.popRgbFmt, rgbFormatCodes(), @"tiff-deflate");
+        v3Ok = v3Ok && rawLocked && teleLocked && s15Ok && qfpComplexOk && qfp15Ok;
         // Restore defaults for subsequent tests
         selectCodeInPop(self.popEngineMode, engineModeCodes(), @"auto");
         selectCodeInPop(self.popTeleMode, teleModeCodes(), @"off");
