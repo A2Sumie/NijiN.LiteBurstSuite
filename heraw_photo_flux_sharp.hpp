@@ -1668,10 +1668,31 @@ struct RsSampleRows{
         using D=float64x2_t;
         D step[9][kStepBins]{};D col[6][kColBins];
         for(int fc=0;fc<6;++fc)for(int b=0;b<kColBins;++b)col[fc][b]=D{cv.w[fc/3][b][fc%3],cv.z[fc/3][b][fc%3]};
-        for(int y=sy;y<ey;++y){const uint32_t* p=row.data()+size_t(y)*pitch;
-            unsigned i=p[sx>>6],end=p[((ex-1)>>6)+1];
-            while(i<end&&cells[i].x<sx)++i;while(i<end&&cells[end-1].x>=ex)--end;
+        // Exact conservative row/col bounds for the rotated box |t|<11.5, |d|<=8.125 (1x-px)
+        const float an_x=std::fabs(pr.nx),an_y=std::fabs(pr.ny);
+        const int dy_lim=int(std::ceil(4.f*(8.5f*an_y+11.75f*an_x+0.25f)));
+        const int y_lo=std::max(sy,oy-dy_lim),y_hi=std::min(ey,oy+dy_lim+1);
+        const float dx_min_all=float(sx-ox)*0.25f,dx_max_all=float(ex-1-ox)*0.25f;
+        for(int y=y_lo;y<y_hi;++y){
             const float dy=float(y-oy)*.25f,dyx=dy*pr.nx,dyz=dy*pr.ny;
+            float dxl=dx_min_all,dxh=dx_max_all;
+            if(an_y>1e-4f){
+                float a=(dyx-11.75f)/pr.ny,b=(dyx+11.75f)/pr.ny;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyx)>11.8f)continue;
+            if(an_x>1e-4f){
+                float a=(-8.5f-dyz)/pr.nx,b=(8.5f-dyz)/pr.nx;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyz)>8.55f)continue;
+            if(dxl>dxh)continue;
+            const int rsx=std::max(sx,ox+int(std::floor(4.f*dxl))-1);
+            const int rex=std::min(ex,ox+int(std::ceil(4.f*dxh))+2);
+            if(rsx>=rex)continue;
+            const uint32_t* p=row.data()+size_t(y)*pitch;
+            unsigned i=p[rsx>>6],end=p[((rex-1)>>6)+1];
+            while(i<end&&cells[i].x<rsx)++i;while(i<end&&cells[end-1].x>=rex)--end;
             for(;i+4<=end;i+=4){
                 alignas(16) uint32_t words[16];std::memcpy(words,cells.data()+i,sizeof(words));const auto v=vld4q_u32(words);
                 const auto x=vreinterpretq_f32_u32(v.val[0]);const auto fc=v.val[1];
@@ -1744,9 +1765,28 @@ struct NsBayerHist {
         A accum[3][kStepBins][3]{},colour[3][kColBins][2]{};
         for(int c=0;c<3;++c)for(int j=0;j<kColBins;++j)for(int f=0;f<2;++f)colour[c][j][f]=A{col.w[f][j][c],col.z[f][j][c]};
         const int y0=(syq+3)/4,ye=(eyq+3)/4,x0=(sxq+3)/4,xe=(exq+3)/4;
-        for(int y=y0;y<ye;++y){
-            const float dy=float(y-pr.y),dyx=dy*pr.nx,dyy=dy*pr.ny;const Cell* row=obs.data()+size_t(y)*W;
-            const int* par=phase+(y&1)*2;int x=x0;
+        const float an_x=std::fabs(pr.nx),an_y=std::fabs(pr.ny);
+        const int dy_lim=int(std::ceil(8.5f*an_y+11.75f*an_x+0.5f));
+        const int ry0=std::max(y0,pr.y-dy_lim),rye=std::min(ye,pr.y+dy_lim+1);
+        for(int y=ry0;y<rye;++y){
+            const float dy=float(y-pr.y),dyx=dy*pr.nx,dyy=dy*pr.ny;
+            float dxl=float(x0-pr.x),dxh=float(xe-1-pr.x);
+            if(an_y>1e-4f){
+                float a=(dyx-11.75f)/pr.ny,b=(dyx+11.75f)/pr.ny;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyx)>11.8f)continue;
+            if(an_x>1e-4f){
+                float a=(-8.5f-dyy)/pr.nx,b=(8.5f-dyy)/pr.nx;
+                if(a>b)std::swap(a,b);
+                dxl=std::max(dxl,a);dxh=std::min(dxh,b);
+            }else if(std::fabs(dyy)>8.55f)continue;
+            if(dxl>dxh)continue;
+            const int rx0=std::max(x0,pr.x+int(std::floor(dxl))-1);
+            const int rxe=std::min(xe,pr.x+int(std::ceil(dxh))+2);
+            if(rx0>=rxe)continue;
+            const Cell* row=obs.data()+size_t(y)*W;
+            const int* par=phase+(y&1)*2;int x=rx0;
             auto add=[&](const Cell& v,int c,int s,double ws,int b,double wc){
                 const auto a=vcvt_f64_f32(float32x2_t{v.w0,v.z0}),d=vcvt_f64_f32(float32x2_t{v.w1,v.z1});
                 if(unsigned(s)<kStepBins){
@@ -1755,7 +1795,7 @@ struct NsBayerHist {
                 }
                 if(unsigned(b)<kColBins){auto* z=colour[c][b];z[0]=vfmaq_n_f64(z[0],a,wc);z[1]=vfmaq_n_f64(z[1],d,wc);}
             };
-            for(;x+4<=xe;x+=4){
+            for(;x+4<=rxe;x+=4){
                 const float32x4_t dx=vcvtq_f32_s32(int32x4_t{x-pr.x,x+1-pr.x,x+2-pr.x,x+3-pr.x});
                 const auto t=vfmsq_n_f32(vdupq_n_f32(dyx),dx,pr.ny),d=vfmaq_n_f32(vdupq_n_f32(dyy),dx,pr.nx);
                 auto s=vcvtnq_s32_f32((d+6.f)*4.f),b=vcvtnq_s32_f32((d+8.f)*4.f);s=vbslq_s32(vabsq_f32(t)<10.5f,s,vdupq_n_s32(-1));b=vbslq_s32(vabsq_f32(t)<11.5f,b,vdupq_n_s32(-1));
@@ -1768,7 +1808,7 @@ struct NsBayerHist {
                 add(row[x+2],par[x&1],s[2],double(ws[2]),b[2],cw1[0]);
                 add(row[x+3],par[(x+1)&1],s[3],double(ws[3]),b[3],cw1[1]);
             }
-            for(;x<xe;++x){const float dx=float(x-pr.x),t=-dx*pr.ny+dy*pr.nx,d=dx*pr.nx+dy*pr.ny;
+            for(;x<rxe;++x){const float dx=float(x-pr.x),t=-dx*pr.ny+dy*pr.nx,d=dx*pr.nx+dy*pr.ny;
                 int s=std::abs(t)<10.5f?int(std::rint((d+6.f)*4.f)):-1,b=std::abs(t)<11.5f?int(std::rint((d+8.f)*4.f)):-1;
                 add(row[x],par[x&1],s,double(float(cos2_half_pi_d(double(float(kPi/21.)*t)))),b,cos2_half_pi_d(double(t)*(kPi/23.)));}
         }
@@ -3637,9 +3677,10 @@ inline RestoreStats restore_band(
 
     std::atomic<size_t> next_tile{0};
     std::vector<RestoreStats> worker_stats(static_cast<size_t>(eff_nt));
+    std::vector<detail::TileWorkspace> worker_ws(static_cast<size_t>(eff_nt));
 
     auto run_worker = [&](int wid) {
-        detail::TileWorkspace ws;
+        auto& ws = worker_ws[size_t(wid)];
         RestoreStats loc_st{};
         std::vector<float> tile_in, tile_out;
 
@@ -3725,9 +3766,12 @@ inline RestoreStats restore_band(
                 for (int r = r_beg; r < r_end; ++r) {
                     const uint8_t* rcfa = cfa6x6[(r + by6) % 6];
                     const float* __restrict rrow = rframe + size_t(r) * size_t(W1);
+                    int xphase = c_beg % 6;
                     for (int c = c_beg; c < c_end; ++c) {
+                        const uint8_t ch = rcfa[xphase];
+                        if (++xphase == 6) xphase = 0;
                         const float v = rrow[c];
-                        if (!std::isfinite(v) || v <= -0.08f || v >= fe.sat) continue;
+                        if (!std::isfinite(v) || v <= -0.08f || v >= fe.sat || ch > 2u) continue;
 
                         float yb = float(r), xb = float(c);
                         if (fe.idx > 0) {
@@ -3746,8 +3790,6 @@ inline RestoreStats restore_band(
                             if (w <= 0.0f) continue;
                         }
 
-                        const uint8_t ch = rcfa[c % 6];
-                        if (ch > 2u) continue;
                         float ry = yb, rx = xb;
                         if (ch != 1u && (has_lca || has_ois_f)) {
                             const int b_idx = (ch == 2u) ? 1 : 0;

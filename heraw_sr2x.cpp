@@ -11821,19 +11821,30 @@ static int execute_sr_group(
 
                 float s_xx = s_xx_c, s_xy = s_xy_c, s_yy = s_yy_c;
                 if (N >= 2 && !temporal_primary) {
+                    const int bayer_g_par = (cfa6x6[0][0] == 1) ? 0 : 1;
                     float g_mn = 1e30f, g_mx = -1e30f;
                     int g_cnt = 0;
                     const int y0_a = std::max(0, 2 * rh - 1), y1_a = std::min(H1 - 1, 2 * rh + 2);
                     const int x0_a = std::max(0, 2 * ch - 1), x1_a = std::min(W1 - 1, 2 * ch + 2);
                     for (int yy = y0_a; yy <= y1_a; ++yy) {
-                        const uint8_t* rcfa = cfa6x6[yy % 6];
                         const float* frow0 = frames_lin[0].data() + (size_t)yy * W1;
-                        for (int xx = x0_a; xx <= x1_a; ++xx) {
-                            if (rcfa[xx % 6] == 1) {
+                        if (!is_xtrans) {
+                            int xx = x0_a + ((((yy ^ x0_a) & 1) != bayer_g_par) ? 1 : 0);
+                            for (; xx <= x1_a; xx += 2) {
                                 const float gv = frow0[xx];
                                 g_mn = std::min(g_mn, gv);
                                 g_mx = std::max(g_mx, gv);
                                 ++g_cnt;
+                            }
+                        } else {
+                            const uint8_t* rcfa = cfa6x6[yy % 6];
+                            for (int xx = x0_a; xx <= x1_a; ++xx) {
+                                if (rcfa[xx % 6] == 1) {
+                                    const float gv = frow0[xx];
+                                    g_mn = std::min(g_mn, gv);
+                                    g_mx = std::max(g_mx, gv);
+                                    ++g_cnt;
+                                }
                             }
                         }
                     }
@@ -11883,7 +11894,7 @@ static int execute_sr_group(
                                                 F vi=vcvtq_f32_s32(rx+k)-sx,d2=vfmaq_f32(vj*vj,vi,vi);auto use=good&vcleq_f32(d2,vdupq_n_f32(1.35f));
                                                 F wt{},val{};for(int l=0;l<4;l++)if(use[l]){
                                                     const int ia=ry[l]+j,ib=rx[l]+k;
-                                                    if(unsigned(ia)>=unsigned(H1)||unsigned(ib)>=unsigned(W1)||cfa6x6[ia%6][ib%6]!=1){use[l]=0;continue;}
+                                                    if(unsigned(ia)>=unsigned(H1)||unsigned(ib)>=unsigned(W1)||(((ia^ib)&1)!=bayer_g_par)){use[l]=0;continue;}
                                                     const float v=raw[size_t(ia)*W1+ib];if(v>=sat){use[l]=0;continue;}
                                                     val[l]=v;wt[l]=mw[l]*std::exp(-4.5f*d2[l]);
                                                 }
@@ -12038,20 +12049,37 @@ static int execute_sr_group(
                                                     const int c_hi = std::min(W1 - 1, int(std::floor(sx)) + 3);
                                                     const float* f_ptr = frames_lin[n].data();
                                                     for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                                        const uint8_t* rcfa = cfa6x6[rr % 6];
                                                         const float* f_row = f_ptr + (size_t)rr * W1;
-                                                        for (int cc = c_lo; cc <= c_hi; ++cc) {
-                                                            if (rcfa[cc % 6] != 1) continue;
-                                                            const float v = f_row[cc];
-                                                            if (v >= 0.94f * sat_n) continue;
-                                                            const float yv = float(rr) - sy, xv = float(cc) - sx;
-                                                            const float da = axx_p * xv * xv + 2.0f * axy_p * xv * yv + ayy_p * yv * yv;
-                                                            if (da >= 9.0f) continue;
-                                                            const float w = mw * std::exp(-0.5f * da);
-                                                            S0 += w; Sx += w * xv; Sy += w * yv;
-                                                            Sxx += w * xv * xv; Sxy += w * xv * yv; Syy += w * yv * yv;
-                                                            T0 += w * v; Tx += w * xv * v; Ty += w * yv * v;
-                                                            vmin = std::min(vmin, v); vmax = std::max(vmax, v);
+                                                        const float yv = float(rr) - sy;
+                                                        if (!is_xtrans) {
+                                                            int cc = c_lo + ((((rr ^ c_lo) & 1) != bayer_g_par) ? 1 : 0);
+                                                            for (; cc <= c_hi; cc += 2) {
+                                                                const float v = f_row[cc];
+                                                                if (v >= 0.94f * sat_n) continue;
+                                                                const float xv = float(cc) - sx;
+                                                                const float da = axx_p * xv * xv + 2.0f * axy_p * xv * yv + ayy_p * yv * yv;
+                                                                if (da >= 9.0f) continue;
+                                                                const float w = mw * std::exp(-0.5f * da);
+                                                                S0 += w; Sx += w * xv; Sy += w * yv;
+                                                                Sxx += w * xv * xv; Sxy += w * xv * yv; Syy += w * yv * yv;
+                                                                T0 += w * v; Tx += w * xv * v; Ty += w * yv * v;
+                                                                vmin = std::min(vmin, v); vmax = std::max(vmax, v);
+                                                            }
+                                                        } else {
+                                                            const uint8_t* rcfa = cfa6x6[rr % 6];
+                                                            for (int cc = c_lo; cc <= c_hi; ++cc) {
+                                                                if (rcfa[cc % 6] != 1) continue;
+                                                                const float v = f_row[cc];
+                                                                if (v >= 0.94f * sat_n) continue;
+                                                                const float xv = float(cc) - sx;
+                                                                const float da = axx_p * xv * xv + 2.0f * axy_p * xv * yv + ayy_p * yv * yv;
+                                                                if (da >= 9.0f) continue;
+                                                                const float w = mw * std::exp(-0.5f * da);
+                                                                S0 += w; Sx += w * xv; Sy += w * yv;
+                                                                Sxx += w * xv * xv; Sxy += w * xv * yv; Syy += w * yv * yv;
+                                                                T0 += w * v; Tx += w * xv * v; Ty += w * yv * v;
+                                                                vmin = std::min(vmin, v); vmax = std::max(vmax, v);
+                                                            }
                                                         }
                                                     }
                                                 }
