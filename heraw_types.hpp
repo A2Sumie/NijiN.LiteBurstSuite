@@ -3054,7 +3054,57 @@ inline size_t apply_bayer_1x_flow_router(
                     RowGeom geom[B];
                     for(int n=1;n<N;++n){
                         const float* cp=frames[n].data();
-                        for(int t=0;t<len;++t){const int qc=off+t;
+                        int pt=0;
+#if defined(__aarch64__)
+                        for(;pt+4<=len;pt+=4){
+                            const size_t first=size_t(qr)*qw+off+pt;
+                            int ix[4],iy[4];double pxs[4],pys[4],xms[4],yms[4],ml[4],wts[4],ivals[4],jvals[4];
+                            double uxs[4],uys[4];bool pass[4],ordered=true;int active=0;
+                            for(int l=0;l<4;l++){
+                                int qc=off+pt+l;float xx=float(2*(qc+ox)+phx),dy,dx,mw;sample_flow_1x(n,yy,xx,dy,dx,mw);
+                                if(!std::isfinite(dy)||!std::isfinite(dx)||!std::isfinite(mw)){ordered=false;break;}
+                                xms[l]=double(xx+dx);yms[l]=double(yy+dy);wts[l]=mw;size_t i=first+l;
+                                pxs[l]=(xms[l]-double(phx))*.5-ox;pys[l]=(yms[l]-double(phy))*.5-oy;
+                                ix[l]=int(std::floor(pxs[l]));iy[l]=int(std::floor(pys[l]));
+                                int x0=reflect_101(ix[l],qw),x1=reflect_101(ix[l]+1,qw),y0=reflect_101(iy[l],qh),y1=reflect_101(iy[l]+1,qh);
+                                auto obs=[&](int y,int x){return double(cp[size_t(2*(y+oy)+phy)*W1+2*(x+ox)+phx]);};
+                                double tx=pxs[l]-ix[l],ty=pys[l]-iy[l];
+                                ml[l]=(1.-ty)*((1.-tx)*obs(y0,x0)+tx*obs(y0,x1))+ty*((1.-tx)*obs(y1,x0)+tx*obs(y1,x1));
+                                pass[l]=mw>=.2f&&ml[l]<double(sat_lim);active+=int(pass[l]);
+                                ivals[l]=1./(sn[i]*sn[i]);jvals[l]=1./(st[i]*st[i]);uxs[l]=nx[i];uys[l]=ny[i];
+                                if(!std::isfinite(ml[l]+ivals[l]+jvals[l]+uxs[l]+uys[l])){ordered=false;break;}
+                            }
+                            if(!ordered)break;
+                            if(!active)continue;
+                            using V=float64x2_t;using F=float32x4_t;
+                            V sm[2][9]{},nx2[2],ny2[2],sn2[2],st2[2],wm[2],pxv[4][2],pyv[4][2];int cols[4][4],ys[4][4];
+                            for(int d=0;d<4;d++)for(int l=0;l<4;l++){
+                                cols[d][l]=std::clamp(ix[l]+d-1,0,qw-1);ys[d][l]=std::clamp(iy[l]+d-1,0,qh-1);
+                                pxs[l]=double(2*(cols[d][l]+ox)+phx)-xms[l];pys[l]=double(2*(ys[d][l]+oy)+phy)-yms[l];
+                                if(l&1){pxv[d][l/2]=vld1q_f64(pxs+l-1);pyv[d][l/2]=vld1q_f64(pys+l-1);}
+                            }
+                            for(int j=0;j<2;j++){nx2[j]=vld1q_f64(uxs+2*j);ny2[j]=vld1q_f64(uys+2*j);wm[j]=vld1q_f64(wts+2*j);
+                                sn2[j]=vld1q_f64(ivals+2*j);st2[j]=vld1q_f64(jvals+2*j);}
+                            for(int r=0;r<4;r++)for(int c=0;c<4;c++){
+                                V ev[2];for(int j=0;j<2;j++){const V x=pxv[c][j],y=pyv[r][j];
+                                    const V dn=vfmaq_f64(ny2[j]*y,nx2[j],x),dt=vfmaq_f64(nx2[j]*y,-ny2[j],x);
+                                    ev[j]=vmaxq_f64(vdupq_n_f64(0.),vminq_f64(vdupq_n_f64(40.),.5*vfmaq_f64((dt*dt)*st2[j],dn*dn,sn2[j])));}
+                                const F xf=-vcombine_f32(vcvt_f32_f64(ev[0]),vcvt_f32_f64(ev[1]));
+                                const int32x4_t ki=vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-.5f),xf,1.4426950408889634f));const F kf=vcvtq_f32_s32(ki);
+                                const F z=vfmsq_n_f32(vfmsq_n_f32(xf,kf,.693145751953125f),kf,1.4286067653301870e-6f);
+                                F pp=vdupq_n_f32(.00138888889f);for(float a:{.00833333333f,.0416666667f,.166666667f,.5f,1.f,1.f})pp=vfmaq_f32(vdupq_n_f32(a),pp,z);
+                                pp*=vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(ki+127),23));V ww[2]={wm[0]*vcvt_f64_f32(vget_low_f32(pp)),wm[1]*vcvt_high_f64_f32(pp)};
+                                for(int j=0;j<2;j++){int l=2*j;auto obs=[&](int i){return double(cp[size_t(2*(ys[r][i]+oy)+phy)*W1+2*(cols[c][i]+ox)+phx]);};
+                                    const V val={obs(l),obs(l+1)},x=pxv[c][j],y=pyv[r][j],wt=ww[j],wx=wt*x,wy=wt*y;auto* m=sm[j];
+                                    m[0]+=wt;m[1]=vfmaq_f64(m[1],wt,x);m[2]=vfmaq_f64(m[2],wt,y);m[3]=vfmaq_f64(m[3],wt,val);
+                                    m[4]=vfmaq_f64(m[4],wx,x);m[5]=vfmaq_f64(m[5],wy,y);m[6]=vfmaq_f64(m[6],wx,y);m[7]=vfmaq_f64(m[7],wx,val);m[8]=vfmaq_f64(m[8],wy,val);}
+                            }
+                            for(int l=0;l<4;l++)if(pass[l]){Stats9 v;for(int m=0;m<9;m++)v.s[m]=sm[l/2][m][l&1];int t=pt+l;
+                                all[t]+=v;ls[t]+=wts[l]*ml[l];ms[t]+=wts[l];saved[n*B+t]=v;lin[n*B+t]=wts[l]*ml[l];mass[n*B+t]=wts[l];}
+                        }
+
+#endif
+                        for(int t=pt;t<len;++t){const int qc=off+t;
                             const size_t i=size_t(qr)*qw+qc;const float xx=float(2*(qc+ox)+phx);
                         float dy = 0.0f, dx = 0.0f, mw = 1.0f;
                         sample_flow_1x(n, yy, xx, dy, dx, mw);

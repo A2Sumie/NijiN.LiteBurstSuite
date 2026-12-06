@@ -1548,6 +1548,97 @@ struct PatchFlow {
 };
 
 #if defined(__aarch64__) && defined(HQ_FROZEN_M1_ARITHMETIC)
+inline void sensor_inverse4(const float* py, const float* px, int h, int w,
+                          float sy, float sx0, float ry_out[4], float rx_out[4]) {
+
+    if(sy>=0.f && sx0>=0.f && sy<float(2*h) && sx0<float(2*w)-3.f){
+        const int r=int(sy*.5f),c=int(sx0*.5f);
+        if(r+1<h && c+3<w){
+            const size_t i=size_t(r)*w+c;
+            uint32x4_t bits=vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(py+i)),vreinterpretq_u32_f32(vld1q_f32(px+i)));
+            bits=vorrq_u32(bits,vreinterpretq_u32_f32(vld1q_f32(py+i+w)));
+            bits=vorrq_u32(bits,vreinterpretq_u32_f32(vld1q_f32(px+i+w)));
+            if(vmaxvq_u32(vshlq_n_u32(bits,1))==0u){
+                vst1q_f32(ry_out,vdupq_n_f32(sy));rx_out[0]=sx0;rx_out[1]=sx0+1.f;
+                rx_out[2]=sx0+2.f;rx_out[3]=sx0+3.f;return;
+            }
+        }
+    }
+    const float32x4_t zero_v = vdupq_n_f32(0.0f);
+    const float32x4_t one_v = vdupq_n_f32(1.0f);
+    const float32x4_t two_v = vdupq_n_f32(2.0f);
+    const float32x4_t half_v = vdupq_n_f32(0.5f);
+    const float32x4_t hmax_v = vdupq_n_f32(float(h - 1));
+    const float32x4_t wmax_v = vdupq_n_f32(float(w - 1));
+    const float32x4_t sy_v = vdupq_n_f32(sy);
+    const float sx_init[4] = {sx0, sx0 + 1.0f, sx0 + 2.0f, sx0 + 3.0f};
+    const float32x4_t sx_v = vld1q_f32(sx_init);
+    float32x4_t ry_v = sy_v, rx_v = sx_v;
+    uint32x4_t active = vdupq_n_u32(0xFFFFFFFFu);
+    const uint8x16_t byte_seq = {0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3};
+    for (int k = 0; k < 5; ++k) {
+        const float32x4_t y_v = vminq_f32(hmax_v, vmaxq_f32(zero_v, vmulq_f32(ry_v, half_v)));
+        const float32x4_t x_v = vminq_f32(wmax_v, vmaxq_f32(zero_v, vmulq_f32(rx_v, half_v)));
+        const int32x4_t r_i = vcvtq_s32_f32(y_v);
+        const int32x4_t c_i = vcvtq_s32_f32(x_v);
+        const float32x4_t ty = vsubq_f32(y_v, vcvtq_f32_s32(r_i));
+        const float32x4_t tx = vsubq_f32(x_v, vcvtq_f32_s32(c_i));
+        const float32x4_t oty = vsubq_f32(one_v, ty);
+        const float32x4_t otx = vsubq_f32(one_v, tx);
+        float32x4_t py00, py01, py10, py11, px00, px01, px10, px11;
+        const int r_min = vminvq_s32(r_i), r_max = vmaxvq_s32(r_i);
+        const int c_min = vminvq_s32(c_i), c_max = vmaxvq_s32(c_i);
+        if (r_min == r_max && c_max <= c_min + 2 && c_min >= 0 && c_min + 3 < w) [[likely]] {
+            const int r1 = std::min(r_min + 1, h - 1);
+            const std::size_t off0 = std::size_t(r_min) * w + c_min;
+            const std::size_t off1 = std::size_t(r1) * w + c_min;
+            const uint32x4_t dc4 = vreinterpretq_u32_s32(vshlq_n_s32(vsubq_s32(c_i, vdupq_n_s32(c_min)), 2));
+            const uint8x16_t idx0 = vaddq_u8(vreinterpretq_u8_u32(vmulq_n_u32(dc4, 0x01010101u)), byte_seq);
+            const uint8x16_t idx1 = vaddq_u8(idx0, vdupq_n_u8(4));
+            const uint8x16_t vy0 = vreinterpretq_u8_f32(vld1q_f32(py + off0));
+            const uint8x16_t vy1 = vreinterpretq_u8_f32(vld1q_f32(py + off1));
+            const uint8x16_t vx0 = vreinterpretq_u8_f32(vld1q_f32(px + off0));
+            const uint8x16_t vx1 = vreinterpretq_u8_f32(vld1q_f32(px + off1));
+            py00 = vreinterpretq_f32_u8(vqtbl1q_u8(vy0, idx0));
+            py01 = vreinterpretq_f32_u8(vqtbl1q_u8(vy0, idx1));
+            py10 = vreinterpretq_f32_u8(vqtbl1q_u8(vy1, idx0));
+            py11 = vreinterpretq_f32_u8(vqtbl1q_u8(vy1, idx1));
+            px00 = vreinterpretq_f32_u8(vqtbl1q_u8(vx0, idx0));
+            px01 = vreinterpretq_f32_u8(vqtbl1q_u8(vx0, idx1));
+            px10 = vreinterpretq_f32_u8(vqtbl1q_u8(vx1, idx0));
+            px11 = vreinterpretq_f32_u8(vqtbl1q_u8(vx1, idx1));
+        } else {
+            int rl[4], cl[4];
+            vst1q_s32(rl, r_i); vst1q_s32(cl, c_i);
+            float ay00[4], ay01[4], ay10[4], ay11[4], ax00[4], ax01[4], ax10[4], ax11[4];
+            for (int l = 0; l < 4; ++l) {
+                const int r = rl[l], c = cl[l];
+                const int r1 = std::min(r + 1, h - 1), c1 = std::min(c + 1, w - 1);
+                const std::size_t i00 = std::size_t(r) * w + c, i01 = std::size_t(r) * w + c1;
+                const std::size_t i10 = std::size_t(r1) * w + c, i11 = std::size_t(r1) * w + c1;
+                ay00[l] = py[i00]; ay01[l] = py[i01]; ay10[l] = py[i10]; ay11[l] = py[i11];
+                ax00[l] = px[i00]; ax01[l] = px[i01]; ax10[l] = px[i10]; ax11[l] = px[i11];
+            }
+            py00 = vld1q_f32(ay00); py01 = vld1q_f32(ay01); py10 = vld1q_f32(ay10); py11 = vld1q_f32(ay11);
+            px00 = vld1q_f32(ax00); px01 = vld1q_f32(ax01); px10 = vld1q_f32(ax10); px11 = vld1q_f32(ax11);
+        }
+        const float32x4_t dy = vfmaq_f32(vmulq_f32(ty, vfmaq_f32(vmulq_f32(tx, py11), otx, py10)),
+                                         oty, vfmaq_f32(vmulq_f32(tx, py01), otx, py00));
+        const float32x4_t dx = vfmaq_f32(vmulq_f32(ty, vfmaq_f32(vmulq_f32(tx, px11), otx, px10)),
+                                         oty, vfmaq_f32(vmulq_f32(tx, px01), otx, px00));
+        const float32x4_t ny = vbslq_f32(active, vfmsq_f32(sy_v, two_v, dy), ry_v);
+        const float32x4_t nx = vbslq_f32(active, vfmsq_f32(sx_v, two_v, dx), rx_v);
+        const uint32x4_t moving=vmvnq_u32(vandq_u32(
+            vceqq_u32(vreinterpretq_u32_f32(ny),vreinterpretq_u32_f32(ry_v)),
+            vceqq_u32(vreinterpretq_u32_f32(nx),vreinterpretq_u32_f32(rx_v))));
+        active = vandq_u32(active, moving);
+        ry_v = ny; rx_v = nx;
+        if (vmaxvq_u32(active) == 0) break;
+    }
+    vst1q_f32(ry_out, ry_v);
+    vst1q_f32(rx_out, rx_v);
+
+}
 struct RsSampleRows{
     struct Sample{float x;uint32_t fc;float w,z;};
     static_assert(sizeof(Sample)==16);
@@ -3578,6 +3669,18 @@ inline RestoreStats restore_band(
             float* z_ptrs[3] = {ws.z0.data(), ws.z1.data(), ws.z2.data()};
 
             bool ff_native_splats=true;
+            struct Map4{int f=-1,y=-1,x=-8;float yy[4]{},xx[4]{};} cached4;
+            auto photo_map=[&](int f,int y,int x,float& yy,float& xx){
+                if(y>=0&&y<sub_H1&&x>=0&&(x|3)<W1){
+                    const int start=x&~3;
+                    if(cached4.f!=f||cached4.y!=y||cached4.x!=start){
+                        cached4.f=f;cached4.y=y;cached4.x=start;
+                        detail::sensor_inverse4(flows_fy[f].data(),flows_fx[f].data(),sub_Hh,Wh,float(y),float(start),cached4.yy,cached4.xx);
+                    }
+                    yy=cached4.yy[x&3];xx=cached4.xx[x&3];
+                }else invert_flow_px(f,float(y),float(x),yy,xx);
+            };
+
             // Populate Q=4 same-colour splat bank from raw exposures overlapping [sy, ey) x [sx, ex)
             for (const auto& fe : active_frames) {
                 if(ff_native_input && grid_offset_1x==0.f && !has_lca && std::all_of(fe.ois,fe.ois+4,[](float v){return v==0.f;}) &&
@@ -3591,7 +3694,7 @@ inline RestoreStats restore_band(
                             float wt=fe.rel_w;
                             if(mw){float yy,xx;
                                 if(fe.const_flow){yy=float(y)-fe.min_dy;xx=float(x)-fe.min_dx;}
-                                else invert_flow_px(fe.idx,float(y),float(x),yy,xx);
+                                else photo_map(fe.idx,y,x,yy,xx);
                                 wt*=detail::clamp_v(bilerp_half(mw,.5f*yy,.5f*xx),0.f,1.f);if(wt<=0.f)continue;}
                             const size_t o=(size_t(y-tl.sy)*tw+x-tl.sx)*3+c;m[o]+=wt;z[o]+=wt*v;
                         }
@@ -3632,7 +3735,7 @@ inline RestoreStats restore_band(
                                 yb = float(r) - fe.min_dy;
                                 xb = float(c) - fe.min_dx;
                             } else {
-                                invert_flow_px(fe.idx, float(r), float(c), yb, xb);
+                                photo_map(fe.idx,r,c,yb,xb);
                             }
                             if (yb < -1.0f || yb > float(sub_H1) + 1.0f || xb < -1.0f || xb > float(W1) + 1.0f) continue;
                         }
