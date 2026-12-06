@@ -27,6 +27,7 @@ WVDC_HOST_LIB := build/wvdc/libnijinWVDC.a
 LINUX_ZLIB_NATIVE := $(shell [ -f $(SVT_DIR)/zlib-linux64/libzs.a ] && echo $(SVT_DIR)/zlib-linux64/libzs.a || echo -lz)
 LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s $(LINUX_ZLIB_NATIVE) -ldl -lm -lpthread
 HQ_METAL_OBJS := build/hq_metal/hq_metal_stubs.o
+HQ_METAL_ASAN_OBJS := build/hq_metal_asan/hq_metal_stubs.o
 HOST_GPU_OBJ := $(HQ_METAL_OBJS)
 HOST_TARGETS := nijinLBS nijinLBS_observer build/nijinLBS_observer
 else
@@ -42,6 +43,7 @@ LDFLAGS := $(LCMS2_MAC_LIB) -lz -lm -lpthread -framework Metal -framework Founda
 HQ_METAL_OBJS := build/hq_metal/manifold_score.o build/hq_metal/q4_phase40.o build/hq_metal/rhs_gpu.o \
 	build/hq_metal/qrows.o build/hq_metal/sharp_resident.o build/hq_metal/sharp_native.o \
 	build/hq_metal/blur_device.o build/hq_metal/measured_lattice.o build/hq_metal/peaks_chart.o
+HQ_METAL_ASAN_OBJS := $(patsubst build/hq_metal/%.o,build/hq_metal_asan/%.o,$(HQ_METAL_OBJS))
 HOST_GPU_OBJ := heraw_gpu_metal.o $(HQ_METAL_OBJS)
 HOST_TARGETS := nijinLBS nijinLBS_observer build/nijinLBS_observer nijinLBS_gui nijinLBS.exe nijinLBS_gui.exe nijinLBS_linux
 endif
@@ -143,8 +145,54 @@ build/hq_metal/peaks_chart.o: hq_metal/peaks_chart.mm
 	@mkdir -p build/hq_metal
 	$(CXX) -std=c++20 -O3 -mcpu=apple-m1 -fobjc-arc $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
 
-nijinLBS: heraw_sr2x.cpp $(HOST_GPU_OBJ) $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
-	$(CXX) $(CXXFLAGS) heraw_sr2x.cpp $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS
+ASAN_HQ_FLAGS := -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+
+build/hq_metal_asan/hq_metal_stubs.o: hq_metal/hq_metal_stubs.cpp
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=gnu++20 $(ASAN_HQ_FLAGS) $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
+
+build/hq_metal_asan/manifold_score.o: hq_metal/manifold_score.mm hq_metal/packed.metal.inc hq_metal/score_host.inc hq_metal/poly_host.inc
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wno-deprecated-declarations -Ihq_metal -c $< -o $@
+
+build/hq_metal_asan/q4_phase40.o: hq_metal/q4_phase40.mm $(wildcard hq_metal/phase40/*.inc)
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wno-deprecated-declarations -DPHASE_LEAN -DPHASE_ORDERED_SCORE -Ihq_metal/phase40 -c $< -o $@
+
+build/hq_metal_asan/rhs_gpu.o: hq_metal/rhs_gpu.mm
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
+
+build/hq_metal_asan/qrows.o: hq_metal/qrows.mm hq_metal/qrows.inc
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wno-deprecated-declarations -Ihq_metal -c $< -o $@
+
+build/hq_metal_asan/sharp_resident.o: hq_metal/sharp_resident.mm $(wildcard hq_metal/sharp_resident/*.inc)
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wall -Wextra -Werror -Ihq_metal/sharp_resident -c $< -o $@
+
+build/hq_metal_asan/sharp_native.o: hq_metal/sharp_native.mm
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
+
+build/hq_metal_asan/blur_device.o: hq_metal/blur_device.mm
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
+
+build/hq_metal_asan/measured_lattice.o: hq_metal/measured_lattice.mm
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
+
+build/hq_metal_asan/peaks_chart.o: hq_metal/peaks_chart.mm
+	@mkdir -p build/hq_metal_asan
+	$(CXX) -std=c++20 $(ASAN_HQ_FLAGS) -fobjc-arc $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
+
+build/heraw_sr2x.o: heraw_sr2x.cpp $(HDRS)
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -c heraw_sr2x.cpp -o $@
+
+nijinLBS: build/heraw_sr2x.o $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
+	$(CXX) build/heraw_sr2x.o $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS
 	$(if $(filter Darwin,$(UNAME_S)),strip -x nijinLBS,)
 
 observer: nijinLBS_observer build/nijinLBS_observer
@@ -215,15 +263,15 @@ test-vulkan-lifetime: tests/test_vulkan_lifetime.cpp heraw_gpu_vulkan.hpp heraw_
 asan: nijinLBS_asan
 
 ifeq ($(UNAME_S),Linux)
-nijinLBS_asan: heraw_sr2x.cpp $(HDRS) $(HQ_METAL_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
+nijinLBS_asan: heraw_sr2x.cpp $(HDRS) $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
 	$(CXX) -std=gnu++20 -O2 -g -mavx2 -mfma -ffp-contract=fast $(HQ_DEFINES) -DLIBRAW_NODLL $(WVDC_FLAGS) $(CODEC_HOST_INC) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
-		heraw_sr2x.cpp $(HQ_METAL_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
+		heraw_sr2x.cpp $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
 else
-nijinLBS_asan: heraw_sr2x.cpp heraw_gpu_metal.mm $(HDRS) $(HQ_METAL_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
+nijinLBS_asan: heraw_sr2x.cpp heraw_gpu_metal.mm $(HDRS) $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
 	$(CXX) -std=c++20 -fobjc-arc -O2 -g $(HQ_DEFINES) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
 		-c heraw_gpu_metal.mm -o heraw_gpu_metal_asan.o
 	$(CXX) -std=c++20 -O2 -g $(HQ_DEFINES) $(WVDC_FLAGS) $(CODEC_HOST_INC) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
-		heraw_sr2x.cpp heraw_gpu_metal_asan.o $(HQ_METAL_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
+		heraw_sr2x.cpp heraw_gpu_metal_asan.o $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
 endif
 
 dmg: nijinLBS nijinLBS_gui

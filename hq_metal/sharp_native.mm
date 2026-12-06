@@ -72,8 +72,8 @@ extern "C" bool nat_m5_blurs(const float*const* src,float*const* dst,int count,i
             [e setBuffer:o.b offset:o.pos atIndex:1];[e setBytes:param length:12 atIndex:2];[e setBytes:k length:4*(2*r+1) atIndex:3];
             [e dispatchThreads:MTLSizeMake(3*w,h,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];[e endEncoding];
         }
-        [cb commit];[cb waitUntilCompleted];auto bad=*(uint32_t*)p.flag.contents;
-        if(std::getenv("NS_TRACE"))std::fprintf(stderr,"[NativeM5] r=%d status=%u bad=%u\n",r,unsigned(cb.status),bad);
-        return cb.status==MTLCommandBufferStatusCompleted&&!bad;
+        [cb commit];[cb waitUntilCompleted];
+        if(std::getenv("NS_TRACE"))std::fprintf(stderr,"[NativeM5] r=%d status=%u\n",r,unsigned(cb.status));
+        return cb.status==MTLCommandBufferStatusCompleted;
     }
 }

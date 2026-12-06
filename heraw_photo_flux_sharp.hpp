@@ -1,6 +1,8 @@
 #pragma once
 #include <bit>
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -412,6 +414,7 @@ inline void ff_lattice(FFCompactBank& b,const float* z,double sigma,bool linear,
             };
             for(int x=0;x<3;x++)edge(x);for(int x=W-2;x<W;x++)edge(x);
             int i=9,stop=3*(W-2);
+#if defined(__aarch64__) && defined(__ARM_NEON)
             for(;i+4<=stop;i+=4){
                 float32x4_t zg=vmulq_n_f32(vld1q_f32(zz+i),kg[11]),zt{},mg{},mt{},mu{};
                 if constexpr(mass)mg=vmulq_n_f32(vld1q_f32(mm+i),kg[11]);
@@ -428,6 +431,7 @@ inline void ff_lattice(FFCompactBank& b,const float* z,double sigma,bool linear,
                 if constexpr(mass){vst1q_f32(sc.h_mg.data()+base+i,mg);vst1q_f32(sc.h_mu.data()+base+i,mu);
                                    vst1q_f32(sc.h_mt.data()+base+i,mt);}
             }
+#endif
             for(;i<stop;i++){
                 float zg=kg[11]*zz[i],zt=0,mg=0,mt=0,mu=0;
                 if constexpr(mass)mg=kg[11]*mm[i];
@@ -517,6 +521,7 @@ inline void ff_lattice(FFCompactBank& b,const float* z,double sigma,bool linear,
             };
             for(int x=0;x<3;x++)edge(x);for(int x=W-2;x<W;x++)edge(x);
             int i=9,stop=3*(W-2);
+#if defined(__aarch64__) && defined(__ARM_NEON)
             for(;i+4<=stop;i+=4){
                 float32x4_t zg=vmulq_n_f32(vld1q_f32(zz+i),kg[11]),zt{},mg{},mt{},mu{};
                 if constexpr(mass)mg=vmulq_n_f32(vld1q_f32(mm+i),kg[11]);
@@ -533,6 +538,7 @@ inline void ff_lattice(FFCompactBank& b,const float* z,double sigma,bool linear,
                 if constexpr(mass){vst1q_f32(sc.h_mg.data()+base+i,mg);vst1q_f32(sc.h_mu.data()+base+i,mu);
                                    vst1q_f32(sc.h_mt.data()+base+i,mt);}
             }
+#endif
             for(;i<stop;i++){
                 float zg=kg[11]*zz[i],zt=0,mg=0,mt=0,mu=0;
                 if constexpr(mass)mg=kg[11]*mm[i];
@@ -1659,20 +1665,27 @@ struct RsSampleRows{
             row[size_t(y)*pitch+words]=uint32_t(cells.size());
         }
     }
-    static inline float64x2_t cos2(float64x2_t v){
-        auto s=v*v;
-        auto c=1.-s*(.5-s*(4.1666666666666664e-2-s*(1.3888888888888889e-3-s*(2.4801587301587302e-5-s*(2.7557319223985893e-7-s*2.0876756987868099e-9)))));
-        return c*c;
+    static inline float32x4_t cos2_f32(float32x4_t v) noexcept {
+        const float32x4_t s = vmulq_f32(v, v);
+        float32x4_t c = vdupq_n_f32(2.4801587e-5f);
+        c = vfmsq_f32(vdupq_n_f32(1.3888889e-3f), s, c);
+        c = vfmsq_f32(vdupq_n_f32(4.1666668e-2f), s, c);
+        c = vfmsq_f32(vdupq_n_f32(0.5f), s, c);
+        c = vfmsq_f32(vdupq_n_f32(1.0f), s, c);
+        return vmulq_f32(c, c);
     }
     void histogram(const Proposal& pr,int sy,int ey,int sx,int ex,int oy,int ox,F2Hist& out,M5ColHist& cv)const{
-        using D=float64x2_t;
-        D step[9][kStepBins]{};D col[6][kColBins];
-        for(int fc=0;fc<6;++fc)for(int b=0;b<kColBins;++b)col[fc][b]=D{cv.w[fc/3][b][fc%3],cv.z[fc/3][b][fc%3]};
+        float32x2_t step[9][kStepBins]{};
+        float32x2_t col[6][kColBins];
+        for(int fc=0;fc<6;++fc)for(int b=0;b<kColBins;++b)col[fc][b]=float32x2_t{float(cv.w[fc/3][b][fc%3]),float(cv.z[fc/3][b][fc%3])};
         // Exact conservative row/col bounds for the rotated box |t|<11.5, |d|<=8.125 (1x-px)
         const float an_x=std::fabs(pr.nx),an_y=std::fabs(pr.ny);
         const int dy_lim=int(std::ceil(4.f*(8.5f*an_y+11.75f*an_x+0.25f)));
         const int y_lo=std::max(sy,oy-dy_lim),y_hi=std::min(ey,oy+dy_lim+1);
         const float dx_min_all=float(sx-ox)*0.25f,dx_max_all=float(ex-1-ox)*0.25f;
+        const float32x4_t k_a = vdupq_n_f32(float(kPi / 21.0));
+        const float32x4_t k_b = vdupq_n_f32(float(kPi / 23.0));
+        const float32x4_t ox_v = vdupq_n_f32(float(ox));
         for(int y=y_lo;y<y_hi;++y){
             const float dy=float(y-oy)*.25f,dyx=dy*pr.nx,dyz=dy*pr.ny;
             float dxl=dx_min_all,dxh=dx_max_all;
@@ -1693,42 +1706,65 @@ struct RsSampleRows{
             const uint32_t* p=row.data()+size_t(y)*pitch;
             unsigned i=p[rsx>>6],end=p[((rex-1)>>6)+1];
             while(i<end&&cells[i].x<rsx)++i;while(i<end&&cells[end-1].x>=rex)--end;
+            const float32x4_t dyx_v = vdupq_n_f32(dyx), dyz_v = vdupq_n_f32(dyz);
             for(;i+4<=end;i+=4){
-                alignas(16) uint32_t words[16];std::memcpy(words,cells.data()+i,sizeof(words));const auto v=vld4q_u32(words);
-                const auto x=vreinterpretq_f32_u32(v.val[0]);const auto fc=v.val[1];
-                const auto dx=(x-float(ox))*.25f;
-                const auto t=vfmsq_n_f32(vdupq_n_f32(dyx),dx,pr.ny),d=vfmaq_n_f32(vdupq_n_f32(dyz),dx,pr.nx);
-                const auto ai=vcvtnq_s32_f32((d+6.f)*4.f),bi=vcvtnq_s32_f32((d+8.f)*4.f);
-                const auto av=(vabsq_f32(t)<10.5f)&(vreinterpretq_u32_s32(ai)<unsigned(kStepBins));
-                const auto bv=(vabsq_f32(t)<11.5f)&(vreinterpretq_u32_s32(bi)<unsigned(kColBins))&(fc<6u);
-                if(!vmaxvq_u32(av|bv))continue;
-                const auto u=t*float(kPi/21.);
-                const auto a0=vcvt_f32_f64(cos2(vcvt_f64_f32(vget_low_f32(u))));
-                const auto a1=vcvt_f32_f64(cos2(vcvt_high_f64_f32(u)));
-                const auto wa=vcombine_f32(a0,a1);
-                const auto b0=cos2(vcvt_f64_f32(vget_low_f32(t))*(kPi/23.));
-                const auto b1=cos2(vcvt_high_f64_f32(t)*(kPi/23.));
-                double wb[4];vst1q_f64(wb,b0);vst1q_f64(wb+2,b1);
-                for(int l=0;l<4;++l){
-                    const Sample& z=cells[i+l];auto vs=vcvt_f64_f32(float32x2_t{z.w,z.z});
-                    if(av[l]){auto& a=step[z.fc][ai[l]];a=vfmaq_n_f64(a,vs,double(wa[l]));}
-                    if(bv[l]){auto& b=col[z.fc][bi[l]];b=vfmaq_n_f64(b,vs,wb[l]);}
+                const auto v = vld4q_u32(reinterpret_cast<const uint32_t*>(cells.data()+i));
+                const auto x = vreinterpretq_f32_u32(v.val[0]);
+                const auto fc = v.val[1];
+                const auto wf = vreinterpretq_f32_u32(v.val[2]);
+                const auto zf = vreinterpretq_f32_u32(v.val[3]);
+                const auto dx = vmulq_n_f32(vsubq_f32(x, ox_v), 0.25f);
+                const auto t = vfmsq_n_f32(dyx_v, dx, pr.ny);
+                const auto d = vfmaq_n_f32(dyz_v, dx, pr.nx);
+                const auto ai = vcvtnq_s32_f32(vmulq_n_f32(vaddq_f32(d, vdupq_n_f32(6.f)), 4.f));
+                const auto bi = vcvtnq_s32_f32(vmulq_n_f32(vaddq_f32(d, vdupq_n_f32(8.f)), 4.f));
+                const auto at = vabsq_f32(t);
+                const auto av = vandq_u32(vcltq_f32(at, vdupq_n_f32(10.5f)), vcltq_u32(vreinterpretq_u32_s32(ai), vdupq_n_u32(unsigned(kStepBins))));
+                const auto bv = vandq_u32(vandq_u32(vcltq_f32(at, vdupq_n_f32(11.5f)), vcltq_u32(vreinterpretq_u32_s32(bi), vdupq_n_u32(unsigned(kColBins)))), vcltq_u32(fc, vdupq_n_u32(6u)));
+                if(!vmaxvq_u32(vorrq_u32(av, bv)))continue;
+                alignas(16) uint32_t fc_u[4], av_u[4], bv_u[4];
+                alignas(16) int32_t ai_s[4], bi_s[4];
+                vst1q_u32(fc_u, fc); vst1q_u32(av_u, av); vst1q_u32(bv_u, bv);
+                vst1q_s32(ai_s, ai); vst1q_s32(bi_s, bi);
+                if(vmaxvq_u32(av)){
+                    const auto wa = cos2_f32(vmulq_f32(t, k_a));
+                    const auto ww = vmulq_f32(wa, wf), wz = vmulq_f32(wa, zf);
+                    alignas(16) float ww_a[4], wz_a[4];
+                    vst1q_f32(ww_a, ww); vst1q_f32(wz_a, wz);
+                    for(int l=0;l<4;++l)if(av_u[l]){
+                        step[fc_u[l]][ai_s[l]] = vadd_f32(step[fc_u[l]][ai_s[l]], float32x2_t{ww_a[l], wz_a[l]});
+                    }
+                }
+                if(vmaxvq_u32(bv)){
+                    const auto wb = cos2_f32(vmulq_f32(t, k_b));
+                    const auto ww = vmulq_f32(wb, wf), wz = vmulq_f32(wb, zf);
+                    alignas(16) float ww_b[4], wz_b[4];
+                    vst1q_f32(ww_b, ww); vst1q_f32(wz_b, wz);
+                    for(int l=0;l<4;++l)if(bv_u[l]){
+                        col[fc_u[l]][bi_s[l]] = vadd_f32(col[fc_u[l]][bi_s[l]], float32x2_t{ww_b[l], wz_b[l]});
+                    }
                 }
             }
             for(;i<end;++i){const auto& z=cells[i];float dx=(z.x-float(ox))*.25f;
                 const float t=-dx*pr.ny+dy*pr.nx,d=dx*pr.nx+dy*pr.ny;
                 const int a=int(std::rint((d+6.f)*4.f)),b=int(std::rint((d+8.f)*4.f));
-                const auto vs=vcvt_f64_f32(float32x2_t{z.w,z.z});
-                if(std::abs(t)<10.5f&&unsigned(a)<kStepBins){auto& v=step[z.fc][a];
-                    v=vfmaq_n_f64(v,vs,double(float(cos2_half_pi_d(double(float(kPi/21.)*t)))));}
-                if(z.fc<6&&std::abs(t)<11.5f&&unsigned(b)<kColBins){auto& v=col[z.fc][b];
-                    v=vfmaq_n_f64(v,vs,cos2_half_pi_d(double(t)*(kPi/23.)));}
+                const float32x2_t vs{z.w,z.z};
+                if(std::abs(t)<10.5f&&unsigned(a)<kStepBins){
+                    const float u=float(kPi/21.)*t,s=u*u;
+                    const float c=1.f-s*(.5f-s*(4.1666668e-2f-s*(1.3888889e-3f-s*2.4801587e-5f)));
+                    step[z.fc][a]=vfma_n_f32(step[z.fc][a],vs,c*c);
+                }
+                if(z.fc<6&&std::abs(t)<11.5f&&unsigned(b)<kColBins){
+                    const float u=float(kPi/23.)*t,s=u*u;
+                    const float c=1.f-s*(.5f-s*(4.1666668e-2f-s*(1.3888889e-3f-s*2.4801587e-5f)));
+                    col[z.fc][b]=vfma_n_f32(col[z.fc][b],vs,c*c);
+                }
             }
         }
         for(int fc=0;fc<9;++fc)for(int b=0;b<kStepBins;++b){
-            out.mass[fc/3][fc%3][b]=step[fc][b][0];out.vals[fc/3][fc%3][b]=step[fc][b][1];}
+            out.mass[fc/3][fc%3][b]=double(step[fc][b][0]);out.vals[fc/3][fc%3][b]=double(step[fc][b][1]);}
         for(int fc=0;fc<6;++fc)for(int b=0;b<kColBins;++b){
-            cv.w[fc/3][b][fc%3]=col[fc][b][0];cv.z[fc/3][b][fc%3]=col[fc][b][1];}
+            cv.w[fc/3][b][fc%3]=double(col[fc][b][0]);cv.z[fc/3][b][fc%3]=double(col[fc][b][1]);}
     }
 };
 #endif
@@ -2107,10 +2143,81 @@ inline void run_step1_sharp_physical(
                 const double inv_amp = 1.0 / amp;
                 const double low = bv.low;
                 const float prob_f = float(prob);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                auto exp_neg4 = [](float32x4_t x) noexcept -> float32x4_t {
+                    const float32x4_t xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(80.f));
+                    const float32x4_t xf = vnegq_f32(xc);
+                    const int32x4_t ki = vcvtq_s32_f32(vfmaq_n_f32(vdupq_n_f32(-0.5f), xf, 1.4426950408889634f));
+                    const float32x4_t kf = vcvtq_f32_s32(ki);
+                    const float32x4_t r = vfmsq_n_f32(vfmsq_n_f32(xf, kf, 0.693145751953125f), kf, 1.4286067653301870e-6f);
+                    float32x4_t p = vdupq_n_f32(0.00138888889f);
+                    p = vfmaq_f32(vdupq_n_f32(0.00833333333f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(0.0416666667f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(0.166666667f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+                    const float32x4_t sc = vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(ki, vdupq_n_s32(127))), 23));
+                    return vmulq_f32(p, sc);
+                };
+                auto ncdf4 = [&](float32x4_t u) noexcept -> float32x4_t {
+                    const float32x4_t x = vmulq_n_f32(vabsq_f32(u), 0.7071067811865475f);
+                    const float32x4_t t = vdivq_f32(vdupq_n_f32(1.f), vfmaq_n_f32(vdupq_n_f32(1.f), x, 0.3275911f));
+                    float32x4_t poly = vdupq_n_f32(1.061405429f);
+                    poly = vfmaq_f32(vdupq_n_f32(-1.453152027f), poly, t);
+                    poly = vfmaq_f32(vdupq_n_f32(1.421413741f), poly, t);
+                    poly = vfmaq_f32(vdupq_n_f32(-0.284496736f), poly, t);
+                    poly = vfmaq_f32(vdupq_n_f32(0.254829592f), poly, t);
+                    const float32x4_t half_erfc = vmulq_n_f32(vmulq_f32(vmulq_f32(poly, t), exp_neg4(vmulq_f32(x, x))), 0.5f);
+                    return vbslq_f32(vcgeq_f32(u, vdupq_n_f32(0.f)), vsubq_f32(vdupq_n_f32(1.f), half_erfc), half_erfc);
+                };
+                const float32x4_t v_prob = vdupq_n_f32(prob_f);
+                const float32x4_t v_ctr = vdupq_n_f32(float(centre));
+                const float32x4_t v_ibw = vdupq_n_f32(float(1.0 / bw));
+                const float32x4_t v_itw = vdupq_n_f32(float(1.0 / target_w));
+                const float32x4_t v_rat = vdupq_n_f32(float(ratio));
+                const float32x4_t v_cap = vdupq_n_f32(float(cap));
+                const float32x4_t v_amp = vdupq_n_f32(float(amp));
+                const float32x4_t v_iamp = vdupq_n_f32(float(inv_amp));
+                const float32x4_t v_low = vdupq_n_f32(float(low));
+                const float32x4_t v_zero = vdupq_n_f32(0.f);
+                const float32x4_t v_eps = vdupq_n_f32(1e-8f);
+#endif
 
                 for (int ry = 0; ry < ph; ++ry) {
                     const float* __restrict brow = base + size_t(yso + ry) * size_t(Wo) * 3u;
-                    for (int rx = 0; rx < pw; ++rx) {
+                    int rx = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                    for (; rx + 4 <= pw; rx += 4) {
+                        const size_t p = size_t(ry) * size_t(pw) + size_t(rx);
+                        const float32x4_t pw_v = vmulq_f32(vld1q_f32(field_patch.data() + p), v_prob);
+                        vst1q_f32(pf.flux.data() + psz + p, pw_v);
+                        const uint32x4_t active = vcgtq_f32(pw_v, v_zero);
+                        if (!vmaxvq_u32(active)) continue;
+                        const float32x4_t dv = vsubq_f32(vld1q_f32(do_patch.data() + p), v_ctr);
+                        float32x4_t fb, ft;
+                        if (use_line) {
+                            const float32x4_t ub = vmulq_f32(dv, v_ibw);
+                            const float32x4_t ut = vmulq_f32(dv, v_itw);
+                            fb = exp_neg4(vmulq_n_f32(vmulq_f32(ub, ub), 0.5f));
+                            ft = vmulq_f32(v_rat, exp_neg4(vmulq_n_f32(vmulq_f32(ut, ut), 0.5f)));
+                        } else {
+                            fb = ncdf4(vmulq_f32(dv, v_ibw));
+                            ft = ncdf4(vmulq_f32(dv, v_itw));
+                        }
+                        const float* bp = brow + size_t(xso + rx) * 3u + size_t(c);
+                        const float32x4_t val = {bp[0], bp[3], bp[6], bp[9]};
+                        const float32x4_t inside = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(val, v_low), v_iamp), v_zero), v_cap);
+                        const float32x4_t df = vsubq_f32(ft, fb);
+                        const uint32x4_t pos = vcgeq_f32(df, v_zero);
+                        const float32x4_t num = vbslq_f32(pos, vsubq_f32(v_cap, inside), inside);
+                        const float32x4_t den = vmaxq_f32(v_eps, vbslq_f32(pos, vsubq_f32(v_cap, fb), fb));
+                        const float32x4_t dz = vmulq_f32(vdivq_f32(vmulq_f32(num, df), den), v_amp);
+                        const float32x4_t fl = vbslq_f32(active, vmulq_f32(pw_v, dz), v_zero);
+                        vst1q_f32(pf.flux.data() + p, fl);
+                    }
+#endif
+                    for (; rx < pw; ++rx) {
                         const size_t p = size_t(ry) * size_t(pw) + size_t(rx);
                         const float pw_f = field_patch[p] * prob_f;
                         pf.flux[psz + p] = pw_f;
@@ -2281,6 +2388,7 @@ inline void run_step1_sharp_physical(
 extern "C" void* rs_m5_open(int,int,int,int,const float*const[3],const float*const[3],const float*,const float*,const float*,const float*,const float**);
 extern "C" bool rs_m5_dirs(void*,const float*,const float*,const float*,const float**);
 extern "C" void rs_m5_close(void*);
+extern "C" bool rs_m5_step2_fused(int,int,int,const float*const[3],const float*const[3],const float*,const float*,const float*,const float*,float,float,int,const float*,int,const float*,const float*,float*);
 extern "C" bool nat_m5_blurs(const float*const*,float*const*,int,int,int,int,const float*);
 inline bool nat_m5_gauss(const float*const* src,float*const* dst,int count,int h,int w,double sigma){
     int r=int(4.*sigma+.5);if(w<2*r+4||r>13)return false;
@@ -2306,24 +2414,45 @@ inline void run_step2_joint_residual(
 ) {
     const size_t no = size_t(Ho) * size_t(Wo);
     const size_t no3 = no * 3u;
-    s2.dview0.resize(no3); s2.dview1.resize(no3);
-    s2.dir0.resize(no3);   s2.dir1.resize(no3);
-    s2.prod.resize(no3);   s2.diff2.resize(no3);   s2.prod2.resize(no3);
-    s2.sign_s.resize(no3); s2.noise_s.resize(no3); s2.prod2_s.resize(no3);
-    s2.node.resize(no3);   s2.inc.resize(no3);
-    s2.node_avg.resize(no3); s2.ninc_avg.resize(no3);
-
     const double s_rep = 3.2 * double(scale);
     const double s_ac = 2.6 * double(scale);
     const double indep_side = 3.2 / std::max(0.75, 1.6 * sigma);
     const double inv_indep_area = 1.0 / (indep_side * indep_side);
+
+    auto ensure_s2 = [&]() {
+        if (s2.dview0.size() == no3) return;
+        s2.dview0.resize(no3); s2.dview1.resize(no3);
+        s2.dir0.resize(no3);   s2.dir1.resize(no3);
+        s2.prod.resize(no3);   s2.diff2.resize(no3);   s2.prod2.resize(no3);
+        s2.sign_s.resize(no3); s2.noise_s.resize(no3); s2.prod2_s.resize(no3);
+        s2.node.resize(no3);   s2.inc.resize(no3);
+        s2.node_avg.resize(no3); s2.ninc_avg.resize(no3);
+    };
 
     if(scale==1&&!lsc.ff_compact&&size_t(Hq)*Wq>=32768u){
         const int r=int(std::ceil(3.5*sigma*double(kQ))),ks=2*r+1;
         std::vector<float> kg(ks),kt(ks),ku(ks);
         for(int k=-r;k<=r;++k){double pos=double(k)/kQ,gv=std::exp(-.5*(pos/sigma)*(pos/sigma));
             kg[k+r]=float(gv);kt[k+r]=float(gv*pos);ku[k+r]=float(gv*pos*pos);}
-        const float* ms[]={m0,m1,m3},*zs[]={z0,z1,z3};const float* moments=nullptr;
+        const float* ms[]={m0,m1,m3},*zs[]={z0,z1,z3};
+        const int r_rep=int(4.0*s_rep+0.5),r_ac=int(4.0*s_ac+0.5);
+        if(r_rep>=1&&r_rep<=20&&r_ac>=1&&r_ac<=20&&Wo>=2*r_rep+4&&Ho>=2*r_rep+4){
+            auto make_gker=[](int rad,double sig,float* out){
+                double sum=0.;
+                for(int j=-rad;j<=rad;++j){const double v=std::exp(-0.5*(double(j)/sig)*(double(j)/sig));out[rad+j]=float(v);sum+=v;}
+                const float inv=float(1./sum);for(int j=0;j<2*rad+1;++j)out[j]*=inv;
+            };
+            float k_rep[41],k_ac[41];
+            make_gker(r_rep,s_rep,k_rep);
+            make_gker(r_ac,s_ac,k_ac);
+            if(rs_m5_step2_fused(Hq,Wq,r,ms,zs,kg.data(),kt.data(),ku.data(),&dicts().lanczos_s1[0][0],
+                                 float(0.035*sigma*sigma),float(inv_indep_area),
+                                 r_rep,k_rep,r_ac,k_ac,shape_conf,sharp)){
+                return;
+            }
+        }
+        ensure_s2();
+        const float* moments=nullptr;
         struct RsScope{void* p;~RsScope(){if(p)rs_m5_close(p);}};
         RsScope ctx{rs_m5_open(Hq,Wq,4,r,ms,zs,kg.data(),kt.data(),ku.data(),&dicts().lanczos_s1[0][0],&moments)};
         if(ctx.p){
@@ -2404,6 +2533,7 @@ inline void run_step2_joint_residual(
         }
     }
 
+    ensure_s2();
     lattice_hwc3(m0, z0, Hq, Wq, sigma, scale, true, s2.dview0.data(), lsc);
     lattice_hwc3(m1, z1, Hq, Wq, sigma, scale, true, s2.dview1.data(), lsc);
 

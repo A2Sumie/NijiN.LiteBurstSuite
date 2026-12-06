@@ -15,6 +15,7 @@ bool hq40_rhs_gpu(const float*, float*, int, int, int, int, const float*, const 
 void* rs_m5_open(int, int, int, int, const float* const[3], const float* const[3], const float*, const float*, const float*, const float*, const float**) { return nullptr; }
 bool rs_m5_dirs(void*, const float*, const float*, const float*, const float**) { return false; }
 void rs_m5_close(void*) {}
+bool rs_m5_step2_fused(int, int, int, const float* const[3], const float* const[3], const float*, const float*, const float*, const float*, float, float, int, const float*, int, const float*, const float*, float*) { return false; }
 bool nat_m5_blurs(const float* const*, float* const*, int, int, int, int, const float*) { return false; }
 bool resident_band_gauss(const float*, float*, int, int, const float*, int) { return false; }
 }
