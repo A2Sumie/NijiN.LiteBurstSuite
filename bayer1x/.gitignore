@@ -1,0 +1,5 @@
+build/
+.work/
+*.tif
+*.dng
+__pycache__/
