@@ -569,7 +569,7 @@ static void silicon_cleanup_full_gpu_test() {
             }
         }
     }
-    auto raw_cpu = raw_base, raw_gpu_c13 = raw_base, raw_gpu_legacy = raw_base;
+    auto raw_cpu = raw_base, raw_gpu_c13 = raw_base;
     const heraw_core::Noise noise{1e-6f, 2e-5f};
     const auto cpu_st = heraw_core::silicon_residual_cleanup(
         raw_cpu, H, W, &cfa[0][0], fy, fx, mw, noise);
@@ -589,19 +589,12 @@ static void silicon_cleanup_full_gpu_test() {
     const auto gpu_c13_st = heraw_core::silicon_residual_cleanup(
         raw_gpu_c13, H, W, &cfa[0][0], fy, fx, mw, noise, nullptr, exec_gpu);
 
-    SiliconCleanupGpuJob job;
-    job.H = H; job.W = W; job.raw = &raw_gpu_legacy;
-    job.fy = &fy; job.fx = &fx; job.mw = &mw; job.cfa = &cfa[0][0];
-    job.read_variance = noise.read_variance; job.shot = noise.shot; job.quad = noise.quad;
-    job.n_threads = 2;
-    require(run_silicon_cleanup_gpu(job), "run_silicon_cleanup_gpu returned false");
-
     double max_diff = 0.0;
     for (int n = 0; n < N; ++n) max_diff = std::max(max_diff, max_delta(raw_cpu[n], raw_gpu_c13[n]));
-    std::printf("c13_full cpu_after=%.6g (before=%.6g) gpu_c13_after=%.6g legacy_gpu_after=%.6g max=%.6g hot_gpu=%.5f\n",
-                cpu_st.after, cpu_st.before, gpu_c13_st.after, job.out_after, max_diff, raw_gpu_c13[0][40 * W + 40]);
-    require(cpu_st.after < cpu_st.before * 0.25 && gpu_c13_st.after < gpu_c13_st.before * 0.25 &&
-            job.out_after < job.out_before * 0.25, "C13 causal FPN/hot reduction");
+    std::printf("c13_full cpu_after=%.6g (before=%.6g) gpu_c13_after=%.6g max=%.6g hot_gpu=%.5f\n",
+                cpu_st.after, cpu_st.before, gpu_c13_st.after, max_diff, raw_gpu_c13[0][40 * W + 40]);
+    require(cpu_st.after < cpu_st.before * 0.25 && gpu_c13_st.after < gpu_c13_st.before * 0.25,
+            "C13 causal FPN/hot reduction");
     require(max_diff < 5e-5, "C13 full CPU/GPU parity");
 }
 

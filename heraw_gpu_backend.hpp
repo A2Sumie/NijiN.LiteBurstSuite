@@ -347,48 +347,6 @@ static_assert(sizeof(PC_M5aJacobian) <= 128, "Vulkan push constant limit");
 static_assert(sizeof(PC_M5bFft) <= 128, "Vulkan push constant limit");
 static_assert(sizeof(PC_M5bClamp) <= 128, "Vulkan push constant limit");
 
-struct PC_C13Warp {
-    int32_t H1, W1, Hh, Wh;
-    int32_t sy0, sy_cnt, hy0, hy_cnt;
-    int32_t band_y0, band_h, frame_n, has_flow;
-    int32_t has_mw, write_fallback, pad0, pad1;
-    uint32_t cfa0, cfa1, cfa2, pad2;
-};
-
-struct PC_C13Scene {
-    int32_t Wh, band_y0, band_h, N;
-};
-
-struct PC_C13Med4Ph {
-    int32_t H1, W1, is_col, out_stride;
-    int32_t res_off, row4_off, pad0, pad1;
-};
-
-struct PC_C13Hp97 {
-    int32_t sz, is_col, out_off, pad0;
-};
-
-struct PC_C13SensorRes {
-    int32_t H, W, Hh, Wh;
-    int32_t band_y0, band_h, hy0, hy_cnt;
-    int32_t out_off, raw_has_band, has_flow, has_mw;
-    float read_variance, shot;
-    uint32_t cfa0, cfa1, cfa2, pad0;
-};
-
-struct PC_C13HotMap {
-    int32_t H1, W1, N, band_y0;
-    int32_t band_h, wg_x, col_base_off, pad0;
-    float hot_sigma, hot_thr, pad1, pad2;
-};
-
-static_assert(sizeof(PC_C13Warp) <= 128, "Vulkan push constant limit");
-static_assert(sizeof(PC_C13Scene) <= 128, "Vulkan push constant limit");
-static_assert(sizeof(PC_C13Med4Ph) <= 128, "Vulkan push constant limit");
-static_assert(sizeof(PC_C13Hp97) <= 128, "Vulkan push constant limit");
-static_assert(sizeof(PC_C13SensorRes) <= 128, "Vulkan push constant limit");
-static_assert(sizeof(PC_C13HotMap) <= 128, "Vulkan push constant limit");
-
 namespace detail_gpu {
 consteval double cexp(double x) noexcept {
     constexpr double kLn2Hi = 0.693147180369123816490;
@@ -1971,17 +1929,7 @@ inline void build_v3_guides_header(
     const float hl_lim = j.glint_desat ? (j.is_astro ? 0.88f : 0.85f) : 1.0e6f;
     out_is_aeb = (j.frame_gains != nullptr || j.frame_read_vars != nullptr || j.frame_shot_coeffs != nullptr);
 
-    out_is_bayer = !j.is_xtrans;
-    if (out_is_bayer) {
-        for (int r = 0; r < 6 && out_is_bayer; ++r) {
-            for (int c = 0; c < 6; ++c) {
-                if (j.cfa6x6[r][c] != j.cfa6x6[r & 1][c & 1]) {
-                    out_is_bayer = false;
-                    break;
-                }
-            }
-        }
-    }
+    out_is_bayer = !j.is_xtrans && is_periodic_bayer_cfa(j.cfa6x6);
 
     // Header vec4[0..3]: V3JobConsts
     out_vec4[0] = sig0_ref;        out_vec4[1] = gain_ref;       out_vec4[2] = out_sat0;        out_vec4[3] = j.wb_r;
@@ -2371,21 +2319,6 @@ struct M5bDeconvGpuJob {
     std::string out_err;
 };
 bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job);
-
-struct SiliconCleanupGpuJob {
-    int H = 0, W = 0;
-    std::vector<std::vector<float>>* raw = nullptr;
-    const std::vector<std::vector<float>>* fy = nullptr;
-    const std::vector<std::vector<float>>* fx = nullptr;
-    const std::vector<std::vector<float>>* mw = nullptr;
-    const uint8_t* cfa = nullptr;
-    float read_variance = 0.0f, shot = 0.0f, quad = 0.0f;
-    int n_threads = 1;
-    double out_before = 0.0, out_after = 0.0, out_rms_update = 0.0;
-    size_t out_samples = 0, out_changed = 0, out_peak_scratch_bytes = 0;
-    std::string out_err;
-};
-bool run_silicon_cleanup_gpu(SiliconCleanupGpuJob& job);
 
 struct V3OddHuberDiagGpuJob {
     PC_V3OddHuberV2 pc{};

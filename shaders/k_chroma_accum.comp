@@ -118,13 +118,18 @@ void main() {
 
         float d_sum = 0.0, w_sum = 0.0;
         if (pc.is_xtrans == 0) {
-            int qyc = int(floor((yt - float(is_b)) * 0.5));
-            int qxc = int(floor((xt - float(is_b)) * 0.5));
+            uint want_ch = (is_b != 0) ? 2u : 0u;
+            int rb_ry = 0, rb_rx = 0;
+            for (int dy_b = 0; dy_b < 2; ++dy_b)
+                for (int dx_b = 0; dx_b < 2; ++dx_b)
+                    if (cfa_at_c(dy_b, dx_b) == want_ch) { rb_ry = dy_b; rb_rx = dx_b; }
+            int qyc = int(floor((yt - float(rb_ry)) * 0.5));
+            int qxc = int(floor((xt - float(rb_rx)) * 0.5));
             for (int dq_y = 0; dq_y <= 1; ++dq_y) {
-                int rr = clamp(2 * (qyc + dq_y) + is_b, is_b, pc.H1 - 2 + is_b);
+                int rr = clamp(2 * (qyc + dq_y) + rb_ry, rb_ry, pc.H1 - 2 + rb_ry);
                 float dy = float(rr) - yt;
                 for (int dq_x = 0; dq_x <= 1; ++dq_x) {
-                    int cc = clamp(2 * (qxc + dq_x) + is_b, is_b, pc.W1 - 2 + is_b);
+                    int cc = clamp(2 * (qxc + dq_x) + rb_rx, rb_rx, pc.W1 - 2 + rb_rx);
                     float dx = float(cc) - xt;
                     float d2 = axx * dx * dx + 2.0 * axy * dx * dy + ayy * dy * dy;
                     if (d2 > 7.5) continue;

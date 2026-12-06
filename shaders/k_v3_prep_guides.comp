@@ -15,10 +15,9 @@ layout(push_constant) uniform PC {
     uint cfa0, cfa1, cfa2;
 } pc;
 
-uint cfa_at(int r, int c) {
-    int idx = (r % 6) * 6 + (c % 6);
-    uint w = (idx < 16) ? pc.cfa0 : ((idx < 32) ? pc.cfa1 : pc.cfa2);
-    return (w >> uint((idx & 15) * 2)) & 3u;
+uint cfa_bayer_at(int r, int c) {
+    int idx = (r & 1) * 6 + (c & 1);
+    return (pc.cfa0 >> uint(idx * 2)) & 3u;
 }
 
 float sat_taper(float v, float lo, float inv_span) {
@@ -34,7 +33,7 @@ float local_g_anc(int rr, int cc, float fallback_g) {
     int cy[4] = int[4](rm, rp, rr, rr);
     int cx[4] = int[4](cc, cc, cm, cp);
     for (int k = 0; k < 4; ++k) {
-        if (cfa_at(cy[k], cx[k]) == 1u) {
+        if (cfa_bayer_at(cy[k], cx[k]) == 1u) {
             gs += c_anc_1x[cy[k] * pc.W1 + cx[k]];
             gc += 1.0;
         }
@@ -68,11 +67,18 @@ float anc_diff(int yi, int xi, uint tch, float wb, float fallback_g, float v_1px
     float vv_s[16], gg_s[16];
     int d_cnt = 0;
     bool any_hi = false;
-    for (int rr = r0_8; rr <= r1_8; ++rr) {
+    int rb_ry = 0, rb_rx = 0;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            if (cfa_bayer_at(dy, dx) == tch) { rb_ry = dy; rb_rx = dx; }
+        }
+    }
+    int rr_s = r0_8 + (((r0_8 & 1) != rb_ry) ? 1 : 0);
+    int cc_s = c0_8 + (((c0_8 & 1) != rb_rx) ? 1 : 0);
+    for (int rr = rr_s; rr <= r1_8; rr += 2) {
         float dy2 = (float(rr) - yc) * (float(rr) - yc);
         bool in_r6 = (rr >= r0_6 && rr <= r1_6);
-        for (int cc = c0_8; cc <= c1_8; ++cc) {
-            if (cfa_at(rr, cc) != tch) continue;
+        for (int cc = cc_s; cc <= c1_8; cc += 2) {
             float raw_c = c_anc_1x[rr * pc.W1 + cc];
             float g_loc = local_g_anc(rr, cc, fallback_g);
             float v_wb = raw_c * wb;
@@ -144,14 +150,16 @@ void main() {
     int g_cnt = 0;
     int y0_a = max(0, 2 * r - 1), y1_a = min(pc.H1 - 1, 2 * r + 2);
     int x0_a = max(0, 2 * c - 1), x1_a = min(pc.W1 - 1, 2 * c + 2);
+    int g_col0_pg = (cfa_bayer_at(0, 0) == 1u) ? 0 : 1;
+    int g_col1_pg = 1 - g_col0_pg;
     for (int yy = y0_a; yy <= y1_a; ++yy) {
-        for (int xx = x0_a; xx <= x1_a; ++xx) {
-            if (cfa_at(yy, xx) == 1u) {
-                float gv = c_anc_1x[yy * pc.W1 + xx];
-                g_mn = min(g_mn, gv);
-                g_mx = max(g_mx, gv);
-                ++g_cnt;
-            }
+        int par = ((yy & 1) == 0) ? g_col0_pg : g_col1_pg;
+        int xx0 = x0_a + (((x0_a & 1) != par) ? 1 : 0);
+        for (int xx = xx0; xx <= x1_a; xx += 2) {
+            float gv = c_anc_1x[yy * pc.W1 + xx];
+            g_mn = min(g_mn, gv);
+            g_mx = max(g_mx, gv);
+            ++g_cnt;
         }
     }
     float span_g = (g_cnt >= 2) ? (g_mx - g_mn) : 0.0;

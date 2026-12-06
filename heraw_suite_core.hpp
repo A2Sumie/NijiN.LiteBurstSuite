@@ -44,7 +44,6 @@ struct Execution {
     std::function<void(int, const RangeTask&)> parallel;
     int diagnostic_stride = 1; // Forward-error telemetry only; updates use all samples.
     std::function<bool(const float*,Frames&)> sensor_residual;
-    std::function<bool(Frames&, int, int, const uint8_t*, const Frames&, const Frames&, const Frames&, const Noise&, struct StageStats&)> silicon_cleanup;
     std::vector<AdcDomain> row_adc_domains;
     std::vector<AdcDomain> col_adc_domains;
     const std::vector<std::array<int, 2>>* crop_shifts_yx = nullptr;
@@ -1739,10 +1738,6 @@ inline StageStats silicon_residual_cleanup(Frames& raw, int h, int w,
         }
     }
     if (dither < 4.0f) return out;
-    if (!has_crop_shifts && !scene_rgb && w >= 64 && h >= 64 && execution.silicon_cleanup &&
-        execution.silicon_cleanup(raw, h, w, cfa, fy, fx, mw, noise, out)) {
-        return out;
-    }
     const int hh = h / 2, wh = w / 2;
     bool is_bayer = true;
     for (int r = 0; r < 6 && is_bayer; ++r)

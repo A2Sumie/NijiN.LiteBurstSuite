@@ -644,19 +644,25 @@ static void test_other_vulkan_entry_points() {
         }
         require_clean("m5b_deconv");
     }
-    // 4. Silicon cleanup (C13)
+    // 4. X-Trans V3 Stage 4/5 (K_XT_PREP_GUIDES / K_XT_GREEN / K_XT_CHROMA)
     {
-        Stage45Fixture f(64, 64, 5);
-        heraw_gpu::SiliconCleanupGpuJob cj;
-        cj.H = 64; cj.W = 64; cj.raw = &f.frames;
-        cj.fy = &f.fy; cj.fx = &f.fx; cj.mw = &f.mw;
-        cj.cfa = &f.j.cfa6x6[0][0];
-        cj.read_variance = 1e-6f; cj.shot = 2e-5f;
+        static constexpr uint8_t kXTrans[6][6] = {
+            {1, 2, 1, 1, 0, 1},
+            {0, 1, 0, 2, 1, 2},
+            {1, 2, 1, 1, 0, 1},
+            {1, 0, 1, 1, 2, 1},
+            {2, 1, 2, 0, 1, 0},
+            {1, 0, 1, 1, 2, 1}
+        };
+        Stage45Fixture f(64, 64, 4);
+        f.j.math_v3_unified = true;
+        f.j.is_xtrans = true;
+        std::memcpy(f.j.cfa6x6, kXTrans, sizeof(kXTrans));
         mock_vk::st().reset_counters();
-        if (!heraw_gpu::run_silicon_cleanup_gpu(cj)) {
-            throw std::runtime_error("run_silicon_cleanup_gpu failed: " + cj.out_err);
+        if (!heraw_gpu::run_stage45_gpu(f.j)) {
+            throw std::runtime_error("run_stage45_gpu (xtrans) failed: " + f.j.out_err);
         }
-        require_clean("silicon_cleanup");
+        require_clean("xtrans_stage45");
     }
     std::puts("other_vulkan_entry_points=PASS");
 }

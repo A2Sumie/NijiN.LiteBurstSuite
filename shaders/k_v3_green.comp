@@ -19,10 +19,9 @@ layout(push_constant) uniform PC {
     int disable_ha_fallback;
 } pc;
 
-uint cfa_at(int r, int c) {
-    int idx = (r % 6) * 6 + (c % 6);
-    uint w = (idx < 16) ? pc.cfa0 : ((idx < 32) ? pc.cfa1 : pc.cfa2);
-    return (w >> uint((idx & 15) * 2)) & 3u;
+uint cfa_bayer_at(int r, int c) {
+    int idx = (r & 1) * 6 + (c & 1);
+    return (pc.cfa0 >> uint(idx * 2)) & 3u;
 }
 
 float eval_nlt_sq(float s0, float s1, float s2, float iv) {
@@ -141,8 +140,8 @@ void main() {
     float osc_slack_hi = 0.65 * c_loc + 0.35 * rho_hv * max(0.25 * a_pos, c_loc);
     float osc_slack_lo = 0.15 * c_loc;
 
-    int g_col0 = (cfa_at(0, 0) == 1u) ? 0 : 1;
-    int g_col1 = (cfa_at(1, 0) == 1u) ? 0 : 1;
+    int g_col0 = (cfa_bayer_at(0, 0) == 1u) ? 0 : 1;
+    int g_col1 = 1 - g_col0;
     int p_cnt = (eta_only || pc.out_scale == 1) ? 1 : 4;
     float max_ha_blend = (pc.out_scale == 1) ? 0.85 : 1.0;
 
@@ -223,14 +222,9 @@ void main() {
             float g_mn1 = 1e30, g_mn2 = 1e30, g_mx1 = -1e30, g_mx2 = -1e30;
             int g_cnt_s = 0;
             for (int rr = r_lo; rr <= r_hi; ++rr) {
-                int c_s = c_lo, c_st = 1;
-                if (pc.is_bayer != 0) {
-                    int par = ((rr & 1) == 0) ? g_col0 : g_col1;
-                    if ((c_s & 1) != par) ++c_s;
-                    c_st = 2;
-                }
-                for (int cc = c_s; cc <= c_hi; cc += c_st) {
-                    if (pc.is_bayer == 0 && cfa_at(rr, cc) != 1u) continue;
+                int par = ((rr & 1) == 0) ? g_col0 : g_col1;
+                int c_s = c_lo + (((c_lo & 1) != par) ? 1 : 0);
+                for (int cc = c_s; cc <= c_hi; cc += 2) {
                     float gv = frames_all[fbase + rr * pc.W1 + cc];
                     if (gv >= sat_lo_n) continue;
                     if (gv < g_mn1) { g_mn2 = g_mn1; g_mn1 = gv; } else if (gv < g_mn2) { g_mn2 = gv; }
@@ -246,15 +240,9 @@ void main() {
         float thr_eff = thr_n + max((max_mw_n >= 0.55 * fw) ? osc_slack_hi : osc_slack_lo, nyq_slack);
 
         for (int rr = r_lo; rr <= r_hi; ++rr) {
-            int cc_start = c_lo;
-            int cc_step = 1;
-            if (pc.is_bayer != 0) {
-                int par = ((rr & 1) == 0) ? g_col0 : g_col1;
-                if ((cc_start & 1) != par) ++cc_start;
-                cc_step = 2;
-            }
-            for (int cc = cc_start; cc <= c_hi; cc += cc_step) {
-                if (pc.is_bayer == 0 && cfa_at(rr, cc) != 1u) continue;
+            int par = ((rr & 1) == 0) ? g_col0 : g_col1;
+            int cc_start = c_lo + (((c_lo & 1) != par) ? 1 : 0);
+            for (int cc = cc_start; cc <= c_hi; cc += 2) {
                 float v = frames_all[fbase + rr * pc.W1 + cc];
                 float st = (v > sat_lo_n) ? sat_taper(v, sat_lo_n, sat_ispan_n) : 1.0;
                 float rob = 1.0;

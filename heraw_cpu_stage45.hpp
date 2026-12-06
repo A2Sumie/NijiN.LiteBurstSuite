@@ -6,6 +6,7 @@
 #include <numbers>
 
 #include "heraw_cpu_cache.hpp"
+#include "heraw_cfa_contract.hpp"
 
 namespace heraw_cpu {
 
@@ -2206,7 +2207,275 @@ inline void v3_upsample2_bilerp(const float* src, int hs, int ws, float* dst, in
     });
 }
 
+struct HalfAxis { int i0; float f0, f1; };
+
+struct V3Stage4Ctx {
+    heraw_gpu::Stage45GpuJob& j;
+    heraw_cfa::CfaSpec cfa;
+    V3Stage4Ctx(heraw_gpu::Stage45GpuJob& job, const heraw_cfa::CfaSpec& spec) : j(job), cfa(spec) {}
+    uint8_t cfa2x2[2][2] = {};
+    int rb_ry[2] = {-1, -1};
+    int rb_rx[2] = {-1, -1};
+    int H = 0, W = 0, Hh = 0, Wh = 0;
+    int H_out = 0, W_out = 0, out_scale = 1;
+    int nt = 1, s4_xtile = 64, xtile_out = 64;
+    bool h_ge2 = false, is_aeb = false, any_rob = false;
+    float sig0_ref = 0.0f, gain_ref = 0.0f, sat0 = 1.0e6f;
+    float scale_g = 1.0f, scale_c = 0.55f, max_ha_blend = 1.0f;
+    int eta_shift = 2, eta_stride = 4, eta_h = 1, eta_w = 1;
+    size_t wh_stride = 1;
+    int fcy0 = 0, fcy1 = 0, fcx0 = 0, fcx1 = 0;
+    int fy_g0 = 0, fx_g0 = 0;
+    size_t fc_W_out = 0;
+    float* fc_dst = nullptr;
+    int opt_oy_v3 = 0, opt_ox_v3 = 0;
+    float opt_cy = 0.0f, opt_cx = 0.0f, inv_opt_r = 1.0f, hl_lim = 1.0e6f;
+    float g_sat_lo = 1.0e6f, g_sat_ispan = 1.0f;
+    bool emit_gc2s_pilots = false;
+
+    std::vector<float> fw_arr, rv_arr, sh_arr, sat_arr, sat_lo_arr, sat_ispan_arr;
+    std::vector<uint8_t> rob_arr, unit_mw_arr, has_flow_arr;
+    std::vector<std::array<float, 4>> ois_arr;
+    std::vector<float> cov_glrt;
+    std::vector<HalfAxis> hy_axis, hx_axis;
+    std::vector<float> gamma_quad_half;
+    float* green = nullptr;
+    std::vector<float> local_eta_q;
+    std::vector<double> eta_row_sum;
+    std::vector<int64_t> eta_row_cnt;
+    float* red = nullptr;
+    float* blue = nullptr;
+    float* anc_r = nullptr;
+    float* anc_b = nullptr;
+    std::vector<float> span_r_half, span_b_half, beta_r_half, beta_b_half;
+    std::vector<uint32_t> pilA_1x, pilB_1x;
+};
+
+inline float v3_sat_taper_slow(float v, float lo, float inv_span) noexcept {
+    const float t = (v - lo) * inv_span;
+    if (t >= 1.0f) return 1e-4f;
+    return std::max(1e-4f, 0.5f * (1.0f + std::cos(std::numbers::pi_v<float> * t)));
+}
+
+inline void v3_eval_ha_cell_context(
+    const V3Stage4Ctx& ctx, int Y1, int X1,
+    float& out_ha_c, float& out_c_loc, float& out_rho_hv, float out_keys[4]
+) noexcept {
+    const int H = ctx.H, W = ctx.W;
+    const float* g0_ha = ctx.j.g0_ha_1x;
+    auto ha_at = [&](int r, int c) noexcept -> float {
+        return g0_ha[size_t(clamp_i(r, 0, H - 1)) * size_t(W) + size_t(clamp_i(c, 0, W - 1))];
+    };
+    const float g00 = ha_at(Y1, X1);
+    out_ha_c = g00;
+    float mn3 = g00, mx3 = g00;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const float v = ha_at(Y1 + dy, X1 + dx);
+            mn3 = std::min(mn3, v);
+            mx3 = std::max(mx3, v);
+        }
+    }
+    out_c_loc = mx3 - mn3;
+    const float g00_pos = std::max(0.0f, g00);
+    const float min_tv = std::max(0.04f * g00_pos, 8.0f * std::sqrt(std::max(1e-12f, ctx.sig0_ref + ctx.gain_ref * g00_pos)));
+    auto mono5 = [&](float u0, float u1, float u2, float u3, float u4) noexcept -> float {
+        const float tv = std::fabs(u1 - u0) + std::fabs(u2 - u1) + std::fabs(u3 - u2) + std::fabs(u4 - u3);
+        if (tv <= min_tv) return 0.0f;
+        return clamp_f((tv - std::fabs(u4 - u0)) / tv, 0.0f, 1.0f);
+    };
+    const float gm2x = ha_at(Y1, X1 - 2), gm1x = ha_at(Y1, X1 - 1), gp1x = ha_at(Y1, X1 + 1), gp2x = ha_at(Y1, X1 + 2);
+    const float gm2y = ha_at(Y1 - 2, X1), gm1y = ha_at(Y1 - 1, X1), gp1y = ha_at(Y1 + 1, X1), gp2y = ha_at(Y1 + 2, X1);
+    out_rho_hv = std::max(mono5(gm2x, gm1x, g00, gp1x, gp2x), mono5(gm2y, gm1y, g00, gp1y, gp2y));
+    out_keys[0] = g00;
+    if (ctx.out_scale == 2) {
+        const float g01 = gp1x, g10 = gp1y, g11 = ha_at(Y1 + 1, X1 + 1);
+        out_keys[1] = clamp_f((-gm1x + 9.0f * g00 + 9.0f * g01 - gp2x) * 0.0625f, std::min(g00, g01), std::max(g00, g01));
+        out_keys[2] = clamp_f((-gm1y + 9.0f * g00 + 9.0f * g10 - gp2y) * 0.0625f, std::min(g00, g10), std::max(g00, g10));
+        float row_vals[4];
+        for (int kr = -1; kr <= 2; ++kr) {
+            row_vals[kr + 1] = (-ha_at(Y1 + kr, X1 - 1) + 9.0f * ha_at(Y1 + kr, X1) +
+                                 9.0f * ha_at(Y1 + kr, X1 + 1) - ha_at(Y1 + kr, X1 + 2)) * 0.0625f;
+        }
+        const float mn2 = std::min(std::min(g00, g01), std::min(g10, g11));
+        const float mx2 = std::max(std::max(g00, g01), std::max(g10, g11));
+        out_keys[3] = clamp_f((-row_vals[0] + 9.0f * row_vals[1] + 9.0f * row_vals[2] - row_vals[3]) * 0.0625f, mn2, mx2);
+    } else {
+        out_keys[1] = out_keys[2] = out_keys[3] = g00;
+    }
+}
+
+inline float v3_finalize_green_site(
+    const V3Stage4Ctx& ctx,
+    float S0, float S0_cov, float Sx, float Sy, float Sxx, float Sxy, float Syy,
+    float T0, float Tx, float Ty, float Sw2, float vmin, float vmax,
+    bool use_curv, float nx_c, float ny_c, float anis,
+    float Sqx, float Sqy, float Sqq, float Tq,
+    float ha_base, float a_ha_blend, float y1_f, float x1_f,
+    float& out_phi_fisher, float& out_eta_px, float area_norm = 1.0f
+) noexcept {
+    const auto& j = ctx.j;
+    if (S0 > 1e-8f) {
+        const float inv_area = 1.0f / std::max(1.0f, area_norm);
+        const float inv_s0 = 1.0f / S0;
+        const float g_nw = T0 * inv_s0;
+        const float eta_nw = clamp_f(Sw2 * inv_s0 * inv_s0, 1e-4f, 1.0f);
+        const float mx = Sx * inv_s0, my = Sy * inv_s0;
+        const float F00 = std::max(0.0f, Sxx - Sx * mx);
+        const float F01 = Sxy - Sx * my;
+        const float F11 = std::max(0.0f, Syy - Sy * my);
+        const float tr_f = (F00 + F11) * inv_s0;
+        const float df_f = (F00 - F11) * inv_s0;
+        const float s01 = (2.0f * F01) * inv_s0;
+        const float disc = std::sqrt(std::max(0.0f, df_f * df_f + s01 * s01));
+        const float lam_min = std::max(0.0f, 0.5f * (tr_f - disc));
+        const float anis_scale = 1.0f - 0.55f * (use_curv ? anis : 0.0f);
+        out_phi_fisher = clamp_f((lam_min * area_norm) / (0.16f * anis_scale), 0.0f, 1.0f) *
+                         clamp_f((std::max(S0, S0_cov) * area_norm) / (3.0f * anis_scale), 0.0f, 1.0f);
+
+        const float reg = (use_curv ? 0.008f : 0.02f) * S0 * inv_area;
+        const float F00_r = F00 + reg, F11_r = F11 + reg;
+        const float det_r = std::max(1e-12f, F00_r * F11_r - F01 * F01);
+        const float rx_t = Tx - mx * T0, ry_t = Ty - my * T0;
+        const float bx = (F11_r * rx_t - F01 * ry_t) / det_r;
+        const float by = (F00_r * ry_t - F01 * rx_t) / det_r;
+        const float q_lev = std::max(0.0f,
+            S0 * (F11_r * mx * mx - 2.0f * F01 * mx * my + F00_r * my * my) / det_r);
+        const float lev_cap = (q_lev > 0.5f) ? std::sqrt(0.5f / q_lev) : 1.0f;
+        const float alpha_ll = out_phi_fisher * lev_cap;
+        float delta_g = -alpha_ll * (bx * mx + by * my);
+        float extra_var = alpha_ll * alpha_ll * q_lev;
+
+        if (use_curv && S0 * area_norm > 0.85f) {
+            const float inv_area2 = inv_area * inv_area;
+            const float Sq = 0.5f * (nx_c * nx_c * Sxx + 2.0f * nx_c * ny_c * Sxy + ny_c * ny_c * Syy);
+            const float mu_q = Sq * inv_s0;
+            const float cqx = Sqx - mu_q * Sx, cqy = Sqy - mu_q * Sy;
+            const float cqq = std::max(0.0f, Sqq - mu_q * Sq);
+            const float rq = Tq - mu_q * T0;
+            const float gx_q = (F11_r * cqx - F01 * cqy) / det_r;
+            const float gy_q = (F00_r * cqy - F01 * cqx) / det_r;
+            const float Dq = std::max(0.0f, cqq - (gx_q * cqx + gy_q * cqy));
+            const float Dq_r = Dq + 0.003f * S0 * inv_area2;
+            const float rq_orth = rq - (bx * cqx + by * cqy);
+            const float bq = rq_orth / Dq_r;
+            const float q0_orth = -mu_q + gx_q * mx + gy_q * my;
+            const float q_lev_q = std::max(0.0f, S0 * q0_orth * q0_orth / Dq_r);
+            const float lev_cap_q = (q_lev_q > 0.35f) ? std::sqrt(0.35f / q_lev_q) : 1.0f;
+            const float gate_q = clamp_f((anis - 0.25f) * 2.0f, 0.0f, 1.0f) *
+                                 clamp_f(Dq / (0.004f * S0 * inv_area2), 0.0f, 1.0f);
+            const float alpha_q = alpha_ll * gate_q * lev_cap_q;
+            delta_g += alpha_q * bq * q0_orth;
+            extra_var += alpha_q * alpha_q * q_lev_q;
+        }
+        float g_val = clamp_f(g_nw + delta_g, vmin, vmax);
+
+        const float a_ha = (j.is_clean_plate || j.is_virtual_nd || j.disable_ha_fallback)
+            ? 0.0f : clamp_f(a_ha_blend, 0.0f, ctx.max_ha_blend);
+        if (a_ha > 1e-4f) {
+            g_val += a_ha * (ha_base - g_val);
+        }
+        out_eta_px = (1.0f - a_ha) * (1.0f - a_ha) * eta_nw * (1.0f + extra_var)
+                   + a_ha * a_ha * 0.55f;
+        return g_val;
+    }
+    out_phi_fisher = 0.0f;
+    out_eta_px = 1.0f;
+    if (j.is_clean_plate || j.is_virtual_nd) {
+        return j.g0_ha_1x[clamp_i(int(y1_f + 0.5f), 0, ctx.H - 1) * size_t(ctx.W) + clamp_i(int(x1_f + 0.5f), 0, ctx.W - 1)];
+    }
+    return ha_base;
+}
+
+inline float v3_g_bar_cell(const float* g_guide, int Hh, int Wh, int hr, int hc) noexcept {
+    const int rm = std::max(0, hr - 1), rp = std::min(std::max(0, Hh - 1), hr + 1);
+    const int cm = std::max(0, hc - 1), cp = std::min(std::max(0, Wh - 1), hc + 1);
+    const int rs[3] = {rm, hr, rp}, cs[3] = {cm, hc, cp};
+    const float kw[3] = {0.25f, 0.50f, 0.25f};
+    float acc = 0.0f;
+    for (int dy = 0; dy < 3; ++dy) {
+        const float* gr_h = g_guide + size_t(rs[dy]) * std::max(1, Wh);
+        acc += kw[dy] * (kw[0] * gr_h[cs[0]] + kw[1] * gr_h[cs[1]] + kw[2] * gr_h[cs[2]]);
+    }
+    return acc;
+}
+
+inline float v3_sample_green_out(const V3Stage4Ctx& ctx, float gy_o, float gx_o) noexcept {
+    if (gy_o >= 0.0f && gy_o < float(ctx.H_out - 1) && gx_o >= 0.0f && gx_o < float(ctx.W_out - 1)) {
+        const int y0 = int(gy_o), x0 = int(gx_o);
+        const float fy_v = gy_o - float(y0), fx_v = gx_o - float(x0);
+        const float* r0 = ctx.green + size_t(y0) * ctx.W_out + x0;
+        const float* r1 = r0 + ctx.W_out;
+        return (1.0f - fy_v) * ((1.0f - fx_v) * r0[0] + fx_v * r0[1]) +
+               fy_v * ((1.0f - fx_v) * r1[0] + fx_v * r1[1]);
+    }
+    return bilerp_clamped(ctx.green, ctx.H_out, ctx.W_out, gy_o, gx_o);
+}
+
+inline float v3_finalize_chroma_site(
+    const V3Stage4Ctx& ctx,
+    float S0, float Sx, float Sy, float Sxx, float Sxy, float Syy,
+    float T0, float Tx, float Ty,
+    float s0_a, float t0_a, float s0_b, float t0_b,
+    float dmin, float dmax,
+    float area_c_norm, float anc_diff, float g_here, float anchor_raw,
+    float& out_pil_a, float& out_pil_b, bool& out_has_pil
+) noexcept {
+    const auto& j = ctx.j;
+    float diff = anc_diff;
+    if (S0 > 1e-8f) {
+        const float inv_s0 = 1.0f / S0;
+        const float nw_diff = T0 * inv_s0;
+        const float mx = Sx * inv_s0, my = Sy * inv_s0;
+        const float F00 = std::max(0.0f, Sxx - Sx * mx);
+        const float F01 = Sxy - Sx * my;
+        const float F11 = std::max(0.0f, Syy - Sy * my);
+        const float tr_f = (F00 + F11) * inv_s0;
+        const float df_f = (F00 - F11) * inv_s0;
+        const float s01 = (2.0f * F01) * inv_s0;
+        const float disc = std::sqrt(std::max(0.0f, df_f * df_f + s01 * s01));
+        const float lam_min = std::max(0.0f, 0.5f * (tr_f - disc));
+        const float phi_c = clamp_f((lam_min * area_c_norm) / 0.14f, 0.0f, 1.0f) *
+                            clamp_f((S0 * area_c_norm) / 1.5f, 0.0f, 1.0f);
+        const float reg = (0.02f * S0) / area_c_norm;
+        const float F00_r = F00 + reg, F11_r = F11 + reg;
+        const float det_r = std::max(1e-12f, F00_r * F11_r - F01 * F01);
+        const float bx = (F11_r * (Tx - mx * T0) - F01 * (Ty - my * T0)) / det_r;
+        const float by = (F00_r * (Ty - my * T0) - F01 * (Tx - mx * T0)) / det_r;
+        const float q_lev = std::max(0.0f,
+            S0 * (F11_r * mx * mx - 2.0f * F01 * mx * my + F00_r * my * my) / det_r);
+        const float lev_cap = (q_lev > 0.35f) ? std::sqrt(0.35f / q_lev) : 1.0f;
+        const float alpha_ll = phi_c * lev_cap;
+        const float d_ll = clamp_f(nw_diff - alpha_ll * (bx * mx + by * my), dmin, dmax);
+        const float cov_w = clamp_f(S0 / 0.35f, 0.0f, 1.0f);
+        diff = cov_w * d_ll + (1.0f - cov_w) * anc_diff;
+    }
+    float hl_mul = 1.0f;
+    if (j.glint_desat && g_here > 0.82f * ctx.sat0 && diff > 0.0f) {
+        const float tg = clamp_f((g_here - 0.82f * ctx.sat0) / std::max(1e-5f, 0.16f * ctx.sat0), 0.0f, 1.0f);
+        hl_mul *= 1.0f - tg * tg * (3.0f - 2.0f * tg);
+    }
+    const float peak = std::max(g_here, anchor_raw);
+    if (peak > ctx.hl_lim) {
+        const float t = clamp_f((peak - ctx.hl_lim) / 0.14f, 0.0f, 1.0f);
+        hl_mul *= (1.0f - t) * (1.0f - t);
+    }
+    diff *= hl_mul;
+    if (ctx.emit_gc2s_pilots && S0 > 1e-6f && s0_a > 0.05f * S0 && s0_b > 0.05f * S0) {
+        out_pil_a = clamp_f(t0_a / s0_a, dmin, dmax) * hl_mul;
+        out_pil_b = clamp_f(t0_b / s0_b, dmin, dmax) * hl_mul;
+        out_has_pil = true;
+    }
+    return diff;
+}
+
 } // namespace detail_v3
+} // namespace heraw_cpu
+
+#include "heraw_bayer_stage45.hpp"
+#include "heraw_xtrans_stage45.hpp"
+
+namespace heraw_cpu {
 
 inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, RlWorkspace* out_rl_ws = nullptr) {
     if (out_scale != 1 && out_scale != 2) {
@@ -2281,112 +2550,61 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
     const int nt = std::max(1, j.n_threads);
     const int s4_xtile = heraw_cache::host_cache_profile().stage4_x_tile();
     const bool h_ge2 = (Hh >= 2 && Wh >= 2);
+    const auto cfa_spec = heraw_cfa::CfaSpec::from_6x6(j.cfa6x6, j.is_xtrans);
 
-    bool is_bayer = !j.is_xtrans;
-    if (is_bayer) {
-        for (int r = 0; r < 6 && is_bayer; ++r)
-            for (int c = 0; c < 6; ++c)
-                if (j.cfa6x6[r][c] != j.cfa6x6[r & 1][c & 1]) { is_bayer = false; break; }
-    }
-    const uint8_t cfa2x2[2][2] = {{j.cfa6x6[0][0], j.cfa6x6[0][1]}, {j.cfa6x6[1][0], j.cfa6x6[1][1]}};
+    detail_v3::V3Stage4Ctx ctx{j, cfa_spec};
+    ctx.cfa2x2[0][0] = cfa_spec.map[0][0]; ctx.cfa2x2[0][1] = cfa_spec.map[0][1];
+    ctx.cfa2x2[1][0] = cfa_spec.map[1][0]; ctx.cfa2x2[1][1] = cfa_spec.map[1][1];
+    ctx.rb_ry[0] = cfa_spec.bayer_rb_ry[0]; ctx.rb_rx[0] = cfa_spec.bayer_rb_rx[0];
+    ctx.rb_ry[1] = cfa_spec.bayer_rb_ry[1]; ctx.rb_rx[1] = cfa_spec.bayer_rb_rx[1];
+    ctx.H = H; ctx.W = W; ctx.Hh = Hh; ctx.Wh = Wh;
+    ctx.H_out = H_out; ctx.W_out = W_out; ctx.out_scale = out_scale;
+    ctx.nt = nt; ctx.s4_xtile = s4_xtile; ctx.xtile_out = s4_xtile * out_scale;
+    ctx.h_ge2 = h_ge2;
+    ctx.sig0_ref = float(j.pg_sig0_sq);
+    ctx.gain_ref = float(j.pg_gain);
+    ctx.is_aeb = (j.frame_gains != nullptr || j.frame_read_vars != nullptr || j.frame_shot_coeffs != nullptr);
+    ctx.scale_g = (out_scale == 2) ? 1.0f : 0.72f;
+    ctx.scale_c = 0.55f;
+    ctx.max_ha_blend = (out_scale == 1) ? 0.85f : 1.0f;
+    ctx.eta_shift = (out_scale == 2) ? 3 : 2;
+    ctx.eta_stride = 1 << ctx.eta_shift;
+    ctx.eta_h = (H + 3) / 4;
+    ctx.eta_w = (W + 3) / 4;
+    ctx.wh_stride = size_t(std::max(1, Wh));
+    ctx.fcy0 = fcy0; ctx.fcy1 = fcy1; ctx.fcx0 = fcx0; ctx.fcx1 = fcx1;
+    ctx.fy_g0 = fy_g0; ctx.fx_g0 = fx_g0; ctx.fc_W_out = fc_W_out; ctx.fc_dst = fc_dst;
 
-    std::vector<float> fw_arr(j.N), rv_arr(j.N), sh_arr(j.N), sat_arr(j.N), sat_lo_arr(j.N), sat_ispan_arr(j.N);
-    std::vector<uint8_t> rob_arr(j.N), unit_mw_arr(j.N, 1), has_flow_arr(j.N, 0);
-    std::vector<std::array<float, 4>> ois_arr(j.N, {0.0f, 0.0f, 0.0f, 0.0f});
-    const float sig0_ref = float(j.pg_sig0_sq);
-    const float gain_ref = float(j.pg_gain);
-    const bool is_aeb = (j.frame_gains != nullptr || j.frame_read_vars != nullptr || j.frame_shot_coeffs != nullptr);
-    bool any_rob = false;
+    ctx.fw_arr.resize(j.N); ctx.rv_arr.resize(j.N); ctx.sh_arr.resize(j.N);
+    ctx.sat_arr.resize(j.N); ctx.sat_lo_arr.resize(j.N); ctx.sat_ispan_arr.resize(j.N);
+    ctx.rob_arr.resize(j.N); ctx.unit_mw_arr.assign(j.N, 1); ctx.has_flow_arr.assign(j.N, 0);
+    ctx.ois_arr.assign(j.N, {0.0f, 0.0f, 0.0f, 0.0f});
     for (int n = 0; n < j.N; ++n) {
-        fw_arr[n] = heraw_gpu::gpu_frame_weight(j, n);
-        rob_arr[n] = heraw_gpu::gpu_use_robust(j, n) ? 1 : 0;
-        if (rob_arr[n]) any_rob = true;
-        rv_arr[n] = j.frame_read_vars ? j.frame_read_vars[n] : sig0_ref;
-        sh_arr[n] = j.frame_shot_coeffs ? j.frame_shot_coeffs[n] : gain_ref;
-        sat_arr[n] = j.frame_sat_levels ? j.frame_sat_levels[n] : 1.0e6f;
-        sat_lo_arr[n] = is_aeb ? (0.82f * sat_arr[n]) : (0.9998f * sat_arr[n]);
-        const float sat_hi_n = is_aeb ? (0.99f * sat_arr[n]) : (1.0005f * sat_arr[n]);
-        sat_ispan_arr[n] = 1.0f / std::max(1e-6f, sat_hi_n - sat_lo_arr[n]);
+        ctx.fw_arr[n] = heraw_gpu::gpu_frame_weight(j, n);
+        ctx.rob_arr[n] = heraw_gpu::gpu_use_robust(j, n) ? 1 : 0;
+        if (ctx.rob_arr[n]) ctx.any_rob = true;
+        ctx.rv_arr[n] = j.frame_read_vars ? j.frame_read_vars[n] : ctx.sig0_ref;
+        ctx.sh_arr[n] = j.frame_shot_coeffs ? j.frame_shot_coeffs[n] : ctx.gain_ref;
+        ctx.sat_arr[n] = j.frame_sat_levels ? j.frame_sat_levels[n] : 1.0e6f;
+        ctx.sat_lo_arr[n] = ctx.is_aeb ? (0.82f * ctx.sat_arr[n]) : (0.9998f * ctx.sat_arr[n]);
+        const float sat_hi_n = ctx.is_aeb ? (0.99f * ctx.sat_arr[n]) : (1.0005f * ctx.sat_arr[n]);
+        ctx.sat_ispan_arr[n] = 1.0f / std::max(1e-6f, sat_hi_n - ctx.sat_lo_arr[n]);
         if (j.frame_ois_shifts && j.frame_ois_shifts->size() >= size_t(n + 1) * 4) {
-            for (int k = 0; k < 4; ++k) ois_arr[n][k] = (*j.frame_ois_shifts)[size_t(n) * 4 + k];
+            for (int k = 0; k < 4; ++k) ctx.ois_arr[n][k] = (*j.frame_ois_shifts)[size_t(n) * 4 + k];
         }
-        if (!j.is_virtual_nd && n < int(motion.size()) && !motion[n].empty()) {
-            unit_mw_arr[n] = 0;
-        }
-        if (n < int(fy.size()) && n < int(fx.size()) && !fy[n].empty() && !fx[n].empty()) {
-            has_flow_arr[n] = 1;
-        }
+        if (!j.is_virtual_nd && n < int(motion.size()) && !motion[n].empty()) ctx.unit_mw_arr[n] = 0;
+        if (n < int(fy.size()) && n < int(fx.size()) && !fy[n].empty() && !fx[n].empty()) ctx.has_flow_arr[n] = 1;
     }
-    const float sat0 = sat_arr[0];
-    const int g_col_par[2] = {cfa2x2[0][0] == 1 ? 0 : 1, cfa2x2[1][0] == 1 ? 0 : 1};
-    int rb_ry[2] = {-1, -1}, rb_rx[2] = {-1, -1};
-    if (is_bayer) {
-        for (int b = 0; b < 2; ++b) {
-            const uint8_t tch = b ? 2 : 0;
-            int cnt = 0;
-            for (int dy = 0; dy < 2; ++dy) {
-                for (int dx = 0; dx < 2; ++dx) {
-                    if (cfa2x2[dy][dx] == tch) { rb_ry[b] = dy; rb_rx[b] = dx; ++cnt; }
-                }
-            }
-            if (cnt != 1) rb_ry[b] = -1;
-        }
-    }
+    ctx.sat0 = ctx.sat_arr[0];
+    const float sig0_ref = ctx.sig0_ref;
+    const float gain_ref = ctx.gain_ref;
 
-    // Precompute GLRT-shrunk covariance over Hh x Wh: iso + snr2/(1+snr2) * (aniso - iso).
-    std::vector<float> cov_glrt(size_t(std::max(1, Hh)) * std::max(1, Wh) * 3, 0.0f);
-    if (Hh >= 1 && Wh >= 1) {
-        parallel_for_rows(Hh, nt, [&](int r0, int r1, int) {
-            for (int r = r0; r < r1; ++r) {
-                const float* gm = j.g_guide + size_t(clamp_i(r - 1, 0, Hh - 1)) * Wh;
-                const float* g0 = j.g_guide + size_t(r) * Wh;
-                const float* gp = j.g_guide + size_t(clamp_i(r + 1, 0, Hh - 1)) * Wh;
-                const float* cin = j.inv_cov + size_t(r) * Wh * 3;
-                float* cout = cov_glrt.data() + size_t(r) * Wh * 3;
-                for (int c = 0; c < Wh; ++c) {
-                    const float gx = g0[clamp_i(c + 1, 0, Wh - 1)] - g0[clamp_i(c - 1, 0, Wh - 1)];
-                    const float gy = gp[c] - gm[c];
-                    const float grad_sq = 0.25f * (gx * gx + gy * gy);
-                    const float anchor_g = std::max(0.0f, g0[c]);
-                    const float v_1px = sig0_ref + gain_ref * anchor_g;
-                    const float v_loc = std::max(1e-16f, 2.0f * v_1px);
-                    float g_mn = 1e30f, g_mx = -1e30f;
-                    int g_cnt = 0;
-                    const int y0_a = std::max(0, 2 * r - 1), y1_a = std::min(H - 1, 2 * r + 2);
-                    const int x0_a = std::max(0, 2 * c - 1), x1_a = std::min(W - 1, 2 * c + 2);
-                    for (int yy = y0_a; yy <= y1_a; ++yy) {
-                        const uint8_t* rcfa = j.cfa6x6[yy % 6];
-                        const float* arow = j.c_anc_1x + size_t(yy) * W;
-                        for (int xx = x0_a; xx <= x1_a; ++xx) {
-                            if (rcfa[xx % 6] == 1) {
-                                const float gv = arow[xx];
-                                g_mn = std::min(g_mn, gv);
-                                g_mx = std::max(g_mx, gv);
-                                ++g_cnt;
-                            }
-                        }
-                    }
-                    const float span_g = (g_cnt >= 2) ? (g_mx - g_mn) : 0.0f;
-                    const float hf_sq = 0.25f * std::max(0.0f, span_g * span_g - 14.0f * v_1px);
-                    const float snr2 = std::max(grad_sq, hf_sq) / v_loc;
-                    const float gamma = snr2 / (1.0f + snr2);
-                    float axx_r = cin[c * 3 + 0];
-                    float axy_r = cin[c * 3 + 1];
-                    float ayy_r = cin[c * 3 + 2];
-                    if (j.tile_spec_map) {
-                        heraw_gpu::eval_tile_modulated_icov(j, r, c, axx_r, axy_r, ayy_r);
-                    }
-                    const float iso = 0.5f * (axx_r + ayy_r);
-                    cout[c * 3 + 0] = iso + gamma * (axx_r - iso);
-                    cout[c * 3 + 1] = gamma * axy_r;
-                    cout[c * 3 + 2] = iso + gamma * (ayy_r - iso);
-                }
-            }
-        });
-    }
+    ctx.cov_glrt.assign(size_t(std::max(1, Hh)) * std::max(1, Wh) * 3, 0.0f);
+    if (cfa_spec.is_xtrans()) heraw_xtrans_stage45::prep_glrt_cov(ctx);
+    else                      heraw_bayer_stage45::prep_glrt_cov(ctx);
 
-    struct HalfAxis { int i0; float f0, f1; };
-    std::vector<HalfAxis> hy_axis(H_out), hx_axis(W_out);
+    ctx.hy_axis.resize(H_out);
+    ctx.hx_axis.resize(W_out);
     const float inv_scale = 1.0f / float(out_scale);
     if (h_ge2) {
         for (int Y = 0; Y < H_out; ++Y) {
@@ -2394,633 +2612,38 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
             const float yc = clamp_f(0.5f * y1 - 0.25f, 0.0f, float(Hh - 1));
             const int y0 = clamp_i(int(yc), 0, Hh - 2);
             const float fv = clamp_f(yc - float(y0), 0.0f, 1.0f);
-            hy_axis[Y] = {y0, 1.0f - fv, fv};
+            ctx.hy_axis[Y] = {y0, 1.0f - fv, fv};
         }
         for (int X = 0; X < W_out; ++X) {
             const float x1 = float(X) * inv_scale;
             const float xc = clamp_f(0.5f * x1 - 0.25f, 0.0f, float(Wh - 1));
             const int x0 = clamp_i(int(xc), 0, Wh - 2);
             const float fv = clamp_f(xc - float(x0), 0.0f, 1.0f);
-            hx_axis[X] = {x0, 1.0f - fv, fv};
+            ctx.hx_axis[X] = {x0, 1.0f - fv, fv};
         }
     }
-
-    const int xtile_out = s4_xtile * out_scale;
-    const float scale_g = (out_scale == 2) ? 1.0f : 0.72f;
-    const float scale_c = 0.55f;
-    const int eta_shift = (out_scale == 2) ? 3 : 2;
-    const int eta_stride = 1 << eta_shift;
-    const int eta_h = (H + 3) / 4;
-    const int eta_w = (W + 3) / 4;
-    const float max_ha_blend = (out_scale == 1) ? 0.85f : 1.0f;
-    const size_t wh_stride = size_t(std::max(1, Wh));
-    std::vector<float> gamma_quad_half;
-    heraw_gpu::v3_host::compute_gamma_quad_half(j, gamma_quad_half);
+    heraw_gpu::v3_host::compute_gamma_quad_half(j, ctx.gamma_quad_half);
     cost_mark(0);
 
     CpuStage45Scratch sc;
     sc.green.resize(size_t(H_out) * W_out);
     float* green = sc.green.data();
-    std::vector<float> local_eta_q(size_t(eta_h) * eta_w, -1.0f);
-    std::vector<double> eta_row_sum(size_t(H_out), 0.0);
-    std::vector<int64_t> eta_row_cnt(size_t(H_out), 0);
+    ctx.green = green;
+    ctx.local_eta_q.assign(size_t(ctx.eta_h) * ctx.eta_w, -1.0f);
+    ctx.eta_row_sum.assign(size_t(H_out), 0.0);
+    ctx.eta_row_cnt.assign(size_t(H_out), 0);
 
-    auto sat_taper_slow = [](float v, float lo, float inv_span) -> float {
-        const float t = (v - lo) * inv_span;
-        if (t >= 1.0f) return 1e-4f;
-        return std::max(1e-4f, 0.5f * (1.0f + std::cos(std::numbers::pi_v<float> * t)));
-    };
-
-    auto eval_ha_cell_context = [&](int Y1, int X1, float& out_ha_c, float& out_c_loc, float& out_rho_hv, float out_keys[4]) {
-        auto ha_at = [&](int r, int c) -> float {
-            return j.g0_ha_1x[size_t(clamp_i(r, 0, H - 1)) * size_t(W) + size_t(clamp_i(c, 0, W - 1))];
-        };
-        const float g00 = ha_at(Y1, X1);
-        out_ha_c = g00;
-        float mn3 = g00, mx3 = g00;
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                const float v = ha_at(Y1 + dy, X1 + dx);
-                mn3 = std::min(mn3, v);
-                mx3 = std::max(mx3, v);
-            }
-        }
-        out_c_loc = mx3 - mn3;
-        const float g00_pos = std::max(0.0f, g00);
-        const float min_tv = std::max(0.04f * g00_pos, 8.0f * std::sqrt(std::max(1e-12f, sig0_ref + gain_ref * g00_pos)));
-        auto mono5 = [&](float u0, float u1, float u2, float u3, float u4) -> float {
-            const float tv = std::fabs(u1 - u0) + std::fabs(u2 - u1) + std::fabs(u3 - u2) + std::fabs(u4 - u3);
-            if (tv <= min_tv) return 0.0f;
-            return clamp_f((tv - std::fabs(u4 - u0)) / tv, 0.0f, 1.0f);
-        };
-        const float gm2x = ha_at(Y1, X1 - 2), gm1x = ha_at(Y1, X1 - 1), gp1x = ha_at(Y1, X1 + 1), gp2x = ha_at(Y1, X1 + 2);
-        const float gm2y = ha_at(Y1 - 2, X1), gm1y = ha_at(Y1 - 1, X1), gp1y = ha_at(Y1 + 1, X1), gp2y = ha_at(Y1 + 2, X1);
-        out_rho_hv = std::max(mono5(gm2x, gm1x, g00, gp1x, gp2x), mono5(gm2y, gm1y, g00, gp1y, gp2y));
-        out_keys[0] = g00;
-        if (out_scale == 2) {
-            const float g01 = gp1x, g10 = gp1y, g11 = ha_at(Y1 + 1, X1 + 1);
-            out_keys[1] = clamp_f((-gm1x + 9.0f * g00 + 9.0f * g01 - gp2x) * 0.0625f, std::min(g00, g01), std::max(g00, g01));
-            out_keys[2] = clamp_f((-gm1y + 9.0f * g00 + 9.0f * g10 - gp2y) * 0.0625f, std::min(g00, g10), std::max(g00, g10));
-            float row_vals[4];
-            for (int kr = -1; kr <= 2; ++kr) {
-                row_vals[kr + 1] = (-ha_at(Y1 + kr, X1 - 1) + 9.0f * ha_at(Y1 + kr, X1) +
-                                     9.0f * ha_at(Y1 + kr, X1 + 1) - ha_at(Y1 + kr, X1 + 2)) * 0.0625f;
-            }
-            const float mn2 = std::min(std::min(g00, g01), std::min(g10, g11));
-            const float mx2 = std::max(std::max(g00, g01), std::max(g10, g11));
-            out_keys[3] = clamp_f((-row_vals[0] + 9.0f * row_vals[1] + 9.0f * row_vals[2] - row_vals[3]) * 0.0625f, mn2, mx2);
-        } else {
-            out_keys[1] = out_keys[2] = out_keys[3] = g00;
-        }
-    };
-
-    auto finalize_green_site = [&](float S0, float S0_cov, float Sx, float Sy, float Sxx, float Sxy, float Syy,
-                                   float T0, float Tx, float Ty, float Sw2, float vmin, float vmax,
-                                   bool use_curv, float nx_c, float ny_c, float anis,
-                                   float Sqx, float Sqy, float Sqq, float Tq,
-                                   float ha_base, float a_ha_blend, float y1_f, float x1_f,
-                                   float& out_phi_fisher, float& out_eta_px, float area_norm = 1.0f) -> float {
-        if (S0 > 1e-8f) {
-            const float inv_area = 1.0f / std::max(1.0f, area_norm);
-            const float inv_s0 = 1.0f / S0;
-            const float g_nw = T0 * inv_s0;
-            const float eta_nw = clamp_f(Sw2 * inv_s0 * inv_s0, 1e-4f, 1.0f);
-            const float mx = Sx * inv_s0, my = Sy * inv_s0;
-            const float F00 = std::max(0.0f, Sxx - Sx * mx);
-            const float F01 = Sxy - Sx * my;
-            const float F11 = std::max(0.0f, Syy - Sy * my);
-            const float tr_f = (F00 + F11) * inv_s0;
-            const float df_f = (F00 - F11) * inv_s0;
-            const float s01 = (2.0f * F01) * inv_s0;
-            const float disc = std::sqrt(std::max(0.0f, df_f * df_f + s01 * s01));
-            const float lam_min = std::max(0.0f, 0.5f * (tr_f - disc));
-            const float anis_scale = 1.0f - 0.55f * (use_curv ? anis : 0.0f);
-            out_phi_fisher = clamp_f((lam_min * area_norm) / (0.16f * anis_scale), 0.0f, 1.0f) *
-                             clamp_f((std::max(S0, S0_cov) * area_norm) / (3.0f * anis_scale), 0.0f, 1.0f);
-
-            const float reg = (use_curv ? 0.008f : 0.02f) * S0 * inv_area;
-            const float F00_r = F00 + reg, F11_r = F11 + reg;
-            const float det_r = std::max(1e-12f, F00_r * F11_r - F01 * F01);
-            const float rx_t = Tx - mx * T0, ry_t = Ty - my * T0;
-            const float bx = (F11_r * rx_t - F01 * ry_t) / det_r;
-            const float by = (F00_r * ry_t - F01 * rx_t) / det_r;
-            const float q_lev = std::max(0.0f,
-                S0 * (F11_r * mx * mx - 2.0f * F01 * mx * my + F00_r * my * my) / det_r);
-            const float lev_cap = (q_lev > 0.5f) ? std::sqrt(0.5f / q_lev) : 1.0f;
-            const float alpha_ll = out_phi_fisher * lev_cap;
-            float delta_g = -alpha_ll * (bx * mx + by * my);
-            float extra_var = alpha_ll * alpha_ll * q_lev;
-
-            if (use_curv && S0 * area_norm > 0.85f) {
-                const float inv_area2 = inv_area * inv_area;
-                const float Sq = 0.5f * (nx_c * nx_c * Sxx + 2.0f * nx_c * ny_c * Sxy + ny_c * ny_c * Syy);
-                const float mu_q = Sq * inv_s0;
-                const float cqx = Sqx - mu_q * Sx, cqy = Sqy - mu_q * Sy;
-                const float cqq = std::max(0.0f, Sqq - mu_q * Sq);
-                const float rq = Tq - mu_q * T0;
-                const float gx_q = (F11_r * cqx - F01 * cqy) / det_r;
-                const float gy_q = (F00_r * cqy - F01 * cqx) / det_r;
-                const float Dq = std::max(0.0f, cqq - (gx_q * cqx + gy_q * cqy));
-                const float Dq_r = Dq + 0.003f * S0 * inv_area2;
-                const float rq_orth = rq - (bx * cqx + by * cqy);
-                const float bq = rq_orth / Dq_r;
-                const float q0_orth = -mu_q + gx_q * mx + gy_q * my;
-                const float q_lev_q = std::max(0.0f, S0 * q0_orth * q0_orth / Dq_r);
-                const float lev_cap_q = (q_lev_q > 0.35f) ? std::sqrt(0.35f / q_lev_q) : 1.0f;
-                const float gate_q = clamp_f((anis - 0.25f) * 2.0f, 0.0f, 1.0f) *
-                                     clamp_f(Dq / (0.004f * S0 * inv_area2), 0.0f, 1.0f);
-                const float alpha_q = alpha_ll * gate_q * lev_cap_q;
-                delta_g += alpha_q * bq * q0_orth;
-                extra_var += alpha_q * alpha_q * q_lev_q;
-            }
-            float g_val = clamp_f(g_nw + delta_g, vmin, vmax);
-
-            const float a_ha = (j.is_clean_plate || j.is_virtual_nd || j.disable_ha_fallback)
-                ? 0.0f : clamp_f(a_ha_blend, 0.0f, max_ha_blend);
-            if (a_ha > 1e-4f) {
-                g_val += a_ha * (ha_base - g_val);
-            }
-            out_eta_px = (1.0f - a_ha) * (1.0f - a_ha) * eta_nw * (1.0f + extra_var)
-                       + a_ha * a_ha * 0.55f;
-            return g_val;
-        }
-        out_phi_fisher = 0.0f;
-        out_eta_px = 1.0f;
-        if (j.is_clean_plate || j.is_virtual_nd) {
-            return j.g0_ha_1x[clamp_i(int(y1_f + 0.5f), 0, H - 1) * size_t(W) + clamp_i(int(x1_f + 0.5f), 0, W - 1)];
-        }
-        return ha_base;
-    };
-
-    // 1. Unified 1x/2x GLRT + Leverage-Capped 1st-Order Local Linear Green Fusion
-    if (out_scale == 2) {
-        parallel_for_rows(H, nt, [&](int y1_0, int y1_1, int) {
-            const int n_loc = y1_1 - y1_0;
-            double loc_s_stk[128] = {};
-            int64_t loc_c_stk[128] = {};
-            std::vector<double> loc_s_vec;
-            std::vector<int64_t> loc_c_vec;
-            double* loc_s = loc_s_stk;
-            int64_t* loc_c = loc_c_stk;
-            if (n_loc > 128) {
-                loc_s_vec.assign(size_t(n_loc), 0.0);
-                loc_c_vec.assign(size_t(n_loc), 0);
-                loc_s = loc_s_vec.data();
-                loc_c = loc_c_vec.data();
-            }
-            for (int xb = 0; xb < W; xb += s4_xtile) {
-                const int xe = std::min(W, xb + s4_xtile);
-                for (int Y1 = y1_0; Y1 < y1_1; ++Y1) {
-                    const int yi_h = clamp_i(Y1 >> 1, 0, std::max(0, Hh - 1));
-                    const size_t hrow_off = size_t(yi_h) * wh_stride;
-                    const HalfAxis hay[2] = {
-                        h_ge2 ? hy_axis[size_t(2 * Y1)] : HalfAxis{0, 1.0f, 0.0f},
-                        h_ge2 ? hy_axis[size_t(2 * Y1 + 1)] : HalfAxis{0, 1.0f, 0.0f}
-                    };
-                    const bool eta_row_y = (j.N >= 1) && ((Y1 & 3) == 0);
-                    float* g_row0 = green + size_t(2 * Y1) * W_out;
-                    float* g_row1 = g_row0 + W_out;
-                    const float yp0 = float(Y1), yp1 = float(Y1) + 0.5f;
-
-                    for (int X1 = xb; X1 < xe; ++X1) {
-                        const size_t hi = hrow_off + clamp_i(X1 >> 1, 0, std::max(0, Wh - 1));
-                        const HalfAxis hax[2] = {
-                            h_ge2 ? hx_axis[size_t(2 * X1)] : HalfAxis{0, 1.0f, 0.0f},
-                            h_ge2 ? hx_axis[size_t(2 * X1 + 1)] : HalfAxis{0, 1.0f, 0.0f}
-                        };
-                        const size_t b00_p[4] = {
-                            size_t(hay[0].i0) * wh_stride + hax[0].i0,
-                            size_t(hay[0].i0) * wh_stride + hax[1].i0,
-                            size_t(hay[1].i0) * wh_stride + hax[0].i0,
-                            size_t(hay[1].i0) * wh_stride + hax[1].i0
-                        };
-                        auto sample_half_p = [&](const float* ptr, int p) -> float {
-                            if (!h_ge2) return ptr[0];
-                            const int py = p >> 1, px = p & 1;
-                            const size_t idx0 = b00_p[p];
-                            const size_t idx1 = idx0 + wh_stride;
-                            return hay[py].f0 * (hax[px].f0 * ptr[idx0] + hax[px].f1 * ptr[idx0 + 1]) +
-                                   hay[py].f1 * (hax[px].f0 * ptr[idx1] + hax[px].f1 * ptr[idx1 + 1]);
-                        };
-
-                        float ha_c = 0.0f, c_loc = 0.0f, rho_hv = 0.0f, ha_keys[4]{};
-                        eval_ha_cell_context(Y1, X1, ha_c, c_loc, rho_hv, ha_keys);
-                        const float anchor = j.g_guide[hi];
-                        const float a_pos = std::max(0.0f, ha_c);
-                        const float v_ref = sig0_ref + gain_ref * a_pos;
-                        const float gq_cell = sample_half_p(gamma_quad_half.data(), 0);
-                        const float snr_cell = std::max(0.0f, c_loc * c_loc - 16.0f * v_ref) / std::max(1e-10f, 64.0f * v_ref);
-                        const float detail_g = snr_cell / (1.0f + snr_cell);
-                        const float w_2x = j.eta_only ? 0.0f : (gq_cell * detail_g);
-                        const float axx = cov_glrt[hi * 3 + 0] + w_2x * (22.0f - cov_glrt[hi * 3 + 0]);
-                        const float axy = cov_glrt[hi * 3 + 1] * (1.0f - w_2x);
-                        const float ayy = cov_glrt[hi * 3 + 2] + w_2x * (22.0f - cov_glrt[hi * 3 + 2]);
-                        const float scale_g_loc = std::max(1.0f, 0.5f * (axx + ayy) * (1.0f / 6.57f));
-                        const float tr_a = axx + ayy, df_a = axx - ayy;
-                        const float disc_a = std::sqrt(std::max(0.0f, df_a * df_a + 4.0f * axy * axy));
-                        const float anis = disc_a / std::max(1e-6f, tr_a);
-                        const bool use_curv = (j.N >= 3) && !j.is_clean_plate && !j.is_virtual_nd && (anis > 0.25f) && (rho_hv <= 0.35f) && (w_2x < 0.45f);
-                        float nx_c = 1.0f, ny_c = 0.0f;
-                        if (use_curv) {
-                            const float vx = (df_a >= 0.0f) ? (df_a + disc_a) : (2.0f * axy);
-                            const float vy = (df_a >= 0.0f) ? (2.0f * axy) : (disc_a - df_a);
-                            const float inv_vn = 1.0f / std::sqrt(std::max(1e-18f, vx * vx + vy * vy));
-                            nx_c = vx * inv_vn; ny_c = vy * inv_vn;
-                        }
-                        const float nlt_sq = (j.q_luma_var > 0.0f)
-                            ? heraw_gpu::gpu_eval_nlt_sq(j.q_nlt_s0, j.q_nlt_s1, j.q_nlt_s2, a_pos) : 0.0f;
-                        const float thr_base = (!is_aeb && any_rob)
-                            ? (3.5f * std::sqrt(std::max(0.0f, v_ref + j.q_luma_var * nlt_sq)) + 0.025f * a_pos) : 0.0f;
-                        const float osc_slack_hi = 0.65f * c_loc + 0.35f * rho_hv * std::max(0.25f * a_pos, c_loc);
-                        const float osc_slack_lo = 0.15f * c_loc;
-
-                        const float y_base[4] = {yp0, yp0, yp1, yp1};
-                        const float xp0 = float(X1), xp1 = float(X1) + 0.5f;
-                        const float x_base[4] = {xp0, xp1, xp0, xp1};
-                        float S0[4]{}, S0_cov[4]{}, Sx[4]{}, Sy[4]{}, Sxx[4]{}, Sxy[4]{}, Syy[4]{};
-                        float Sqx[4]{}, Sqy[4]{}, Sqq[4]{}, Tq[4]{};
-                        float T0[4]{}, Tx[4]{}, Ty[4]{}, Sw2[4]{};
-                        float vmin[4], vmax[4];
-                        for (int p = 0; p < 4; ++p) {
-                            vmin[p] = std::numeric_limits<float>::infinity();
-                            vmax[p] = -vmin[p];
-                        }
-
-                        for (int n = 0; n < j.N; ++n) {
-                            const float fw = fw_arr[n];
-                            if (fw <= 0.0f) continue;
-                            float sy[4], sx[4], mw_p[4];
-                            uint8_t act_mask = 0;
-                            float max_mw_n = 0.0f;
-                            const bool unit_m = j.is_virtual_nd || (unit_mw_arr[n] != 0);
-                            const bool has_fl = has_flow_arr[n] != 0;
-                            for (int p = 0; p < 4; ++p) {
-                                const float mw = (unit_m ? 1.0f : sample_half_p(motion[n].data(), p)) * fw;
-                                mw_p[p] = mw;
-                                if (mw < 0.01f) continue;
-                                max_mw_n = std::max(max_mw_n, mw);
-                                const float dy = has_fl ? 2.0f * sample_half_p(fy[n].data(), p) : 0.0f;
-                                const float dx = has_fl ? 2.0f * sample_half_p(fx[n].data(), p) : 0.0f;
-                                const float syv = (float(Y1 + j.origin_y) + (y_base[p] - float(Y1)) + dy) - float(j.origin_y);
-                                const float sxv = (float(X1 + j.origin_x) + (x_base[p] - float(X1)) + dx) - float(j.origin_x);
-                                sy[p] = syv; sx[p] = sxv;
-                                if (syv >= -0.5f && syv <= float(H) - 0.5f && sxv >= -0.5f && sxv <= float(W) - 0.5f) {
-                                    act_mask |= uint8_t(1u << p);
-                                }
-                            }
-                            if (act_mask == 0) continue;
-
-                            const float* f_ptr = frames[n].data();
-                            const float sat_lo_n = sat_lo_arr[n], sat_ispan_n = sat_ispan_arr[n];
-                            float inv_var_rel = 1.0f, inv_wvar = 1.0f;
-                            const bool use_rob = rob_arr[n] != 0;
-                            float thr_n = thr_base;
-                            if (is_aeb && !j.is_virtual_nd) {
-                                const float v_n = rv_arr[n] + sh_arr[n] * a_pos;
-                                if (v_ref > 1e-12f && v_n > 1e-12f) {
-                                    inv_var_rel = clamp_f(v_ref / v_n, 0.004f, 64.0f);
-                                    inv_wvar = 1.0f / inv_var_rel;
-                                }
-                                if (use_rob) thr_n = 3.5f * std::sqrt(std::max(0.0f, v_n + j.q_luma_var * nlt_sq)) + 0.025f * a_pos;
-                            }
-
-                            float min_sy = 1e9f, max_sy = -1e9f, min_sx = 1e9f, max_sx = -1e9f;
-                            for (int p = 0; p < 4; ++p) {
-                                if ((act_mask & (1u << p)) == 0) continue;
-                                min_sy = std::min(min_sy, sy[p]); max_sy = std::max(max_sy, sy[p]);
-                                min_sx = std::min(min_sx, sx[p]); max_sx = std::max(max_sx, sx[p]);
-                            }
-                            const int r_lo = std::max(0, int(std::floor(min_sy)) - 2);
-                            const int r_hi = std::min(H - 1, int(std::floor(max_sy)) + 3);
-                            const int c_lo = std::max(0, int(std::floor(min_sx)) - 2);
-                            const int c_hi = std::min(W - 1, int(std::floor(max_sx)) + 3);
-
-                            float nyq_slack = 0.0f;
-                            if (use_rob && gq_cell >= 0.25f && max_mw_n >= 0.75f * fw) {
-                                float g_mn1 = 1e30f, g_mn2 = 1e30f, g_mx1 = -1e30f, g_mx2 = -1e30f;
-                                int g_cnt_s = 0;
-                                auto push_gv = [&](float gv) {
-                                    if (gv >= sat_lo_n) return;
-                                    if (gv < g_mn1) { g_mn2 = g_mn1; g_mn1 = gv; } else if (gv < g_mn2) { g_mn2 = gv; }
-                                    if (gv > g_mx1) { g_mx2 = g_mx1; g_mx1 = gv; } else if (gv > g_mx2) { g_mx2 = gv; }
-                                    ++g_cnt_s;
-                                };
-                                if (is_bayer) {
-                                    for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                        const float* f_row = f_ptr + size_t(rr) * W;
-                                        int c_s = c_lo;
-                                        if ((c_s & 1) != g_col_par[rr & 1]) ++c_s;
-                                        for (int cc = c_s; cc <= c_hi; cc += 2) push_gv(f_row[cc]);
-                                    }
-                                } else {
-                                    for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                        const uint8_t* rcfa = j.cfa6x6[rr % 6];
-                                        const float* f_row = f_ptr + size_t(rr) * W;
-                                        for (int cc = c_lo; cc <= c_hi; ++cc) {
-                                            if (rcfa[cc % 6] == 1) push_gv(f_row[cc]);
-                                        }
-                                    }
-                                }
-                                if (g_cnt_s >= 4 && g_mx2 > g_mn2) {
-                                    const float stat_g = clamp_f((max_mw_n / fw - 0.75f) * (1.0f / 0.20f), 0.0f, 1.0f);
-                                    nyq_slack = 0.90f * (g_mx2 - g_mn2) * stat_g * clamp_f((gq_cell - 0.25f) * 2.5f, 0.0f, 1.0f);
-                                }
-                            }
-                            const float thr_eff = thr_n + std::max((max_mw_n >= 0.55f * fw) ? osc_slack_hi : osc_slack_lo, nyq_slack);
-
-                            auto accum_green_tap = [&](int rr, int cc, float v) {
-                                float st = 1.0f;
-                                if (v > sat_lo_n) [[unlikely]] st = sat_taper_slow(v, sat_lo_n, sat_ispan_n);
-                                float rob = 1.0f;
-                                if (use_rob && (anchor < 0.82f * sat0 && v < 0.82f * sat0)) {
-                                    const float ad = std::fabs(v - ha_c);
-                                    if (ad > thr_eff) { const float q = thr_eff / ad; rob = q * q * q; }
-                                }
-                                const float w_cov_base = st * rob;
-                                const float w_base = inv_var_rel * w_cov_base;
-                                float yya[4], xxa[4], da[4], ea[4];
-                                for (int p = 0; p < 4; ++p) {
-                                    const float yv = float(rr) - sy[p];
-                                    const float xv = float(cc) - sx[p];
-                                    yya[p] = yv; xxa[p] = xv;
-                                    da[p] = axx * xv * xv + 2.0f * axy * xv * yv + ayy * yv * yv;
-                                }
-#if defined(__aarch64__)
-                                vst1q_f32(ea, weight_exp4_neon(vmulq_n_f32(vld1q_f32(da), 0.5f)));
-#elif defined(__AVX2__)
-                                _mm_storeu_ps(ea, weight_exp4_avx2(_mm_mul_ps(_mm_loadu_ps(da), _mm_set1_ps(0.5f))));
-#else
-                                for (int p = 0; p < 4; ++p) ea[p] = (da[p] < 9.0f) ? weight_exp(0.5f * da[p]) : 0.0f;
-#endif
-                                for (int p = 0; p < 4; ++p) {
-                                    if ((act_mask & (1u << p)) == 0 || da[p] >= 9.0f) continue;
-                                    float tap_w = 1.0f;
-                                    if (da[p] > 6.0f) {
-                                        const float tt = (da[p] - 6.0f) * (1.0f / 3.0f);
-                                        tap_w = 1.0f - tt * tt * (3.0f - 2.0f * tt);
-                                    }
-                                    const float k_tap = ea[p] * tap_w;
-                                    const float w = mw_p[p] * w_base * k_tap;
-                                    if (w <= 1e-12f) continue;
-                                    S0_cov[p] += mw_p[p] * w_cov_base * k_tap;
-                                    const float xx = xxa[p], yy = yya[p];
-                                    S0[p] += w; Sx[p] += w * xx; Sy[p] += w * yy;
-                                    Sxx[p] += w * xx * xx; Sxy[p] += w * xx * yy; Syy[p] += w * yy * yy;
-                                    if (use_curv) {
-                                        const float un = nx_c * xx + ny_c * yy;
-                                        const float q = 0.5f * un * un;
-                                        Sqx[p] += w * q * xx; Sqy[p] += w * q * yy;
-                                        Sqq[p] += w * q * q; Tq[p] += w * q * v;
-                                    }
-                                    T0[p] += w * v; Tx[p] += w * xx * v; Ty[p] += w * yy * v;
-                                    Sw2[p] += w * w * inv_wvar;
-                                    vmin[p] = std::min(vmin[p], v);
-                                    vmax[p] = std::max(vmax[p], v);
-                                }
-                            };
-
-                            if (is_bayer) {
-                                for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                    const float* f_row = f_ptr + size_t(rr) * W;
-                                    int c_start = c_lo;
-                                    if ((c_start & 1) != g_col_par[rr & 1]) ++c_start;
-                                    for (int cc = c_start; cc <= c_hi; cc += 2) accum_green_tap(rr, cc, f_row[cc]);
-                                }
-                            } else {
-                                for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                    const uint8_t* rcfa = j.cfa6x6[rr % 6];
-                                    const float* f_row = f_ptr + size_t(rr) * W;
-                                    for (int cc = c_lo; cc <= c_hi; ++cc) {
-                                        if (rcfa[cc % 6] == 1) accum_green_tap(rr, cc, f_row[cc]);
-                                    }
-                                }
-                            }
-                        }
-
-                        const float min_s0_cell = std::min(std::min(S0_cov[0], S0_cov[1]), std::min(S0_cov[2], S0_cov[3])) * scale_g_loc;
-                        const float ts_cell = clamp_f((min_s0_cell - 0.20f) * (1.0f / 0.65f), 0.0f, 1.0f);
-                        const float g_s0_cell = ts_cell * ts_cell * (3.0f - 2.0f * ts_cell);
-                        const bool eta_site_p0 = eta_row_y && ((X1 & 3) == 0);
-                        for (int p = 0; p < 4; ++p) {
-                            const int Y = 2 * Y1 + (p >> 1), X = 2 * X1 + (p & 1);
-                            const float gq = sample_half_p(gamma_quad_half.data(), p);
-                            const float a_ha_p = 1.0f - gq * g_s0_cell;
-                            float phi_fisher = 0.0f, eta_px = 1.0f;
-                            const float g_val = finalize_green_site(
-                                S0[p], S0_cov[p], Sx[p], Sy[p], Sxx[p], Sxy[p], Syy[p], T0[p], Tx[p], Ty[p],
-                                Sw2[p], vmin[p], vmax[p], use_curv, nx_c, ny_c, anis,
-                                Sqx[p], Sqy[p], Sqq[p], Tq[p], ha_keys[p], a_ha_p, y_base[p], x_base[p],
-                                phi_fisher, eta_px, scale_g_loc);
-                            ((p >> 1) ? g_row1 : g_row0)[X] = g_val;
-                            if (fc_dst && Y >= fcy0 && Y < fcy1 && X >= fcx0 && X < fcx1) {
-                                fc_dst[size_t(fy_g0 + Y) * fc_W_out + size_t(fx_g0 + X)] = 1.0f - phi_fisher;
-                            }
-                            if (p == 0 && eta_site_p0) {
-                                loc_s[Y1 - y1_0] += double(eta_px);
-                                ++loc_c[Y1 - y1_0];
-                                const int ey = clamp_i(Y >> eta_shift, 0, eta_h - 1);
-                                const int ex = clamp_i(X >> eta_shift, 0, eta_w - 1);
-                                local_eta_q[size_t(ey) * eta_w + ex] = eta_px;
-                            }
-                        }
-                    }
-                }
-            }
-            for (int Y1 = y1_0; Y1 < y1_1; ++Y1) {
-                eta_row_sum[size_t(2 * Y1)] = loc_s[Y1 - y1_0];
-                eta_row_cnt[size_t(2 * Y1)] = loc_c[Y1 - y1_0];
-            }
-        }, 16);
-    } else {
-        parallel_for_rows(H_out, nt, [&](int y0, int y1, int) {
-            const int n_loc = y1 - y0;
-            double loc_s_stk[128] = {};
-            int64_t loc_c_stk[128] = {};
-            std::vector<double> loc_s_vec;
-            std::vector<int64_t> loc_c_vec;
-            double* loc_s = loc_s_stk;
-            int64_t* loc_c = loc_c_stk;
-            if (n_loc > 128) {
-                loc_s_vec.assign(size_t(n_loc), 0.0);
-                loc_c_vec.assign(size_t(n_loc), 0);
-                loc_s = loc_s_vec.data();
-                loc_c = loc_c_vec.data();
-            }
-            for (int xb = 0; xb < W_out; xb += xtile_out) {
-                const int xe = std::min(W_out, xb + xtile_out);
-                for (int Y = y0; Y < y1; ++Y) {
-                    const float y1_f = float(Y);
-                    const int yi_h = clamp_i(Y >> 1, 0, std::max(0, Hh - 1));
-                    const size_t hrow_off = size_t(yi_h) * wh_stride;
-                    const HalfAxis hay = h_ge2 ? hy_axis[Y] : HalfAxis{0, 1.0f, 0.0f};
-                    const size_t bi_row0 = size_t(hay.i0) * wh_stride;
-                    const bool eta_row = (j.N >= 1) && ((Y & (eta_stride - 1)) == 0);
-                    float* g_out_row = green + size_t(Y) * W_out;
-
-                    for (int X = xb; X < xe; ++X) {
-                        const float x1_f = float(X);
-                        const size_t hi = hrow_off + clamp_i(X >> 1, 0, std::max(0, Wh - 1));
-                        const float axx = scale_g * cov_glrt[hi * 3 + 0];
-                        const float axy = scale_g * cov_glrt[hi * 3 + 1];
-                        const float ayy = scale_g * cov_glrt[hi * 3 + 2];
-                        const float tr_a = axx + ayy, df_a = axx - ayy;
-                        const float disc_a = std::sqrt(std::max(0.0f, df_a * df_a + 4.0f * axy * axy));
-                        const float anis = disc_a / std::max(1e-6f, tr_a);
-                        float ha_c = 0.0f, c_loc = 0.0f, rho_hv = 0.0f, ha_keys[4]{};
-                        eval_ha_cell_context(Y, X, ha_c, c_loc, rho_hv, ha_keys);
-                        const bool use_curv = (j.N >= 3) && !j.is_clean_plate && !j.is_virtual_nd && (anis > 0.25f) && (rho_hv <= 0.35f);
-                        float nx_c = 1.0f, ny_c = 0.0f;
-                        if (use_curv) {
-                            const float vx = (df_a >= 0.0f) ? (df_a + disc_a) : (2.0f * axy);
-                            const float vy = (df_a >= 0.0f) ? (2.0f * axy) : (disc_a - df_a);
-                            const float inv_vn = 1.0f / std::sqrt(std::max(1e-18f, vx * vx + vy * vy));
-                            nx_c = vx * inv_vn; ny_c = vy * inv_vn;
-                        }
-                        const float anchor = j.g_guide[hi];
-                        const float a_pos = std::max(0.0f, ha_c);
-                        const float v_ref = sig0_ref + gain_ref * a_pos;
-                        const float nlt_sq = (j.q_luma_var > 0.0f)
-                            ? heraw_gpu::gpu_eval_nlt_sq(j.q_nlt_s0, j.q_nlt_s1, j.q_nlt_s2, a_pos) : 0.0f;
-                        const float thr_base = (!is_aeb && any_rob)
-                            ? (3.5f * std::sqrt(std::max(0.0f, v_ref + j.q_luma_var * nlt_sq)) + 0.025f * a_pos) : 0.0f;
-                        const float osc_slack_hi = 0.65f * c_loc + 0.35f * rho_hv * std::max(0.25f * a_pos, c_loc);
-                        const float osc_slack_lo = 0.15f * c_loc;
-
-                        const HalfAxis hax = h_ge2 ? hx_axis[X] : HalfAxis{0, 1.0f, 0.0f};
-                        const size_t b00 = bi_row0 + hax.i0;
-                        const size_t b10 = b00 + wh_stride;
-                        auto sample_half = [&](const float* p) -> float {
-                            if (!h_ge2) return p[0];
-                            return hay.f0 * (hax.f0 * p[b00] + hax.f1 * p[b00 + 1]) +
-                                   hay.f1 * (hax.f0 * p[b10] + hax.f1 * p[b10 + 1]);
-                        };
-
-                        const bool eta_site = eta_row && ((X & (eta_stride - 1)) == 0);
-                        float S0 = 0.0f, S0_cov = 0.0f, Sx = 0.0f, Sy = 0.0f;
-                        float Sxx = 0.0f, Sxy = 0.0f, Syy = 0.0f;
-                        float Sqx = 0.0f, Sqy = 0.0f, Sqq = 0.0f, Tq = 0.0f;
-                        float T0 = 0.0f, Tx = 0.0f, Ty = 0.0f;
-                        float Sw2 = 0.0f;
-                        float vmin = std::numeric_limits<float>::infinity();
-                        float vmax = -vmin;
-
-                        for (int n = 0; n < j.N; ++n) {
-                            const float fw = fw_arr[n];
-                            if (fw <= 0.0f) continue;
-                            const float mw_raw = unit_mw_arr[n] ? 1.0f : sample_half(motion[n].data());
-                            const float mw = (j.is_virtual_nd ? 1.0f : mw_raw) * fw;
-                            if (mw < 0.01f) continue;
-
-                            const float dy = has_flow_arr[n] ? 2.0f * sample_half(fy[n].data()) : 0.0f;
-                            const float dx = has_flow_arr[n] ? 2.0f * sample_half(fx[n].data()) : 0.0f;
-                            const float sy = (float(Y + j.origin_y) + dy) - float(j.origin_y);
-                            const float sx = (float(X + j.origin_x) + dx) - float(j.origin_x);
-                            if (sy < -0.5f || sy > float(H) - 0.5f || sx < -0.5f || sx > float(W) - 0.5f) continue;
-
-                            const float* f_ptr = frames[n].data();
-                            const float sat_lo_n = sat_lo_arr[n], sat_ispan_n = sat_ispan_arr[n];
-                            float inv_var_rel = 1.0f, inv_wvar = 1.0f;
-                            const bool use_rob = rob_arr[n] != 0;
-                            float thr_n = thr_base;
-                            if (is_aeb && !j.is_virtual_nd) {
-                                const float v_n = rv_arr[n] + sh_arr[n] * a_pos;
-                                if (v_ref > 1e-12f && v_n > 1e-12f) {
-                                    inv_var_rel = clamp_f(v_ref / v_n, 0.004f, 64.0f);
-                                    inv_wvar = 1.0f / inv_var_rel;
-                                }
-                                if (use_rob) thr_n = 3.5f * std::sqrt(std::max(0.0f, v_n + j.q_luma_var * nlt_sq)) + 0.025f * a_pos;
-                            }
-                            const float thr_eff = thr_n + ((mw >= 0.55f * fw) ? osc_slack_hi : osc_slack_lo);
-
-                            const int rb = int(std::floor(sy)), cb = int(std::floor(sx));
-                            const int r_lo = std::max(0, rb - 2), r_hi = std::min(H - 1, rb + 3);
-                            const int c_lo = std::max(0, cb - 2), c_hi = std::min(W - 1, cb + 3);
-                            auto accum_g = [&](int cc, float yy, float v) {
-                                const float xx = float(cc) - sx;
-                                const float d = axx * xx * xx + 2.0f * axy * xx * yy + ayy * yy * yy;
-                                if (d >= 9.0f) return;
-                                float tap_w = 1.0f;
-                                if (d > 6.0f) {
-                                    const float tt = (d - 6.0f) * (1.0f / 3.0f);
-                                    tap_w = 1.0f - tt * tt * (3.0f - 2.0f * tt);
-                                }
-                                float st = 1.0f;
-                                if (v > sat_lo_n) [[unlikely]] st = sat_taper_slow(v, sat_lo_n, sat_ispan_n);
-                                float rob = 1.0f;
-                                if (use_rob && (anchor < 0.82f * sat0 && v < 0.82f * sat0)) {
-                                    const float ad = std::fabs(v - ha_c);
-                                    if (ad > thr_eff) { const float q = thr_eff / ad; rob = q * q * q; }
-                                }
-                                const float k_tap = weight_exp(0.5f * d) * tap_w;
-                                const float w = mw * inv_var_rel * st * rob * k_tap;
-                                if (w <= 1e-12f) return;
-                                S0_cov += mw * st * rob * k_tap;
-                                S0 += w; Sx += w * xx; Sy += w * yy;
-                                Sxx += w * xx * xx; Sxy += w * xx * yy; Syy += w * yy * yy;
-                                if (use_curv) {
-                                    const float un = nx_c * xx + ny_c * yy;
-                                    const float q = 0.5f * un * un;
-                                    Sqx += w * q * xx; Sqy += w * q * yy;
-                                    Sqq += w * q * q; Tq += w * q * v;
-                                }
-                                T0 += w * v; Tx += w * xx * v; Ty += w * yy * v;
-                                Sw2 += w * w * inv_wvar;
-                                vmin = std::min(vmin, v);
-                                vmax = std::max(vmax, v);
-                            };
-                            if (is_bayer) {
-                                for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                    const float* f_row = f_ptr + size_t(rr) * W;
-                                    const float yy = float(rr) - sy;
-                                    int c_start = c_lo;
-                                    if ((c_start & 1) != g_col_par[rr & 1]) ++c_start;
-                                    for (int cc = c_start; cc <= c_hi; cc += 2) accum_g(cc, yy, f_row[cc]);
-                                }
-                            } else {
-                                for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                    const uint8_t* rcfa = j.cfa6x6[rr % 6];
-                                    const float* f_row = f_ptr + size_t(rr) * W;
-                                    const float yy = float(rr) - sy;
-                                    for (int cc = c_lo; cc <= c_hi; ++cc) {
-                                        if (rcfa[cc % 6] == 1) accum_g(cc, yy, f_row[cc]);
-                                    }
-                                }
-                            }
-                        }
-
-                        const float a_ha_1x = clamp_f((1.5f - S0_cov) / 1.1f, 0.0f, max_ha_blend);
-                        float phi_fisher = 0.0f, eta_px = 1.0f;
-                        g_out_row[X] = finalize_green_site(
-                            S0, S0_cov, Sx, Sy, Sxx, Sxy, Syy, T0, Tx, Ty, Sw2, vmin, vmax,
-                            use_curv, nx_c, ny_c, anis, Sqx, Sqy, Sqq, Tq,
-                            ha_c, a_ha_1x, y1_f, x1_f, phi_fisher, eta_px);
-                        if (fc_dst && Y >= fcy0 && Y < fcy1 && X >= fcx0 && X < fcx1) {
-                            fc_dst[size_t(fy_g0 + Y) * fc_W_out + size_t(fx_g0 + X)] = 1.0f - phi_fisher;
-                        }
-                        if (eta_site) {
-                            loc_s[Y - y0] += double(eta_px);
-                            ++loc_c[Y - y0];
-                            const int ey = clamp_i(Y >> eta_shift, 0, eta_h - 1);
-                            const int ex = clamp_i(X >> eta_shift, 0, eta_w - 1);
-                            local_eta_q[size_t(ey) * eta_w + ex] = eta_px;
-                        }
-                    }
-                }
-            }
-            for (int Y = y0; Y < y1; ++Y) {
-                eta_row_sum[size_t(Y)] = loc_s[Y - y0];
-                eta_row_cnt[size_t(Y)] = loc_c[Y - y0];
-            }
-        }, 16);
-    }
+    // 1. Stage 4A Green Fusion (dispatched cleanly to pure 2x2 Bayer vs dedicated 6x6 X-Trans)
+    if (cfa_spec.is_xtrans()) heraw_xtrans_stage45::fuse_green(ctx);
+    else                      heraw_bayer_stage45::fuse_green(ctx);
 
     if (j.eta_quarter_out) {
         const int full_eta_h = (j.full_H1 + 3) / 4;
         const int full_eta_w = (j.full_W1 + 3) / 4;
-        const int eq_y0 = clamp_i(cy0_1x >> 2, 0, eta_h);
-        const int eq_y1 = clamp_i((cy1_1x + 3) >> 2, 0, eta_h);
-        const int eq_x0 = clamp_i(cx0_1x >> 2, 0, eta_w);
-        const int eq_x1 = clamp_i((cx1_1x + 3) >> 2, 0, eta_w);
+        const int eq_y0 = clamp_i(cy0_1x >> 2, 0, ctx.eta_h);
+        const int eq_y1 = clamp_i((cy1_1x + 3) >> 2, 0, ctx.eta_h);
+        const int eq_x0 = clamp_i(cx0_1x >> 2, 0, ctx.eta_w);
+        const int eq_x1 = clamp_i((cx1_1x + 3) >> 2, 0, ctx.eta_w);
         const int oy_q = j.origin_y >> 2;
         const int ox_q = j.origin_x >> 2;
         for (int ey = eq_y0; ey < eq_y1; ++ey) {
@@ -3029,15 +2652,15 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
             for (int ex = eq_x0; ex < eq_x1; ++ex) {
                 const int gx = ox_q + ex;
                 if (gx < 0 || gx >= full_eta_w) continue;
-                const float vq = local_eta_q[size_t(ey) * eta_w + ex];
+                const float vq = ctx.local_eta_q[size_t(ey) * ctx.eta_w + ex];
                 if (vq >= 0.0f) j.eta_quarter_out[size_t(gy) * full_eta_w + gx] = vq;
             }
         }
     }
     j.out_eta_sum = 0.0; j.out_eta_count = 0;
     for (int Y = fcy0; Y < fcy1; ++Y) {
-        j.out_eta_sum += eta_row_sum[size_t(Y)];
-        j.out_eta_count += eta_row_cnt[size_t(Y)];
+        j.out_eta_sum += ctx.eta_row_sum[size_t(Y)];
+        j.out_eta_count += ctx.eta_row_cnt[size_t(Y)];
     }
     j.out_eta_eff = (j.global_eta > 0.0) ? j.global_eta
         : std::max(0.005, j.out_eta_sum / double(std::max<int64_t>(1, j.out_eta_count)));
@@ -3045,413 +2668,57 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
     cost_mark(1);
     if (j.eta_only) return true;
 
-    // 2. Unified 1x Sensor-Grid Auto-LCA + OIS + Saturation-Tapered Color-Difference Fusion
+    // 2. Stage 4B Chroma-Diff Fusion (dispatched cleanly to pure 2x2 Bayer vs dedicated 6x6 X-Trans)
     const size_t n_chroma = size_t(H) * W;
     sc.red.resize(n_chroma);
     sc.blue.resize(n_chroma);
     const size_t n_half_c = size_t(std::max(1, Hh)) * std::max(1, Wh);
     sc.anc_r.resize(n_half_c);
     sc.anc_b.resize(n_half_c);
-    std::vector<float> span_r_half(n_half_c, 0.0f), span_b_half(n_half_c, 0.0f);
     float* red = sc.red.data();
     float* blue = sc.blue.data();
-    float* anc_r = sc.anc_r.data();
-    float* anc_b = sc.anc_b.data();
-
-    std::vector<float> beta_r_half(std::max<size_t>(1, size_t(Hh) * Wh), 1.0f);
-    std::vector<float> beta_b_half(std::max<size_t>(1, size_t(Hh) * Wh), 1.0f);
-    const float sat_lo_0 = sat_lo_arr[0], sat_ispan_0 = sat_ispan_arr[0];
-    float g_sat_lo = sat_lo_0, g_sat_ispan = sat_ispan_0;
-    if (is_aeb) {
+    ctx.red = red;
+    ctx.blue = blue;
+    ctx.anc_r = sc.anc_r.data();
+    ctx.anc_b = sc.anc_b.data();
+    ctx.span_r_half.assign(n_half_c, 0.0f);
+    ctx.span_b_half.assign(n_half_c, 0.0f);
+    ctx.beta_r_half.assign(std::max<size_t>(1, size_t(Hh) * Wh), 1.0f);
+    ctx.beta_b_half.assign(std::max<size_t>(1, size_t(Hh) * Wh), 1.0f);
+    ctx.g_sat_lo = ctx.sat_lo_arr[0];
+    ctx.g_sat_ispan = ctx.sat_ispan_arr[0];
+    if (ctx.is_aeb) {
         for (int n = 1; n < j.N; ++n) {
-            if (sat_lo_arr[n] > g_sat_lo) {
-                g_sat_lo = sat_lo_arr[n];
-                g_sat_ispan = sat_ispan_arr[n];
+            if (ctx.sat_lo_arr[n] > ctx.g_sat_lo) {
+                ctx.g_sat_lo = ctx.sat_lo_arr[n];
+                ctx.g_sat_ispan = ctx.sat_ispan_arr[n];
             }
         }
     }
-    if (Hh >= 1 && Wh >= 1) {
-        parallel_for_rows(Hh, nt, [&](int r0, int r1, int) {
-            auto local_g_anc = [&](int rr, int cc, float fallback_g) -> float {
-                const int rm = std::max(0, rr - 1), rp = std::min(H - 1, rr + 1);
-                const int cm = std::max(0, cc - 1), cp = std::min(W - 1, cc + 1);
-                float gs = 0.0f, gc = 0.0f;
-                const int coords[4][2] = {{rm, cc}, {rp, cc}, {rr, cm}, {rr, cp}};
-                for (int k = 0; k < 4; ++k) {
-                    const int yr = coords[k][0], xc = coords[k][1];
-                    const uint8_t ch = is_bayer ? cfa2x2[yr & 1][xc & 1] : j.cfa6x6[yr % 6][xc % 6];
-                    if (ch == 1) {
-                        gs += j.c_anc_1x[size_t(yr) * W + xc];
-                        gc += 1.0f;
-                    }
-                }
-                return (gc > 0.0f) ? (gs / gc) : fallback_g;
-            };
-            auto g_bar_cell_init = [&](int hr, int hc) -> float {
-                const int rm = std::max(0, hr - 1), rp = std::min(std::max(0, Hh - 1), hr + 1);
-                const int cm = std::max(0, hc - 1), cp = std::min(std::max(0, Wh - 1), hc + 1);
-                const int rs[3] = {rm, hr, rp}, cs[3] = {cm, hc, cp};
-                const float kw[3] = {0.25f, 0.50f, 0.25f};
-                float acc = 0.0f;
-                for (int dy = 0; dy < 3; ++dy) {
-                    const float* gr_h = j.g_guide + size_t(rs[dy]) * std::max(1, Wh);
-                    acc += kw[dy] * (kw[0] * gr_h[cs[0]] + kw[1] * gr_h[cs[1]] + kw[2] * gr_h[cs[2]]);
-                }
-                return acc;
-            };
-            auto eval_concentric_diff_anchor = [&](int yi, int xi, uint8_t tch, float wb, float fallback_g,
-                                                   float& out_span, float& out_beta) -> float {
-                const float yc = float(2 * yi) + 0.5f, xc = float(2 * xi) + 0.5f;
-                const int ry0_8 = std::max(0, 2 * yi - 3), ry1_8 = std::min(H - 1, 2 * yi + 4);
-                const int cx0_8 = std::max(0, 2 * xi - 3), cx1_8 = std::min(W - 1, 2 * xi + 4);
-                const int ry0_6 = std::max(0, 2 * yi - 2), ry1_6 = std::min(H - 1, 2 * yi + 3);
-                const int cx0_6 = std::max(0, 2 * xi - 2), cx1_6 = std::min(W - 1, 2 * xi + 3);
-                const float v_1px = sig0_ref + gain_ref * std::max(0.0f, fallback_g);
-                float sw_c = 0.0f, sv_c = 0.0f, sg_c = 0.0f, sgg_c = 0.0f, svg_c = 0.0f;
-                float sum_v6 = 0.0f, sum_g6 = 0.0f, sum_w6 = 0.0f;
-                float g_mn_loc = 1e30f, g_mx_loc = -1e30f;
-                float vv_s[16], gg_s[16];
-                int d_cnt = 0;
-                bool any_hi = false;
-                for (int rr = ry0_8; rr <= ry1_8; ++rr) {
-                    const float dy2 = (float(rr) - yc) * (float(rr) - yc);
-                    const bool in_r6 = (rr >= ry0_6 && rr <= ry1_6);
-                    for (int cc = cx0_8; cc <= cx1_8; ++cc) {
-                        const uint8_t ch = is_bayer ? cfa2x2[rr & 1][cc & 1] : j.cfa6x6[rr % 6][cc % 6];
-                        if (ch != tch) continue;
-                        const float raw_c = j.c_anc_1x[size_t(rr) * W + cc];
-                        const float g_loc = local_g_anc(rr, cc, fallback_g);
-                        const float v_wb = raw_c * wb;
-                        const float st_c = (raw_c > g_sat_lo) ? sat_taper_slow(raw_c, g_sat_lo, g_sat_ispan) : 1.0f;
-                        const float st_g = (g_loc > g_sat_lo) ? sat_taper_slow(g_loc, g_sat_lo, g_sat_ispan) : 1.0f;
-                        const float d2 = dy2 + (float(cc) - xc) * (float(cc) - xc);
-                        const float wc = (st_c * st_g) / (2.0f + d2);
-                        sw_c += wc;
-                        sv_c += wc * v_wb;
-                        sg_c += wc * g_loc;
-                        sgg_c += wc * g_loc * g_loc;
-                        svg_c += wc * v_wb * g_loc;
-                        if (in_r6 && cc >= cx0_6 && cc <= cx1_6) {
-                            const float w6 = (st_c * st_g) / (0.25f + d2);
-                            sum_v6 += w6 * v_wb;
-                            sum_g6 += w6 * g_loc;
-                            sum_w6 += w6;
-                            if (raw_c >= 0.60f * g_sat_lo || g_loc >= 0.60f * g_sat_lo) any_hi = true;
-                            if (raw_c < g_sat_lo && g_loc < g_sat_lo && d_cnt < 16) {
-                                vv_s[d_cnt] = v_wb;
-                                gg_s[d_cnt] = g_loc;
-                                g_mn_loc = std::min(g_mn_loc, g_loc);
-                                g_mx_loc = std::max(g_mx_loc, g_loc);
-                                ++d_cnt;
-                            }
-                        }
-                    }
-                }
-                float beta_c = 1.0f;
-                if (sw_c > 1e-6f) {
-                    const float inv_sw = 1.0f / sw_c;
-                    const float mv = sv_c * inv_sw, mg = sg_c * inv_sw;
-                    const float cov_vg = svg_c * inv_sw - mv * mg;
-                    const float var_g_sig = std::max(0.0f, (sgg_c * inv_sw - mg * mg) - v_1px);
-                    const float v_gate = std::max(8.0f * v_1px, 1e-4f * mg * mg + 1e-16f);
-                    if (var_g_sig > v_gate && cov_vg < 0.45f * var_g_sig) {
-                        const float raw_b = clamp_f(std::max(0.0f, cov_vg) / std::max(1e-18f, var_g_sig), 0.0f, 1.0f);
-                        const float g_str = clamp_f((var_g_sig - v_gate) / v_gate, 0.0f, 1.0f);
-                        const float c_str = clamp_f((0.45f * var_g_sig - cov_vg) / (0.30f * var_g_sig), 0.0f, 1.0f);
-                        beta_c = 1.0f - (g_str * c_str) * (1.0f - raw_b);
-                    }
-                }
-                out_beta = beta_c;
-                const float g_bar_h = (beta_c < 0.9999f) ? g_bar_cell_init(yi, xi) : fallback_g;
-                float d_mn1 = 1e30f, d_mn2 = 1e30f, d_mx1 = -1e30f, d_mx2 = -1e30f;
-                for (int k = 0; k < d_cnt; ++k) {
-                    const float u_k = vv_s[k] - beta_c * gg_s[k];
-                    if (u_k < d_mn1) { d_mn2 = d_mn1; d_mn1 = u_k; } else if (u_k < d_mn2) { d_mn2 = u_k; }
-                    if (u_k > d_mx1) { d_mx2 = d_mx1; d_mx1 = u_k; } else if (u_k > d_mx2) { d_mx2 = u_k; }
-                }
-                const float n_floor = 3.5f * wb * std::sqrt(std::max(1e-16f, v_1px));
-                (void)any_hi; (void)g_mn_loc; (void)g_mx_loc;
-                out_span = (d_cnt >= 4 && d_mx2 > d_mn2) ? std::max(0.0f, (d_mx2 - d_mn2) - n_floor) : 0.0f;
-                return (sum_w6 > 1e-12f)
-                    ? ((sum_v6 - beta_c * sum_g6) / sum_w6 - (1.0f - beta_c) * g_bar_h)
-                    : 0.0f;
-            };
-            for (int yi = r0; yi < r1; ++yi) {
-                float* ar = anc_r + size_t(yi) * Wh;
-                float* ab = anc_b + size_t(yi) * Wh;
-                float* sr = span_r_half.data() + size_t(yi) * Wh;
-                float* sb = span_b_half.data() + size_t(yi) * Wh;
-                float* br = beta_r_half.data() + size_t(yi) * Wh;
-                float* bb = beta_b_half.data() + size_t(yi) * Wh;
-                const float* gg = j.g_guide + size_t(yi) * Wh;
-                for (int xi = 0; xi < Wh; ++xi) {
-                    ar[xi] = eval_concentric_diff_anchor(yi, xi, 0, j.wb_r, gg[xi], sr[xi], br[xi]);
-                    ab[xi] = eval_concentric_diff_anchor(yi, xi, 2, j.wb_b, gg[xi], sb[xi], bb[xi]);
-                }
-            }
-        });
-    }
-
-    const int opt_oy_v3 = j.eff_opt_origin_y(), opt_ox_v3 = j.eff_opt_origin_x();
-    const float opt_cy = 0.5f * float(j.eff_opt_full_H1()), opt_cx = 0.5f * float(j.eff_opt_full_W1());
-    const float inv_opt_r = 1.0f / std::max(1.0f, std::max(opt_cy, opt_cx));
-    const float hl_lim = j.glint_desat ? (j.is_astro ? 0.88f : 0.85f) : 1.0e6f;
-    auto sample_green_out = [&](float gy_o, float gx_o) -> float {
-        if (gy_o >= 0.0f && gy_o < float(H_out - 1) && gx_o >= 0.0f && gx_o < float(W_out - 1)) {
-            const int y0 = int(gy_o), x0 = int(gx_o);
-            const float fy_v = gy_o - float(y0), fx_v = gx_o - float(x0);
-            const float* r0 = green + size_t(y0) * W_out + x0;
-            const float* r1 = r0 + W_out;
-            return (1.0f - fy_v) * ((1.0f - fx_v) * r0[0] + fx_v * r0[1]) +
-                   fy_v * ((1.0f - fx_v) * r1[0] + fx_v * r1[1]);
-        }
-        return bilerp_clamped(green, H_out, W_out, gy_o, gx_o);
-    };
-
+    ctx.opt_oy_v3 = j.eff_opt_origin_y();
+    ctx.opt_ox_v3 = j.eff_opt_origin_x();
+    ctx.opt_cy = 0.5f * float(j.eff_opt_full_H1());
+    ctx.opt_cx = 0.5f * float(j.eff_opt_full_W1());
+    ctx.inv_opt_r = 1.0f / std::max(1.0f, std::max(ctx.opt_cy, ctx.opt_cx));
+    ctx.hl_lim = j.glint_desat ? (j.is_astro ? 0.88f : 0.85f) : 1.0e6f;
     const bool emit_gc2s_pilots = (j.chroma_pyr_levels >= 5 && j.N >= 2);
-    std::vector<uint32_t> pilA_1x, pilB_1x;
+    ctx.emit_gc2s_pilots = emit_gc2s_pilots;
     if (emit_gc2s_pilots) {
-        pilA_1x.assign(n_chroma, 0x7FFF7FFFu);
-        pilB_1x.assign(n_chroma, 0x7FFF7FFFu);
+        ctx.pilA_1x.assign(n_chroma, 0x7FFF7FFFu);
+        ctx.pilB_1x.assign(n_chroma, 0x7FFF7FFFu);
     }
 
-    parallel_for_rows(H, nt, [&](int y0, int y1, int) {
-        const float out_s_f = float(out_scale);
-        const int rad_c = j.is_xtrans ? 3 : 2;
-        const float xt_scale = j.is_xtrans ? ((j.N >= 4) ? 0.85f : 0.58f) : 1.0f;
-        const float dlim_c = j.is_xtrans ? 9.5f : 7.5f;
-        for (int xb = 0; xb < W; xb += s4_xtile) {
-            const int xe = std::min(W, xb + s4_xtile);
-            for (int Y = y0; Y < y1; ++Y) {
-                const float y1_f = float(Y);
-                const int yi = clamp_i(Y >> 1, 0, std::max(0, Hh - 1));
-                const size_t hrow = size_t(yi) * wh_stride;
-                const HalfAxis hay = h_ge2 ? hy_axis[size_t(Y * out_scale)] : HalfAxis{0, 1.0f, 0.0f};
-                const size_t bi_row0 = size_t(hay.i0) * wh_stride;
-                const float ry = (y1_f + float(opt_oy_v3)) - opt_cy;
-                const float ryn = ry * inv_opt_r;
-
-                for (int X = xb; X < xe; ++X) {
-                    const float x1_f = float(X);
-                    const int xi = clamp_i(X >> 1, 0, std::max(0, Wh - 1));
-                    const size_t hi = hrow + xi;
-                    const HalfAxis hax = h_ge2 ? hx_axis[size_t(X * out_scale)] : HalfAxis{0, 1.0f, 0.0f};
-                    const size_t b00 = bi_row0 + hax.i0;
-                    const size_t b10 = b00 + wh_stride;
-                    auto sample_half_c = [&](const float* p) -> float {
-                        if (!h_ge2) return p[0];
-                        return hay.f0 * (hax.f0 * p[b00] + hax.f1 * p[b00 + 1]) +
-                               hay.f1 * (hax.f0 * p[b10] + hax.f1 * p[b10 + 1]);
-                    };
-                    const float base_axx = scale_c * cov_glrt[hi * 3 + 0];
-                    const float base_axy = scale_c * cov_glrt[hi * 3 + 1];
-                    const float base_ayy = scale_c * cov_glrt[hi * 3 + 2];
-                    const float g_gd = j.g_guide[hi];
-                    const float g_here = green[size_t(Y * out_scale) * W_out + size_t(X * out_scale)];
-
-                    const float rx = (x1_f + float(opt_ox_v3)) - opt_cx;
-                    const float rxn = rx * inv_opt_r;
-                    const float rn = rxn * rxn + ryn * ryn;
-                    const float br_x = clamp_f(sample_half_c(beta_r_half.data()), 0.0f, 1.0f);
-                    const float bb_x = clamp_f(sample_half_c(beta_b_half.data()), 0.0f, 1.0f);
-                    float g_mean_here = g_gd;
-                    if (br_x < 0.9999f || bb_x < 0.9999f) {
-                        auto g_bar_cell_s4 = [&](int hr, int hc) -> float {
-                            const int rm = std::max(0, hr - 1), rp = std::min(std::max(0, Hh - 1), hr + 1);
-                            const int cm = std::max(0, hc - 1), cp = std::min(std::max(0, Wh - 1), hc + 1);
-                            const int rs[3] = {rm, hr, rp}, cs[3] = {cm, hc, cp};
-                            const float kw[3] = {0.25f, 0.50f, 0.25f};
-                            float acc = 0.0f;
-                            for (int dy = 0; dy < 3; ++dy) {
-                                const float* gr_h = j.g_guide + size_t(rs[dy]) * std::max(1, Wh);
-                                acc += kw[dy] * (kw[0] * gr_h[cs[0]] + kw[1] * gr_h[cs[1]] + kw[2] * gr_h[cs[2]]);
-                            }
-                            return acc;
-                        };
-                        if (!h_ge2) {
-                            g_mean_here = g_bar_cell_s4(0, 0);
-                        } else {
-                            const int hr0 = hay.i0, hr1 = std::min(std::max(0, Hh - 1), hr0 + 1);
-                            const int hc0 = hax.i0, hc1 = std::min(std::max(0, Wh - 1), hc0 + 1);
-                            g_mean_here = hay.f0 * (hax.f0 * g_bar_cell_s4(hr0, hc0) + hax.f1 * g_bar_cell_s4(hr0, hc1)) +
-                                          hay.f1 * (hax.f0 * g_bar_cell_s4(hr1, hc0) + hax.f1 * g_bar_cell_s4(hr1, hc1));
-                        }
-                    }
-                    float pil_a_ch[2] = {0.0f, 0.0f}, pil_b_ch[2] = {0.0f, 0.0f};
-                    bool has_pil_ch[2] = {false, false};
-                    for (int b = 0; b < 2; ++b) {
-                        const float anc_diff = sample_half_c(b ? anc_b : anc_r);
-                        const float chr_span = sample_half_c(b ? span_b_half.data() : span_r_half.data());
-                        const float beta_c = b ? bb_x : br_x;
-                        const float g_off_c = (1.0f - beta_c) * g_mean_here;
-                        const float wb = b ? j.wb_b : j.wb_r;
-                        const float anchor_raw = std::max(0.0f, (beta_c * g_gd + g_off_c + anc_diff) / std::max(1e-4f, wb));
-                        const float c_pos = std::max(0.0f, std::max(anchor_raw, g_gd));
-                        const float s_scale = std::max(1e-7f, std::max(g_mean_here, c_pos * wb));
-                        const float opp_b = clamp_f((chr_span - 0.04f * s_scale) / (0.30f * s_scale), 0.0f, 1.0f);
-                        const float tight_mul = (scale_c + 1.05f * opp_b) * (1.0f / 0.55f);
-                        const float area_c_norm = tight_mul;
-                        const float v_ref = sig0_ref + gain_ref * c_pos;
-                        const float nlt_sq = (j.q_chroma_var > 0.0f)
-                            ? heraw_gpu::gpu_eval_nlt_sq(j.q_nlt_s0, j.q_nlt_s1, j.q_nlt_s2, c_pos) : 0.0f;
-                        const float thr_base_wb = (!is_aeb && any_rob)
-                            ? (wb * (4.0f * std::sqrt(std::max(0.0f, v_ref + j.q_chroma_var * nlt_sq)) + 0.03f * c_pos)) : 0.0f;
-                        const float lca = (b ? j.lca_b_k1 : j.lca_r_k1) + (b ? j.lca_b_k2 : j.lca_r_k2) * rn;
-                        const float lca_dy = lca * ry, lca_dx = lca * rx;
-                        const uint8_t target_ch = b ? 2 : 0;
-                        const int rb_y_par = rb_ry[b], rb_x_par = rb_rx[b];
-
-                        float S0 = 0.0f, Sx = 0.0f, Sy = 0.0f;
-                        float Sxx = 0.0f, Sxy = 0.0f, Syy = 0.0f;
-                        float T0 = 0.0f, Tx = 0.0f, Ty = 0.0f;
-                        float s0_a = 0.0f, t0_a = 0.0f, s0_b = 0.0f, t0_b = 0.0f;
-                        float dmin = std::numeric_limits<float>::infinity();
-                        float dmax = -dmin;
-
-                        for (int n = 0; n < j.N; ++n) {
-                            const float fw = fw_arr[n];
-                            if (fw <= 0.0f) continue;
-                            const int fold_n = ((n + 1) >> 1) & 1;
-                            const float mw_raw = unit_mw_arr[n] ? 1.0f : sample_half_c(motion[n].data());
-                            const float mw = (j.is_virtual_nd ? 1.0f : mw_raw) * fw;
-                            if (mw < 0.01f) continue;
-
-                            const float dy = (has_flow_arr[n] ? 2.0f * sample_half_c(fy[n].data()) : 0.0f)
-                                           + lca_dy + ois_arr[n][b * 2];
-                            const float dx = (has_flow_arr[n] ? 2.0f * sample_half_c(fx[n].data()) : 0.0f)
-                                           + lca_dx + ois_arr[n][b * 2 + 1];
-                            const float yt = (float(Y + j.origin_y) + dy) - float(j.origin_y);
-                            const float xt = (float(X + j.origin_x) + dx) - float(j.origin_x);
-                            if (yt < -0.5f || yt > float(H) - 0.5f || xt < -0.5f || xt > float(W) - 0.5f) continue;
-
-                            const float* f_ptr = frames[n].data();
-                            const float sat_lo_n = sat_lo_arr[n], sat_ispan_n = sat_ispan_arr[n];
-                            float inv_var_rel = 1.0f;
-                            const bool use_rob = rob_arr[n] != 0;
-                            float thr_wb = thr_base_wb;
-                            if (is_aeb && !j.is_virtual_nd) {
-                                const float v_n = rv_arr[n] + sh_arr[n] * c_pos;
-                                if (v_ref > 1e-12f && v_n > 1e-12f) {
-                                    inv_var_rel = clamp_f(v_ref / v_n, 0.02f, 32.0f);
-                                }
-                                if (use_rob) thr_wb = wb * (4.0f * std::sqrt(std::max(0.0f, v_n + j.q_chroma_var * nlt_sq)) + 0.03f * c_pos);
-                            }
-                            if (use_rob && chr_span > 0.0f && mw >= 0.72f * fw) {
-                                thr_wb += 1.35f * chr_span * clamp_f((mw / fw - 0.72f) * (1.0f / 0.20f), 0.0f, 1.0f);
-                            }
-
-                            const int r_lo = std::max(0, int(std::floor(yt)) - (rad_c - 1));
-                            const int r_hi = std::min(H - 1, int(std::floor(yt)) + rad_c);
-                            const int c_lo = std::max(0, int(std::floor(xt)) - (rad_c - 1));
-                            const int c_hi = std::min(W - 1, int(std::floor(xt)) + rad_c);
-                            auto accum_rb = [&](int cc, float yy, float gy_src, float raw_v) {
-                                const float xx = float(cc) - xt;
-                                const float d_base = xt_scale * (base_axx * xx * xx + 2.0f * base_axy * xx * yy + base_ayy * yy * yy);
-                                if (d_base > dlim_c) return;
-                                float st_raw = 1.0f;
-                                if (raw_v > sat_lo_n) [[unlikely]] st_raw = sat_taper_slow(raw_v, sat_lo_n, sat_ispan_n);
-                                const float v = raw_v * wb;
-                                const float gx_src = ((float(cc + j.origin_x) - dx) - float(j.origin_x)) * out_s_f;
-                                const float g_ref = sample_green_out(gy_src, gx_src);
-                                float st_g = 1.0f;
-                                if (g_ref > g_sat_lo) [[unlikely]] st_g = sat_taper_slow(g_ref, g_sat_lo, g_sat_ispan);
-                                const float dv = v - (beta_c * g_ref + g_off_c);
-                                float rob = 1.0f;
-                                if (use_rob && (g_gd < 0.82f * sat0 && raw_v < 0.82f * sat0)) {
-                                    const float ad = std::fabs(dv - anc_diff);
-                                    if (ad > thr_wb) { const float q = thr_wb / ad; rob = q * q * q; }
-                                }
-                                const float w_kern = weight_exp(0.5f * d_base * tight_mul) + 0.035f * weight_exp(0.5f * d_base);
-                                const float w = mw * inv_var_rel * (st_raw * st_g) * rob * w_kern;
-                                if (w <= 1e-12f) return;
-                                S0 += w; Sx += w * xx; Sy += w * yy;
-                                Sxx += w * xx * xx; Sxy += w * xx * yy; Syy += w * yy * yy;
-                                T0 += w * dv; Tx += w * xx * dv; Ty += w * yy * dv;
-                                if (fold_n == 0) { s0_a += w; t0_a += w * dv; }
-                                else             { s0_b += w; t0_b += w * dv; }
-                                dmin = std::min(dmin, dv);
-                                dmax = std::max(dmax, dv);
-                            };
-                            if (rb_y_par >= 0) {
-                                int rr_start = r_lo;
-                                if ((rr_start & 1) != rb_y_par) ++rr_start;
-                                int cc_start = c_lo;
-                                if ((cc_start & 1) != rb_x_par) ++cc_start;
-                                for (int rr = rr_start; rr <= r_hi; rr += 2) {
-                                    const float* f_row = f_ptr + size_t(rr) * W;
-                                    const float yy = float(rr) - yt;
-                                    const float gy_src = ((float(rr + j.origin_y) - dy) - float(j.origin_y)) * out_s_f;
-                                    for (int cc = cc_start; cc <= c_hi; cc += 2) accum_rb(cc, yy, gy_src, f_row[cc]);
-                                }
-                            } else {
-                                for (int rr = r_lo; rr <= r_hi; ++rr) {
-                                    const uint8_t* rcfa = j.cfa6x6[rr % 6];
-                                    const float* f_row = f_ptr + size_t(rr) * W;
-                                    const float yy = float(rr) - yt;
-                                    const float gy_src = ((float(rr + j.origin_y) - dy) - float(j.origin_y)) * out_s_f;
-                                    for (int cc = c_lo; cc <= c_hi; ++cc) {
-                                        const uint8_t ch = is_bayer ? cfa2x2[rr & 1][cc & 1] : rcfa[cc % 6];
-                                        if (ch == target_ch) accum_rb(cc, yy, gy_src, f_row[cc]);
-                                    }
-                                }
-                            }
-                        }
-
-                        float diff = anc_diff;
-                        if (S0 > 1e-8f) {
-                            const float inv_s0 = 1.0f / S0;
-                            const float nw_diff = T0 * inv_s0;
-                            const float mx = Sx * inv_s0, my = Sy * inv_s0;
-                            const float F00 = std::max(0.0f, Sxx - Sx * mx);
-                            const float F01 = Sxy - Sx * my;
-                            const float F11 = std::max(0.0f, Syy - Sy * my);
-                            const float tr_f = (F00 + F11) * inv_s0;
-                            const float df_f = (F00 - F11) * inv_s0;
-                            const float s01 = (2.0f * F01) * inv_s0;
-                            const float disc = std::sqrt(std::max(0.0f, df_f * df_f + s01 * s01));
-                            const float lam_min = std::max(0.0f, 0.5f * (tr_f - disc));
-                            const float phi_c = clamp_f((lam_min * area_c_norm) / 0.14f, 0.0f, 1.0f) *
-                                                clamp_f((S0 * area_c_norm) / 1.5f, 0.0f, 1.0f);
-                            const float reg = (0.02f * S0) / area_c_norm;
-                            const float F00_r = F00 + reg, F11_r = F11 + reg;
-                            const float det_r = std::max(1e-12f, F00_r * F11_r - F01 * F01);
-                            const float bx = (F11_r * (Tx - mx * T0) - F01 * (Ty - my * T0)) / det_r;
-                            const float by = (F00_r * (Ty - my * T0) - F01 * (Tx - mx * T0)) / det_r;
-                            const float q_lev = std::max(0.0f,
-                                S0 * (F11_r * mx * mx - 2.0f * F01 * mx * my + F00_r * my * my) / det_r);
-                            const float lev_cap = (q_lev > 0.35f) ? std::sqrt(0.35f / q_lev) : 1.0f;
-                            const float alpha_ll = phi_c * lev_cap;
-                            const float d_ll = clamp_f(nw_diff - alpha_ll * (bx * mx + by * my), dmin, dmax);
-                            const float cov_w = clamp_f(S0 / 0.35f, 0.0f, 1.0f);
-                            diff = cov_w * d_ll + (1.0f - cov_w) * anc_diff;
-                        }
-                        float hl_mul = 1.0f;
-                        if (j.glint_desat && g_here > 0.82f * sat0 && diff > 0.0f) {
-                            const float tg = clamp_f((g_here - 0.82f * sat0) / std::max(1e-5f, 0.16f * sat0), 0.0f, 1.0f);
-                            hl_mul *= 1.0f - tg * tg * (3.0f - 2.0f * tg);
-                        }
-                        const float peak = std::max(g_here, anchor_raw);
-                        if (peak > hl_lim) {
-                            const float t = clamp_f((peak - hl_lim) / 0.14f, 0.0f, 1.0f);
-                            hl_mul *= (1.0f - t) * (1.0f - t);
-                        }
-                        diff *= hl_mul;
-                        if (emit_gc2s_pilots && S0 > 1e-6f && s0_a > 0.05f * S0 && s0_b > 0.05f * S0) {
-                            pil_a_ch[b] = clamp_f(t0_a / s0_a, dmin, dmax) * hl_mul;
-                            pil_b_ch[b] = clamp_f(t0_b / s0_b, dmin, dmax) * hl_mul;
-                            has_pil_ch[b] = true;
-                        }
-                        (b ? blue : red)[size_t(Y) * W + X] = diff;
-                    }
-                    if (emit_gc2s_pilots && has_pil_ch[0] && has_pil_ch[1]) {
-                        const size_t idx_c = size_t(Y) * W + X;
-                        pilA_1x[idx_c] = heraw_gc2s::pack_f16x2(pil_a_ch[0], pil_a_ch[1]);
-                        pilB_1x[idx_c] = heraw_gc2s::pack_f16x2(pil_b_ch[0], pil_b_ch[1]);
-                    }
-                }
-            }
-        }
-    }, 16);
+    if (cfa_spec.is_xtrans()) {
+        heraw_xtrans_stage45::prep_chroma_anchors(ctx);
+        heraw_xtrans_stage45::fuse_chroma(ctx);
+    } else {
+        heraw_bayer_stage45::prep_chroma_anchors(ctx);
+        heraw_bayer_stage45::fuse_chroma(ctx);
+    }
+    auto& beta_r_half = ctx.beta_r_half;
+    auto& beta_b_half = ctx.beta_b_half;
+    auto& pilA_1x = ctx.pilA_1x;
+    auto& pilB_1x = ctx.pilB_1x;
     sc.anc_r.release();
     sc.anc_b.release();
 
@@ -3681,9 +2948,9 @@ inline bool run_stage45_unified_v3(heraw_gpu::Stage45GpuJob& j, int out_scale, R
                     const float boost = j.snr_boost_half ? j.snr_boost_half[size_t(cy1) * std::max(1, Wh) + cx1] : 1.0f;
                     float eta_ratio = 1.0f;
                     {
-                        const int ey = clamp_i((py + 32) >> eta_shift, 0, eta_h - 1);
-                        const int ex = clamp_i((px + 32) >> eta_shift, 0, eta_w - 1);
-                        const float el = local_eta_q[size_t(ey) * eta_w + ex];
+                        const int ey = clamp_i((py + 32) >> ctx.eta_shift, 0, ctx.eta_h - 1);
+                        const int ex = clamp_i((px + 32) >> ctx.eta_shift, 0, ctx.eta_w - 1);
+                        const float el = ctx.local_eta_q[size_t(ey) * ctx.eta_w + ex];
                         if (el >= 0.0f) eta_ratio = clamp_f(el * inv_mean_eta, 0.25f, 3.0f);
                     }
                     const float nu_ana = 1024.0f * eta_ratio * boost * boost;

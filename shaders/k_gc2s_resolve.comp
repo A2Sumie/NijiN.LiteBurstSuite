@@ -79,6 +79,9 @@ void main(){
     if(pc.sqrt_fa_fb>0.0){
         vec2 a0=unpackHalf2x16(ra[n+i]),b0=unpackHalf2x16(bb[n+i]);
         if(valid2(a0) && valid2(b0)){
+            vec2 diff=0.5*(a0+b0)-outv, hd=0.5*(a0-b0);
+            vec2 agree=max(vec2(0.0),1.0-hd*hd/(diff*diff+1e-20));
+            if(all(equal(agree*diff,vec2(0.0)))){ra[i]=floatBitsToUint(outv.x);bb[i]=floatBitsToUint(outv.y);return;}
             float mass=0.0,mass2=0.0,gm=0.0,g2=0.0;
             vec2 ma=vec2(0.0),mb=vec2(0.0),cross_ab=vec2(0.0),noise=vec2(0.0);
             for(int dy=-4;dy<=4;dy+=2) for(int dx=-4;dx<=4;dx+=2){
@@ -96,9 +99,7 @@ void main(){
                 float inv=1.0/mass;
                 float vg=max(0.0,g2*inv-(gm*inv)*(gm*inv));
                 vec2 vn=max(noise*inv,local_c00(y,x).xz*inv);
-                vec2 signal=max(vec2(0.0),cross_ab*inv-(ma*inv)*(mb*inv)-2.0*vn*sqrt(mass2)*inv);
-                vec2 diff=0.5*(a0+b0)-outv, hd=0.5*(a0-b0);
-                vec2 agree=max(vec2(0.0),1.0-hd*hd/(diff*diff+1e-20));
+                vec2 signal=max(vec2(0.0),cross_ab*inv-(ma*inv)*(mb*inv)-(2.0*sqrt(mass2)*inv)*vn);
                 outv+=signal/(signal+vn+vg+1e-20)*agree*diff;
             }
         }

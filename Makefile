@@ -67,7 +67,7 @@ LINUX_LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s -Wl,-z,noexecstack -ldl
 HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_types.hpp heraw_cfa_contract.hpp heraw_bayer_preproc.hpp heraw_xtrans_preproc.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
 	heraw_wvdc_router.hpp heraw_wavelet_noise.hpp heraw_stage4c_subspace.hpp heraw_preview2_modules.hpp \
 	heraw_hq_manifold.hpp heraw_motion_surface_ref.hpp \
-	heraw_gpu_backend.hpp heraw_gpu_vulkan.hpp heraw_gpu_spirv.hpp heraw_cpu_stage45.hpp $(wildcard heraw_suite_*.hpp)
+	heraw_gpu_backend.hpp heraw_gpu_vulkan.hpp heraw_gpu_spirv.hpp heraw_cpu_stage45.hpp heraw_bayer_stage45.hpp heraw_xtrans_stage45.hpp $(wildcard heraw_suite_*.hpp)
 GUI_HDRS := heraw_fs_utf8.hpp heraw_brand_assets.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_gui_i18n.hpp
 VERSION := $(shell awk '$$2 == "NIJIN_VERSION" { gsub(/"/, "", $$3); print $$3 }' heraw_version.hpp)
 

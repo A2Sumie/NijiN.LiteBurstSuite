@@ -10439,7 +10439,6 @@ static int execute_sr_group(
     }
 #endif
     if (cfg.silicon_clean && N >= 3 && !bracket_exposures) {
-        core_execution.silicon_cleanup = nullptr;
         core_execution.crop_shifts_yx = &crop_track_shifts_yx;
         if(cfg.backend!=heraw_gpu::BackendPref::CPU && !gpu_auto_disabled && size_t(H1)*W1>=1024*1024)
             core_execution.sensor_residual=[&](const float* scene,heraw_core::Frames& residual) {

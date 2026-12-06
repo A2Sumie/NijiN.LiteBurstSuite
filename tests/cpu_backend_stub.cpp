@@ -17,10 +17,6 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
     job.out_err = "CPU test build";
     return false;
 }
-bool run_silicon_cleanup_gpu(SiliconCleanupGpuJob& job) {
-    job.out_err = "CPU test build";
-    return false;
-}
 bool run_v3_odd_huber_v2_diag_gpu(V3OddHuberDiagGpuJob& job) {
     job.out_err = "CPU test build";
     return false;

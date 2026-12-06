@@ -72,6 +72,8 @@ void main() {
 
     int rb = int(floor(yt0));
     int cb = int(floor(xt0));
+    int g_col0 = (cfa_at(0, 0) == 1u) ? 0 : 1;
+    int g_col1 = (cfa_at(1, 0) == 1u) ? 0 : 1;
     for (int rr = rb - 1; rr <= rb + 2; ++rr) {
         int r_cl = clamp(rr, 0, pc.H1 - 1);
         float dy_0 = float(rr) - yt0;
@@ -79,7 +81,8 @@ void main() {
         int cc_start = cb - 1;
         int cc_step = 1;
         if (pc.is_xtrans == 0) {
-            if (((r_cl + cc_start) & 1) == 0) ++cc_start;
+            int par = ((r_cl & 1) == 0) ? g_col0 : g_col1;
+            if ((cc_start & 1) != par) ++cc_start;
             cc_step = 2;
         }
         for (int cc = cc_start; cc <= cb + 2; cc += cc_step) {

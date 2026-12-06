@@ -63,6 +63,9 @@ enum KernelId {
     K_V3_PREP_GUIDES,
     K_V3_GREEN,
     K_V3_CHROMA,
+    K_XT_PREP_GUIDES,
+    K_XT_GREEN,
+    K_XT_CHROMA,
     K_V3_VST_FWD,
     K_V3_FFT64_SURE,
     K_V3_DV_HALF,
@@ -78,12 +81,6 @@ enum KernelId {
     K_M5A_JACOBIAN,
     K_M5B_FFT64,
     K_M5B_CLAMP,
-    K_C13_WARP_RGB,
-    K_C13_SCENE,
-    K_C13_MED_4PH,
-    K_C13_HP97,
-    K_C13_SENSOR_RES,
-    K_C13_HOT_MAP,
     K_GC2S_FINE_INIT,
     K_GC2S_RESTRICT,
     K_GC2S_DIFFUSE,
@@ -126,6 +123,9 @@ static const SpvEntry kSpvTable[K_COUNT] = {
     {heraw_spirv::k_v3_prep_guides_spv,  sizeof(heraw_spirv::k_v3_prep_guides_spv)},
     {heraw_spirv::k_v3_green_spv,        sizeof(heraw_spirv::k_v3_green_spv)},
     {heraw_spirv::k_v3_chroma_spv,       sizeof(heraw_spirv::k_v3_chroma_spv)},
+    {heraw_spirv::k_xt_prep_guides_spv,  sizeof(heraw_spirv::k_xt_prep_guides_spv)},
+    {heraw_spirv::k_xt_green_spv,        sizeof(heraw_spirv::k_xt_green_spv)},
+    {heraw_spirv::k_xt_chroma_spv,       sizeof(heraw_spirv::k_xt_chroma_spv)},
     {heraw_spirv::k_v3_vst_fwd_spv,      sizeof(heraw_spirv::k_v3_vst_fwd_spv)},
     {heraw_spirv::k_v3_fft64_sure_spv,   sizeof(heraw_spirv::k_v3_fft64_sure_spv)},
     {heraw_spirv::k_v3_dv_half_spv,      sizeof(heraw_spirv::k_v3_dv_half_spv)},
@@ -141,12 +141,6 @@ static const SpvEntry kSpvTable[K_COUNT] = {
     {heraw_spirv::k_m5a_jacobian_spv,    sizeof(heraw_spirv::k_m5a_jacobian_spv)},
     {heraw_spirv::k_m5b_fft64_spv,       sizeof(heraw_spirv::k_m5b_fft64_spv)},
     {heraw_spirv::k_m5b_clamp_spv,       sizeof(heraw_spirv::k_m5b_clamp_spv)},
-    {heraw_spirv::k_c13_warp_rgb_spv,    sizeof(heraw_spirv::k_c13_warp_rgb_spv)},
-    {heraw_spirv::k_c13_scene_spv,       sizeof(heraw_spirv::k_c13_scene_spv)},
-    {heraw_spirv::k_c13_med_4ph_spv,     sizeof(heraw_spirv::k_c13_med_4ph_spv)},
-    {heraw_spirv::k_c13_hp97_spv,        sizeof(heraw_spirv::k_c13_hp97_spv)},
-    {heraw_spirv::k_c13_sensor_res_spv,  sizeof(heraw_spirv::k_c13_sensor_res_spv)},
-    {heraw_spirv::k_c13_hot_map_spv,     sizeof(heraw_spirv::k_c13_hot_map_spv)},
     {heraw_spirv::k_gc2s_fine_init_spv,  sizeof(heraw_spirv::k_gc2s_fine_init_spv)},
     {heraw_spirv::k_gc2s_restrict_spv,   sizeof(heraw_spirv::k_gc2s_restrict_spv)},
     {heraw_spirv::k_gc2s_diffuse_spv,    sizeof(heraw_spirv::k_gc2s_diffuse_spv)},
@@ -1575,13 +1569,13 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
         PC_V3PrepGuides pcpg{H1, W1, Hh, Wh, 4 + 3 * job.N,
                              float(job.pg_sig0_sq), float(job.pg_gain),
                              cfa_w[0], cfa_w[1], cfa_w[2]};
-        disp_2d(K_V3_PREP_GUIDES, {&b_icov, &b_canc, &b_boost, &b_guides}, &pcpg, sizeof(pcpg), Wh, Hh);
+        disp_2d(is_bayer ? K_V3_PREP_GUIDES : K_XT_PREP_GUIDES, {&b_icov, &b_canc, &b_boost, &b_guides}, &pcpg, sizeof(pcpg), Wh, Hh);
 
         PC_V3Green pcg{H1, W1, Hh, Wh, Ew, Eh, job.N, out_scale,
                        job.origin_y, job.origin_x, is_bayer ? 1 : 0, job.is_clean_plate ? 1 : 0,
                        job.is_virtual_nd ? 1 : 0, is_aeb ? 1 : 0, any_rob ? 1 : 0, fcomp_off_eta,
                        cfa_w[0], cfa_w[1], cfa_w[2], job.disable_ha_fallback ? 1 : 0};
-        disp_2d(K_V3_GREEN, {&b_frames_all, &b_flows_all, &b_guides, &b_g0ha, &b_green0, &b_fcomp_eta}, &pcg, sizeof(pcg), W1, H1);
+        disp_2d(is_bayer ? K_V3_GREEN : K_XT_GREEN, {&b_frames_all, &b_flows_all, &b_guides, &b_g0ha, &b_green0, &b_fcomp_eta}, &pcg, sizeof(pcg), W1, H1);
 
         if (job.global_eta < 0.0 || job.eta_quarter_out != nullptr) {
             VkBufferCopy ce{eta_byte_off, 0, eta_byte_sz};
@@ -1610,7 +1604,7 @@ inline bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
                         job.eff_opt_origin_y(), job.eff_opt_origin_x(), is_bayer ? 1 : 0, job.is_xtrans ? 1 : 0,
                         job.is_virtual_nd ? 1 : 0, is_aeb ? 1 : 0, any_rob ? 1 : 0, job.is_astro ? 1 : 0,
                         cfa_w[0], cfa_w[1], cfa_w[2], emit_fold_pilots ? 1 : 0};
-        disp_2d(K_V3_CHROMA, {&b_frames_all, &b_flows_all, &b_guides, &b_green0, &b_dR, &b_dB}, &pcc, sizeof(pcc), W1, H1);
+        disp_2d(is_bayer ? K_V3_CHROMA : K_XT_CHROMA, {&b_frames_all, &b_flows_all, &b_guides, &b_green0, &b_dR, &b_dB}, &pcc, sizeof(pcc), W1, H1);
         if (!submit_wait()) { job.out_err = "Vulkan V3 chroma dispatch failed"; return false; }
     }
     vk.free_buf(b_frames_all);
@@ -3418,410 +3412,6 @@ inline bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
     job.out_samples = size_t(H) * W * 3;
     job.out_changed = total_chg;
     job.out_rms_update = std::sqrt(total_rms_sq / std::max<size_t>(1, job.out_samples));
-    return true;
-}
-
-inline bool run_silicon_cleanup_gpu(SiliconCleanupGpuJob& job) {
-    if (!job.raw || !job.cfa || job.H < 64 || job.W < 64 || (job.H & 1) || (job.W & 1)) {
-        job.out_err = "Invalid C13 GPU parameters";
-        return false;
-    }
-    const int N = int(job.raw->size());
-    if (N < 4 || N > 16) {
-        job.out_err = "C13 GPU supports 4..16 frames";
-        return false;
-    }
-    const int H1 = job.H, W1 = job.W, Hh = H1 / 2, Wh = W1 / 2;
-    const size_t n_1x = size_t(H1) * W1;
-    const size_t n_half = size_t(Hh) * Wh;
-    const bool has_flow = job.fy && job.fx && !job.fy->empty() && !job.fx->empty();
-    const bool has_mw = job.mw && !job.mw->empty();
-    for (int n = 0; n < N; ++n) {
-        if ((*job.raw)[n].size() != n_1x) { job.out_err = "C13 raw plane size mismatch"; return false; }
-        if (has_flow && (n >= int(job.fy->size()) || (*job.fy)[n].size() != n_half || (*job.fx)[n].size() != n_half)) {
-            job.out_err = "C13 flow plane size mismatch"; return false;
-        }
-        if (has_mw && (n >= int(job.mw->size()) || (*job.mw)[n].size() != n_half)) {
-            job.out_err = "C13 mw plane size mismatch"; return false;
-        }
-    }
-
-    std::vector<std::array<float, 2>> bounds_y((size_t)N, {0.0f, 0.0f});
-    if (has_flow) {
-        for (int n = 0; n < N; ++n) {
-            float ymn = 2.0f * (*job.fy)[n][0], ymx = ymn;
-            for (size_t i = 0; i < n_half; ++i) {
-                const float fyv = (*job.fy)[n][i], fxv = (*job.fx)[n][i];
-                if (!std::isfinite(fyv) || !std::isfinite(fxv)) {
-                    job.out_err = "Non-finite flow in C13 GPU";
-                    return false;
-                }
-                const float dy = 2.0f * fyv;
-                ymn = std::min(ymn, dy);
-                ymx = std::max(ymx, dy);
-            }
-            bounds_y[n] = {ymn, ymx};
-        }
-    }
-
-    using namespace detail;
-    auto& vk = global_vulkan();
-    if (!vk.ensure_init()) {
-        job.out_err = vk.init_err;
-        return false;
-    }
-    std::lock_guard<std::mutex> lk(vk.mtx);
-
-    const VkDeviceSize ssbo_cap = std::min<VkDeviceSize>(vk.max_ssbo_range, VkDeviceSize(256ULL << 20));
-    const VkDeviceSize scene_bytes = VkDeviceSize(n_half) * 3 * sizeof(float);
-    const VkDeviceSize res_single_bytes = VkDeviceSize(n_1x) * sizeof(float);
-    const VkDeviceSize flow_full_bytes = VkDeviceSize(n_half) * 4 * sizeof(float);
-    if (scene_bytes > vk.max_ssbo_range || res_single_bytes > vk.max_ssbo_range ||
-        flow_full_bytes > vk.max_ssbo_range) {
-        job.out_err = "Vulkan maxStorageBufferRange too small for C13";
-        return false;
-    }
-
-    const int band_hh_cap = std::max(16, std::min(Hh, int(ssbo_cap / VkDeviceSize(std::max<size_t>(1, size_t(N) * Wh * 12)))));
-    const VkDeviceSize warp_stack_bytes = VkDeviceSize(N) * band_hh_cap * Wh * 3 * sizeof(float);
-    const VkDeviceSize fb_bytes = VkDeviceSize(band_hh_cap) * Wh * 3 * sizeof(float);
-
-    const bool single_pass = (VkDeviceSize(N) * res_single_bytes <= ssbo_cap);
-    const int res_band_h_cap = single_pass
-        ? H1
-        : std::max(16, std::min(H1, int(ssbo_cap / VkDeviceSize(std::max<size_t>(1, size_t(N) * W1 * 4)))));
-    const VkDeviceSize res_buf_bytes = single_pass
-        ? VkDeviceSize(N) * res_single_bytes
-        : std::max(res_single_bytes, VkDeviceSize(N) * res_band_h_cap * W1 * sizeof(float));
-
-    const int max_hw = std::max(H1, W1);
-    const VkDeviceSize ph_bytes = VkDeviceSize(4) * max_hw * sizeof(float);
-    const VkDeviceSize val_bytes = VkDeviceSize(4) * max_hw * sizeof(uint32_t);
-    const int row4_frame_floats = H1 * 4;
-    const int col4_frame_floats = 4 * W1;
-    const int col_base_off = N * row4_frame_floats;
-    const VkDeviceSize rc_atlas_bytes = VkDeviceSize(N) * (row4_frame_floats + col4_frame_floats) * sizeof(float);
-    const VkDeviceSize hot_band_bytes = VkDeviceSize(res_band_h_cap) * W1 * sizeof(float);
-    const int wg_x = (W1 + 15) / 16;
-    const int max_wg_y = (res_band_h_cap + 15) / 16;
-    const VkDeviceSize wg_bytes = VkDeviceSize(wg_x) * max_wg_y * 5 * sizeof(float);
-
-    auto make_buf = [&](VulkanEngine::GpuBuf& b, VkDeviceSize sz, bool host_vis) -> bool {
-        return vk.alloc_buf(b, std::max<VkDeviceSize>(sz, 64), host_vis);
-    };
-
-    VulkanEngine::GpuBuf b_dummy, b_scene, b_stack, b_fb, b_raw, b_flow, b_res, b_ph, b_val, b_rc, b_hot, b_wg, b_stage;
-    const VkDeviceSize stage_bytes = std::max({res_single_bytes, flow_full_bytes, fb_bytes, hot_band_bytes + wg_bytes, rc_atlas_bytes});
-    if (!make_buf(b_dummy, 64, false) || !make_buf(b_scene, scene_bytes, false) ||
-        !make_buf(b_stack, warp_stack_bytes, false) || !make_buf(b_fb, fb_bytes, false) ||
-        !make_buf(b_raw, res_single_bytes, false) || !make_buf(b_flow, flow_full_bytes, false) ||
-        !make_buf(b_res, res_buf_bytes, false) || !make_buf(b_ph, ph_bytes, false) ||
-        !make_buf(b_val, val_bytes, false) || !make_buf(b_rc, rc_atlas_bytes, false) ||
-        !make_buf(b_hot, hot_band_bytes, false) || !make_buf(b_wg, wg_bytes, false) ||
-        !make_buf(b_stage, stage_bytes, true)) {
-        job.out_err = "Vulkan C13 buffer allocation failed";
-        return false;
-    }
-
-    auto begin_cb = [&]() {
-        vk.fpResetDescriptorPool(vk.dev, vk.ds_pool, 0);
-        vk.fpResetCommandBuffer(vk.cmd, 0);
-        VkCommandBufferBeginInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk.fpBeginCommandBuffer(vk.cmd, &bi);
-    };
-    auto submit_wait = [&]() -> bool {
-        if (vk.fpEndCommandBuffer(vk.cmd) != VK_SUCCESS) return false;
-        vk.fpResetFences(vk.dev, 1, &vk.fence);
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &vk.cmd;
-        if (vk.fpQueueSubmit(vk.queue, 1, &si, vk.fence) != VK_SUCCESS) return false;
-        return vk.fpWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
-    };
-    auto mem_barrier = [&]() {
-        VkMemoryBarrier mb{};
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-        vk.fpCmdPipelineBarrier(vk.cmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-            0, 1, &mb, 0, nullptr, 0, nullptr);
-    };
-    auto bind_and_dispatch = [&](KernelId kid, std::initializer_list<const VulkanEngine::GpuBuf*> bufs,
-                                 const void* pc, uint32_t pc_sz, uint32_t gx, uint32_t gy) {
-        VkDescriptorSet ds = VK_NULL_HANDLE;
-        VkDescriptorSetAllocateInfo dsai{};
-        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dsai.descriptorPool = vk.ds_pool;
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &vk.ds_layout;
-        vk.fpAllocateDescriptorSets(vk.dev, &dsai, &ds);
-        VkDescriptorBufferInfo dbi[6] = {};
-        VkWriteDescriptorSet wds[6] = {};
-        int idx = 0;
-        for (const auto* b : bufs) {
-            if (idx >= 6) break;
-            dbi[idx] = {b->buf, 0, VK_WHOLE_SIZE};
-            idx++;
-        }
-        for (; idx < 6; ++idx) dbi[idx] = {b_dummy.buf, 0, VK_WHOLE_SIZE};
-        for (int i = 0; i < 6; ++i) {
-            wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            wds[i].dstSet = ds;
-            wds[i].dstBinding = (uint32_t)i;
-            wds[i].descriptorCount = 1;
-            wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            wds[i].pBufferInfo = &dbi[i];
-        }
-        vk.fpUpdateDescriptorSets(vk.dev, 6, wds, 0, nullptr);
-        vk.fpCmdBindPipeline(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipes[kid]);
-        vk.fpCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipe_layout, 0, 1, &ds, 0, nullptr);
-        if (pc && pc_sz > 0) vk.fpCmdPushConstants(vk.cmd, vk.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_sz, pc);
-        vk.fpCmdDispatch(vk.cmd, gx, gy, 1);
-        mem_barrier();
-    };
-
-    uint32_t cfa_w[3] = {0, 0, 0};
-    for (int i = 0; i < 36; ++i) cfa_w[i / 16] |= uint32_t(job.cfa[i]) << ((i % 16) * 2);
-
-    // Step A: Half-res median scene synthesis in vertical bands
-    for (int by0 = 0; by0 < Hh; by0 += band_hh_cap) {
-        const int bh = std::min(band_hh_cap, Hh - by0);
-        for (int n = 0; n < N; ++n) {
-            int sy0 = std::max(0, std::min(H1 - 1, int(std::floor(2.0f * by0 + bounds_y[n][0])) - 3));
-            int sy1 = std::max(0, std::min(H1 - 1, int(std::ceil(2.0f * (by0 + bh - 1) + bounds_y[n][1])) + 4));
-            if (n == 0) {
-                sy0 = std::min(sy0, std::max(0, 2 * by0 - 3));
-                sy1 = std::max(sy1, std::min(H1 - 1, 2 * (by0 + bh - 1) + 4));
-            }
-            if (sy1 < sy0) { sy0 = 0; sy1 = 0; }
-            const int sy_cnt = sy1 - sy0 + 1;
-            const VkDeviceSize r_sz = VkDeviceSize(sy_cnt) * W1 * sizeof(float);
-            std::memcpy(b_stage.mapped, (*job.raw)[n].data() + size_t(sy0) * W1, (size_t)r_sz);
-            begin_cb();
-            VkBufferCopy cr{0, 0, r_sz};
-            vk.fpCmdCopyBuffer(vk.cmd, b_stage.buf, b_raw.buf, 1, &cr);
-            mem_barrier();
-            if (!submit_wait()) return false;
-
-            if (has_flow || has_mw) {
-                const VkDeviceSize f_sz = VkDeviceSize(bh) * Wh * 4 * sizeof(float);
-                float* fdst = (float*)b_stage.mapped;
-                const float* fy = has_flow ? (*job.fy)[n].data() + size_t(by0) * Wh : nullptr;
-                const float* fx = has_flow ? (*job.fx)[n].data() + size_t(by0) * Wh : nullptr;
-                const float* mw = has_mw ? (*job.mw)[n].data() + size_t(by0) * Wh : nullptr;
-                for (size_t i = 0; i < size_t(bh) * Wh; ++i) {
-                    fdst[i * 4 + 0] = fy ? fy[i] : 0.0f;
-                    fdst[i * 4 + 1] = fx ? fx[i] : 0.0f;
-                    fdst[i * 4 + 2] = mw ? mw[i] : 1.0f;
-                    fdst[i * 4 + 3] = 0.0f;
-                }
-                begin_cb();
-                VkBufferCopy cf{0, 0, f_sz};
-                vk.fpCmdCopyBuffer(vk.cmd, b_stage.buf, b_flow.buf, 1, &cf);
-                mem_barrier();
-                if (!submit_wait()) return false;
-            }
-
-            begin_cb();
-            PC_C13Warp wpc{
-                H1, W1, Hh, Wh, sy0, sy_cnt, by0, bh,
-                by0, bh, n, has_flow ? 1 : 0, has_mw ? 1 : 0, (n == 0) ? 1 : 0, 0, 0,
-                cfa_w[0], cfa_w[1], cfa_w[2], 0
-            };
-            bind_and_dispatch(K_C13_WARP_RGB, {&b_raw, &b_flow, &b_stack, &b_fb},
-                              &wpc, sizeof(wpc), (uint32_t)((Wh + 15) / 16), (uint32_t)((bh + 15) / 16));
-            if (!submit_wait()) return false;
-        }
-        begin_cb();
-        PC_C13Scene spc{Wh, by0, bh, N};
-        bind_and_dispatch(K_C13_SCENE, {&b_stack, &b_fb, &b_scene},
-                          &spc, sizeof(spc), (uint32_t)((Wh + 15) / 16), (uint32_t)((bh + 15) / 16));
-        if (!submit_wait()) return false;
-    }
-
-    auto upload_res_band = [&](int n, int band_y0, int band_h, int raw_has_band, int& hy0, int& hy_cnt) -> bool {
-        const VkDeviceSize r_sz = VkDeviceSize(raw_has_band ? band_h : H1) * W1 * sizeof(float);
-        std::memcpy(b_stage.mapped, (*job.raw)[n].data() + size_t(raw_has_band ? band_y0 : 0) * W1, (size_t)r_sz);
-        begin_cb();
-        VkBufferCopy cr{0, 0, r_sz};
-        vk.fpCmdCopyBuffer(vk.cmd, b_stage.buf, b_raw.buf, 1, &cr);
-        mem_barrier();
-        if (!submit_wait()) return false;
-
-        hy0 = 0; hy_cnt = 1;
-        if (has_flow || has_mw) {
-            const float yb_lo = float(band_y0) - bounds_y[n][1] - 4.0f;
-            const float yb_hi = float(band_y0 + band_h - 1) - bounds_y[n][0] + 4.0f;
-            const int hlo = has_flow
-                ? std::max(0, std::min(Hh - 1, int(std::floor(0.5f * std::min(float(band_y0), yb_lo))) - 2))
-                : std::max(0, std::min(Hh - 1, band_y0 / 2 - 2));
-            const int hhi = has_flow
-                ? std::max(hlo, std::min(Hh - 1, int(std::ceil(0.5f * std::max(float(band_y0 + band_h - 1), yb_hi))) + 2))
-                : std::max(hlo, std::min(Hh - 1, (band_y0 + band_h) / 2 + 2));
-            hy0 = hlo;
-            hy_cnt = hhi - hlo + 1;
-            const VkDeviceSize f_sz = VkDeviceSize(hy_cnt) * Wh * 4 * sizeof(float);
-            float* fdst = (float*)b_stage.mapped;
-            const float* fy = has_flow ? (*job.fy)[n].data() + size_t(hy0) * Wh : nullptr;
-            const float* fx = has_flow ? (*job.fx)[n].data() + size_t(hy0) * Wh : nullptr;
-            const float* mw = has_mw ? (*job.mw)[n].data() + size_t(hy0) * Wh : nullptr;
-            for (size_t i = 0; i < size_t(hy_cnt) * Wh; ++i) {
-                fdst[i * 4 + 0] = fy ? fy[i] : 0.0f;
-                fdst[i * 4 + 1] = fx ? fx[i] : 0.0f;
-                fdst[i * 4 + 2] = mw ? mw[i] : 1.0f;
-                fdst[i * 4 + 3] = 0.0f;
-            }
-            begin_cb();
-            VkBufferCopy cf{0, 0, f_sz};
-            vk.fpCmdCopyBuffer(vk.cmd, b_stage.buf, b_flow.buf, 1, &cf);
-            mem_barrier();
-            if (!submit_wait()) return false;
-        }
-        return true;
-    };
-
-    // Step B: Sensor residual + Row/Col 4-phase medians + 97-tap highpass
-    for (int n = 0; n < N; ++n) {
-        int hy0 = 0, hy_cnt = 1;
-        if (!upload_res_band(n, 0, H1, 0, hy0, hy_cnt)) return false;
-        const int res_off = single_pass ? int(size_t(n) * n_1x) : 0;
-        const int row4_off = n * row4_frame_floats;
-        const int col4_off = col_base_off + n * col4_frame_floats;
-
-        begin_cb();
-        PC_C13SensorRes srpc{
-            H1, W1, Hh, Wh, 0, H1, hy0, hy_cnt, res_off, 0, has_flow ? 1 : 0, has_mw ? 1 : 0,
-            job.read_variance, job.shot, cfa_w[0], cfa_w[1], cfa_w[2], 0
-        };
-        bind_and_dispatch(K_C13_SENSOR_RES, {&b_raw, &b_flow, &b_scene, &b_res},
-                          &srpc, sizeof(srpc), (uint32_t)((W1 + 15) / 16), (uint32_t)((H1 + 15) / 16));
-
-        PC_C13Med4Ph rmpc{H1, W1, 0, H1, res_off, 0, 0, 0};
-        bind_and_dispatch(K_C13_MED_4PH, {&b_res, &b_rc, &b_ph, &b_val},
-                          &rmpc, sizeof(rmpc), (uint32_t)H1, 1);
-
-        PC_C13Hp97 rhpc{H1, 0, row4_off, 0};
-        bind_and_dispatch(K_C13_HP97, {&b_ph, &b_val, &b_rc},
-                          &rhpc, sizeof(rhpc), (uint32_t)((H1 * 4 + 255) / 256), 1);
-
-        PC_C13Med4Ph cmpc{H1, W1, 1, W1, res_off, row4_off, 0, 0};
-        bind_and_dispatch(K_C13_MED_4PH, {&b_res, &b_rc, &b_ph, &b_val},
-                          &cmpc, sizeof(cmpc), (uint32_t)W1, 1);
-
-        PC_C13Hp97 chpc{W1, 1, col4_off, 0};
-        bind_and_dispatch(K_C13_HP97, {&b_ph, &b_val, &b_rc},
-                          &chpc, sizeof(chpc), (uint32_t)((W1 * 4 + 255) / 256), 1);
-
-        if (!submit_wait()) { job.out_err = "Vulkan C13 row/col FPN failed"; return false; }
-    }
-
-    std::vector<float> rc_host(size_t(N) * (row4_frame_floats + col4_frame_floats));
-    begin_cb();
-    VkBufferCopy crc{0, 0, rc_atlas_bytes};
-    vk.fpCmdCopyBuffer(vk.cmd, b_rc.buf, b_stage.buf, 1, &crc);
-    mem_barrier();
-    if (!submit_wait()) return false;
-    std::memcpy(rc_host.data(), b_stage.mapped, (size_t)rc_atlas_bytes);
-
-    // Step C: Consensus hot pixels + statistics
-    const float p_h = 0.075f;
-    const float hot_sigma = std::sqrt(std::max(1e-12f, job.read_variance + p_h * (job.shot + job.quad * p_h)));
-    const float hot_thr = 4.0f * hot_sigma;
-    std::vector<float> hot_host(n_1x, 0.0f);
-    double tot_before = 0.0, tot_after = 0.0, tot_rms = 0.0;
-    size_t tot_samples = 0, tot_changed = 0;
-
-    for (int band_y0 = 0; band_y0 < H1; band_y0 += res_band_h_cap) {
-        const int band_h = std::min(res_band_h_cap, H1 - band_y0);
-        if (!single_pass) {
-            for (int n = 0; n < N; ++n) {
-                int hy0 = 0, hy_cnt = 1;
-                if (!upload_res_band(n, band_y0, band_h, 1, hy0, hy_cnt)) return false;
-                begin_cb();
-                PC_C13SensorRes srpc{
-                    H1, W1, Hh, Wh, band_y0, band_h, hy0, hy_cnt, n * band_h * W1, 1,
-                    has_flow ? 1 : 0, has_mw ? 1 : 0, job.read_variance, job.shot, cfa_w[0], cfa_w[1], cfa_w[2], 0
-                };
-                bind_and_dispatch(K_C13_SENSOR_RES, {&b_raw, &b_flow, &b_scene, &b_res},
-                                  &srpc, sizeof(srpc), (uint32_t)((W1 + 15) / 16), (uint32_t)((band_h + 15) / 16));
-                if (!submit_wait()) return false;
-            }
-        }
-        const int wg_y = (band_h + 15) / 16;
-        const VkDeviceSize cur_hot_sz = VkDeviceSize(band_h) * W1 * sizeof(float);
-        const VkDeviceSize cur_wg_sz = VkDeviceSize(wg_x) * wg_y * 5 * sizeof(float);
-        begin_cb();
-        PC_C13HotMap hpc{H1, W1, N, band_y0, band_h, wg_x, col_base_off, 0, hot_sigma, hot_thr, 0.0f, 0.0f};
-        bind_and_dispatch(K_C13_HOT_MAP, {&b_res, &b_rc, &b_hot, &b_wg},
-                          &hpc, sizeof(hpc), (uint32_t)wg_x, (uint32_t)wg_y);
-        VkBufferCopy ch{0, 0, cur_hot_sz};
-        VkBufferCopy cw{0, cur_hot_sz, cur_wg_sz};
-        vk.fpCmdCopyBuffer(vk.cmd, b_hot.buf, b_stage.buf, 1, &ch);
-        vk.fpCmdCopyBuffer(vk.cmd, b_wg.buf, b_stage.buf, 1, &cw);
-        mem_barrier();
-        if (!submit_wait()) return false;
-
-        const uint8_t* mapped = (const uint8_t*)b_stage.mapped;
-        std::memcpy(hot_host.data() + size_t(band_y0) * W1, mapped, (size_t)cur_hot_sz);
-        const float* wgs = (const float*)(mapped + cur_hot_sz);
-        for (int w = 0; w < wg_x * wg_y; ++w) {
-            tot_before += double(wgs[w * 5 + 0]);
-            tot_after += double(wgs[w * 5 + 1]);
-            tot_rms += double(wgs[w * 5 + 2]);
-            tot_samples += size_t(wgs[w * 5 + 3] + 0.5f);
-            tot_changed += size_t(wgs[w * 5 + 4] + 0.5f);
-        }
-    }
-
-    // Step D: Multi-threaded host subtraction raw[n][pix] -= row4 + col4 + hot
-    const int p_nt = (job.n_threads > 1 && H1 >= 64) ? std::min(job.n_threads, 8) : 1;
-    auto apply_rows = [&](int r0, int r1) {
-        const float* row4_base = rc_host.data();
-        const float* col4_base = rc_host.data() + col_base_off;
-        for (int n = 0; n < N; ++n) {
-            float* raw_n = (*job.raw)[n].data();
-            const float* row4_n = row4_base + size_t(n) * row4_frame_floats;
-            const float* col4_n = col4_base + size_t(n) * col4_frame_floats;
-            for (int r = r0; r < r1; ++r) {
-                const float* r4 = row4_n + size_t(r) * 4;
-                const float* c4 = col4_n + size_t(r & 3) * W1;
-                const float* ht = hot_host.data() + size_t(r) * W1;
-                float* dst = raw_n + size_t(r) * W1;
-                int c = 0;
-                for (; c + 4 <= W1; c += 4) {
-                    dst[c + 0] -= (r4[0] + c4[c + 0] + ht[c + 0]);
-                    dst[c + 1] -= (r4[1] + c4[c + 1] + ht[c + 1]);
-                    dst[c + 2] -= (r4[2] + c4[c + 2] + ht[c + 2]);
-                    dst[c + 3] -= (r4[3] + c4[c + 3] + ht[c + 3]);
-                }
-                for (; c < W1; ++c) dst[c] -= (r4[c & 3] + c4[c] + ht[c]);
-            }
-        }
-    };
-    if (p_nt <= 1) {
-        apply_rows(0, H1);
-    } else {
-        std::vector<heraw_sync::JoiningThread> workers;
-        workers.reserve(p_nt);
-        const int ch = (H1 + p_nt - 1) / p_nt;
-        for (int t = 0; t < p_nt; ++t) {
-            const int r0 = t * ch, r1 = std::min(H1, r0 + ch);
-            if (r0 < r1) workers.emplace_back([&, r0, r1]() { apply_rows(r0, r1); });
-        }
-    }
-
-    job.out_before = tot_before;
-    job.out_after = tot_after;
-    job.out_samples = tot_samples;
-    job.out_changed = tot_changed;
-    job.out_rms_update = std::sqrt(tot_rms / std::max<size_t>(1, n_1x * N));
-    job.out_peak_scratch_bytes = (size_t(n_half) * 3 + size_t(N) * (n_1x + 4 * H1 + 4 * W1) + n_1x) * sizeof(float);
     return true;
 }
 

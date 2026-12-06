@@ -146,6 +146,8 @@ kernel void k_green_accum(
 
     int rb = int(floor(yt0));
     int cb = int(floor(xt0));
+    int g_col0 = (cfa_at(0, 0, pc.cfa0, pc.cfa1, pc.cfa2) == 1u) ? 0 : 1;
+    int g_col1 = (cfa_at(1, 0, pc.cfa0, pc.cfa1, pc.cfa2) == 1u) ? 0 : 1;
     for (int rr = rb - 1; rr <= rb + 2; ++rr) {
         int r_cl = clamp(rr, 0, pc.H1 - 1);
         float dy_0 = float(rr) - yt0;
@@ -153,7 +155,8 @@ kernel void k_green_accum(
         int cc_start = cb - 1;
         int cc_step = 1;
         if (pc.is_xtrans == 0) {
-            if (((r_cl + cc_start) & 1) == 0) ++cc_start;
+            int par = ((r_cl & 1) == 0) ? g_col0 : g_col1;
+            if ((cc_start & 1) != par) ++cc_start;
             cc_step = 2;
         }
         for (int cc = cc_start; cc <= cb + 2; cc += cc_step) {
@@ -359,13 +362,18 @@ kernel void k_chroma_accum(
 
         float d_sum = 0.0f, w_sum = 0.0f;
         if (pc.is_xtrans == 0) {
-            int qyc = int(floor((yt - float(is_b)) * 0.5f));
-            int qxc = int(floor((xt - float(is_b)) * 0.5f));
+            uint want_ch = (is_b != 0) ? 2u : 0u;
+            int rb_ry = 0, rb_rx = 0;
+            for (int dy_b = 0; dy_b < 2; ++dy_b)
+                for (int dx_b = 0; dx_b < 2; ++dx_b)
+                    if (cfa_at(dy_b, dx_b, pc.cfa0, pc.cfa1, pc.cfa2) == want_ch) { rb_ry = dy_b; rb_rx = dx_b; }
+            int qyc = int(floor((yt - float(rb_ry)) * 0.5f));
+            int qxc = int(floor((xt - float(rb_rx)) * 0.5f));
             for (int dq_y = 0; dq_y <= 1; ++dq_y) {
-                int rr = clamp(2 * (qyc + dq_y) + is_b, is_b, pc.H1 - 2 + is_b);
+                int rr = clamp(2 * (qyc + dq_y) + rb_ry, rb_ry, pc.H1 - 2 + rb_ry);
                 float dy = float(rr) - yt;
                 for (int dq_x = 0; dq_x <= 1; ++dq_x) {
-                    int cc = clamp(2 * (qxc + dq_x) + is_b, is_b, pc.W1 - 2 + is_b);
+                    int cc = clamp(2 * (qxc + dq_x) + rb_rx, rb_rx, pc.W1 - 2 + rb_rx);
                     float dx = float(cc) - xt;
                     float d2 = axx * dx * dx + 2.0f * axy * dx * dy + ayy * dy * dy;
                     if (d2 > 7.5f) continue;
@@ -1238,6 +1246,11 @@ inline uint v3_cfa_at(int r, int c, uint w0, uint w1, uint w2) {
     return (w >> uint((idx & 15) * 2)) & 3u;
 }
 
+inline uint v3_cfa_bayer_at(int r, int c, uint w0) {
+    int idx = (r & 1) * 6 + (c & 1);
+    return (w0 >> uint(idx * 2)) & 3u;
+}
+
 inline float v3_eval_nlt_sq(float s0, float s1, float s2, float iv) {
     float x = clamp(iv, 0.0f, 1.0f);
     return max(0.0f, s0 + x * (s1 + x * s2));
@@ -1283,6 +1296,175 @@ struct PC_V3PrepGuides {
 };
 
 kernel void k_v3_prep_guides(
+    device const float4* icov_guide [[buffer(0)]],
+    device const float* c_anc_1x [[buffer(1)]],
+    device const float* snr_boost [[buffer(2)]],
+    device float4* v3_guides [[buffer(3)]],
+    constant PC_V3PrepGuides& pc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int c = int(gid.x), r = int(gid.y);
+    if (c >= pc.Wh || r >= pc.Hh) return;
+
+    int hi = r * pc.Wh + c;
+    float4 ic = icov_guide[hi];
+    float gx = icov_guide[r * pc.Wh + min(c + 1, pc.Wh - 1)].w - icov_guide[r * pc.Wh + max(c - 1, 0)].w;
+    float gy = icov_guide[min(r + 1, pc.Hh - 1) * pc.Wh + c].w - icov_guide[max(r - 1, 0) * pc.Wh + c].w;
+    float grad_sq = 0.25f * (gx * gx + gy * gy);
+    float v_1px = pc.sig0_ref + pc.gain_ref * max(0.0f, ic.w);
+    float v_loc = max(1e-10f, 2.0f * v_1px);
+    float g_mn = 1e30f, g_mx = -1e30f;
+    int g_cnt = 0;
+    int y0_a = max(0, 2 * r - 1), y1_a = min(pc.H1 - 1, 2 * r + 2);
+    int x0_a = max(0, 2 * c - 1), x1_a = min(pc.W1 - 1, 2 * c + 2);
+    int g_col0_pg = (v3_cfa_bayer_at(0, 0, pc.cfa0) == 1u) ? 0 : 1;
+    int g_col1_pg = 1 - g_col0_pg;
+    for (int yy = y0_a; yy <= y1_a; ++yy) {
+        int par = ((yy & 1) == 0) ? g_col0_pg : g_col1_pg;
+        int xx0 = x0_a + (((x0_a & 1) != par) ? 1 : 0);
+        for (int xx = xx0; xx <= x1_a; xx += 2) {
+            float gv = c_anc_1x[yy * pc.W1 + xx];
+            g_mn = min(g_mn, gv);
+            g_mx = max(g_mx, gv);
+            ++g_cnt;
+        }
+    }
+    float span_g = (g_cnt >= 2) ? (g_mx - g_mn) : 0.0f;
+    float hf_sq = 0.25f * max(0.0f, span_g * span_g - 14.0f * v_1px);
+    float snr2 = max(grad_sq, hf_sq) / v_loc;
+    float gamma = snr2 / (1.0f + snr2);
+    float iso = 0.5f * (ic.x + ic.z);
+    v3_guides[pc.cov_off + hi] = float4(iso + gamma * (ic.x - iso), gamma * ic.y, iso + gamma * (ic.z - iso), ic.w);
+
+    float4 hdr0 = v3_guides[0];
+    float4 hdr1 = v3_guides[1];
+    float4 fp0_0 = v3_guides[4];
+    float4 fp1_0 = v3_guides[5];
+    float wb_r = hdr0.w, wb_b = hdr1.x;
+    float g_sat_lo = fp0_0.w, g_sat_ispan = fp1_0.x;
+    int n_frames_pg = max(1, (pc.cov_off - 4) / 3);
+    for (int fn = 1; fn < n_frames_pg; ++fn) {
+        float4 fp0_n = v3_guides[4 + 3 * fn + 0];
+        if (fp0_n.w > g_sat_lo) {
+            g_sat_lo = fp0_n.w;
+            g_sat_ispan = v3_guides[4 + 3 * fn + 1].x;
+        }
+    }
+    auto local_g_anc = [&](int rr, int cc, float fallback_g) -> float {
+        int rm = max(0, rr - 1), rp = min(pc.H1 - 1, rr + 1);
+        int cm = max(0, cc - 1), cp = min(pc.W1 - 1, cc + 1);
+        float gs = 0.0f, gc = 0.0f;
+        int cy[4] = {rm, rp, rr, rr};
+        int cx[4] = {cc, cc, cm, cp};
+        for (int k = 0; k < 4; ++k) {
+            if (v3_cfa_bayer_at(cy[k], cx[k], pc.cfa0) == 1u) {
+                gs += c_anc_1x[cy[k] * pc.W1 + cx[k]];
+                gc += 1.0f;
+            }
+        }
+        return (gc > 0.0f) ? (gs / gc) : fallback_g;
+    };
+    auto anc_diff = [&](int yi, int xi, uint tch, float wb, float fallback_g,
+                        thread float& out_span, thread float& out_beta) -> float {
+        float yc = float(2 * yi) + 0.5f, xc = float(2 * xi) + 0.5f;
+        int r0_8 = max(0, 2 * yi - 3), r1_8 = min(pc.H1 - 1, 2 * yi + 4);
+        int c0_8 = max(0, 2 * xi - 3), c1_8 = min(pc.W1 - 1, 2 * xi + 4);
+        int r0_6 = max(0, 2 * yi - 2), r1_6 = min(pc.H1 - 1, 2 * yi + 3);
+        int c0_6 = max(0, 2 * xi - 2), c1_6 = min(pc.W1 - 1, 2 * xi + 3);
+        float sw_c = 0.0f, sv_c = 0.0f, sg_c = 0.0f, sgg_c = 0.0f, svg_c = 0.0f;
+        float sum_v6 = 0.0f, sum_g6 = 0.0f, sum_w6 = 0.0f;
+        float g_mn_loc = 1e30f, g_mx_loc = -1e30f;
+        float vv_s[16], gg_s[16];
+        int d_cnt = 0;
+        bool any_hi = false;
+        int rb_ry = 0, rb_rx = 0;
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                if (v3_cfa_bayer_at(dy, dx, pc.cfa0) == tch) { rb_ry = dy; rb_rx = dx; }
+            }
+        }
+        int rr_s = r0_8 + (((r0_8 & 1) != rb_ry) ? 1 : 0);
+        int cc_s = c0_8 + (((c0_8 & 1) != rb_rx) ? 1 : 0);
+        for (int rr = rr_s; rr <= r1_8; rr += 2) {
+            float dy2 = (float(rr) - yc) * (float(rr) - yc);
+            bool in_r6 = (rr >= r0_6 && rr <= r1_6);
+            for (int cc = cc_s; cc <= c1_8; cc += 2) {
+                float raw_c = c_anc_1x[rr * pc.W1 + cc];
+                float g_loc = local_g_anc(rr, cc, fallback_g);
+                float v_wb = raw_c * wb;
+                float st_c = (raw_c > g_sat_lo) ? v3_sat_taper(raw_c, g_sat_lo, g_sat_ispan) : 1.0f;
+                float st_g = (g_loc > g_sat_lo) ? v3_sat_taper(g_loc, g_sat_lo, g_sat_ispan) : 1.0f;
+                float d2 = dy2 + (float(cc) - xc) * (float(cc) - xc);
+                float wc = (st_c * st_g) / (2.0f + d2);
+                sw_c += wc;
+                sv_c += wc * v_wb;
+                sg_c += wc * g_loc;
+                sgg_c += wc * g_loc * g_loc;
+                svg_c += wc * v_wb * g_loc;
+                if (in_r6 && cc >= c0_6 && cc <= c1_6) {
+                    float w6 = (st_c * st_g) / (0.25f + d2);
+                    sum_v6 += w6 * v_wb;
+                    sum_g6 += w6 * g_loc;
+                    sum_w6 += w6;
+                    if (raw_c >= 0.60f * g_sat_lo || g_loc >= 0.60f * g_sat_lo) any_hi = true;
+                    if (raw_c < g_sat_lo && g_loc < g_sat_lo && d_cnt < 16) {
+                        vv_s[d_cnt] = v_wb;
+                        gg_s[d_cnt] = g_loc;
+                        g_mn_loc = min(g_mn_loc, g_loc);
+                        g_mx_loc = max(g_mx_loc, g_loc);
+                        ++d_cnt;
+                    }
+                }
+            }
+        }
+        float beta_c = 1.0f;
+        if (sw_c > 1e-6f) {
+            float inv_sw = 1.0f / sw_c;
+            float mv = sv_c * inv_sw, mg = sg_c * inv_sw;
+            float cov_vg = svg_c * inv_sw - mv * mg;
+            float var_g_sig = max(0.0f, (sgg_c * inv_sw - mg * mg) - v_1px);
+            float v_gate = max(8.0f * v_1px, 1e-4f * mg * mg + 1e-16f);
+            if (var_g_sig > v_gate && cov_vg < 0.45f * var_g_sig) {
+                float raw_b = clamp(max(0.0f, cov_vg) / max(1e-18f, var_g_sig), 0.0f, 1.0f);
+                float g_str = clamp((var_g_sig - v_gate) / v_gate, 0.0f, 1.0f);
+                float c_str = clamp((0.45f * var_g_sig - cov_vg) / (0.30f * var_g_sig), 0.0f, 1.0f);
+                beta_c = 1.0f - (g_str * c_str) * (1.0f - raw_b);
+            }
+        }
+        out_beta = beta_c;
+        float g_bar_h = fallback_g;
+        if (beta_c < 0.9999f) {
+            int rm = max(0, yi - 1), rp = min(max(0, pc.Hh - 1), yi + 1);
+            int cm = max(0, xi - 1), cp = min(max(0, pc.Wh - 1), xi + 1);
+            int rs[3] = {rm, yi, rp}, cs[3] = {cm, xi, cp};
+            const float kw[3] = {0.25f, 0.50f, 0.25f};
+            float acc = 0.0f;
+            for (int dy = 0; dy < 3; ++dy) {
+                int ro = rs[dy] * max(1, pc.Wh);
+                acc += kw[dy] * (kw[0] * icov_guide[ro + cs[0]].w + kw[1] * icov_guide[ro + cs[1]].w + kw[2] * icov_guide[ro + cs[2]].w);
+            }
+            g_bar_h = acc;
+        }
+        float d_mn1 = 1e30f, d_mn2 = 1e30f, d_mx1 = -1e30f, d_mx2 = -1e30f;
+        for (int k = 0; k < d_cnt; ++k) {
+            float u_k = vv_s[k] - beta_c * gg_s[k];
+            if (u_k < d_mn1) { d_mn2 = d_mn1; d_mn1 = u_k; } else if (u_k < d_mn2) { d_mn2 = u_k; }
+            if (u_k > d_mx1) { d_mx2 = d_mx1; d_mx1 = u_k; } else if (u_k > d_mx2) { d_mx2 = u_k; }
+        }
+        float n_floor = 3.5f * wb * sqrt(max(1e-16f, v_1px));
+        (void)any_hi; (void)g_mn_loc; (void)g_mx_loc;
+        out_span = (d_cnt >= 4 && d_mx2 > d_mn2) ? max(0.0f, (d_mx2 - d_mn2) - n_floor) : 0.0f;
+        return (sum_w6 > 1e-12f) ? ((sum_v6 - beta_c * sum_g6) / sum_w6 - (1.0f - beta_c) * g_bar_h) : 0.0f;
+    };
+    float sr = 0.0f, sb = 0.0f, br = 1.0f, bb = 1.0f;
+    float ar = anc_diff(r, c, 0u, wb_r, ic.w, sr, br);
+    float ab = anc_diff(r, c, 2u, wb_b, ic.w, sb, bb);
+    float packed_beta = as_type<float>(half2(half(br), half(bb)));
+    float packed_span = as_type<float>(half2(half(sr), half(sb)));
+    v3_guides[pc.cov_off + pc.Hh * pc.Wh + hi] = float4(ar, ab, packed_beta, packed_span);
+}
+
+kernel void k_xt_prep_guides(
     device const float4* icov_guide [[buffer(0)]],
     device const float* c_anc_1x [[buffer(1)]],
     device const float* snr_boost [[buffer(2)]],
@@ -1545,8 +1727,8 @@ kernel void k_v3_green(
     float osc_slack_hi = 0.65f * c_loc + 0.35f * rho_hv * max(0.25f * a_pos, c_loc);
     float osc_slack_lo = 0.15f * c_loc;
 
-    int g_col0 = (v3_cfa_at(0, 0, pc.cfa0, pc.cfa1, pc.cfa2) == 1u) ? 0 : 1;
-    int g_col1 = (v3_cfa_at(1, 0, pc.cfa0, pc.cfa1, pc.cfa2) == 1u) ? 0 : 1;
+    int g_col0 = (v3_cfa_bayer_at(0, 0, pc.cfa0) == 1u) ? 0 : 1;
+    int g_col1 = 1 - g_col0;
     int p_cnt = (eta_only || pc.out_scale == 1) ? 1 : 4;
     float max_ha_blend = (pc.out_scale == 1) ? 0.85f : 1.0f;
 
@@ -1628,14 +1810,9 @@ kernel void k_v3_green(
             float g_mn1 = 1e30f, g_mn2 = 1e30f, g_mx1 = -1e30f, g_mx2 = -1e30f;
             int g_cnt_s = 0;
             for (int rr = r_lo; rr <= r_hi; ++rr) {
-                int c_s = c_lo, c_st = 1;
-                if (pc.is_bayer != 0) {
-                    int par = ((rr & 1) == 0) ? g_col0 : g_col1;
-                    if ((c_s & 1) != par) ++c_s;
-                    c_st = 2;
-                }
-                for (int cc = c_s; cc <= c_hi; cc += c_st) {
-                    if (pc.is_bayer == 0 && v3_cfa_at(rr, cc, pc.cfa0, pc.cfa1, pc.cfa2) != 1u) continue;
+                int par = ((rr & 1) == 0) ? g_col0 : g_col1;
+                int c_s = c_lo + (((c_lo & 1) != par) ? 1 : 0);
+                for (int cc = c_s; cc <= c_hi; cc += 2) {
                     float gv = frames_all[fbase + rr * pc.W1 + cc];
                     if (gv >= sat_lo_n) continue;
                     if (gv < g_mn1) { g_mn2 = g_mn1; g_mn1 = gv; } else if (gv < g_mn2) { g_mn2 = gv; }
@@ -1651,15 +1828,343 @@ kernel void k_v3_green(
         float thr_eff = thr_n + max((max_mw_n >= 0.55f * fw) ? osc_slack_hi : osc_slack_lo, nyq_slack);
 
         for (int rr = r_lo; rr <= r_hi; ++rr) {
-            int cc_start = c_lo;
-            int cc_step = 1;
-            if (pc.is_bayer != 0) {
-                int par = ((rr & 1) == 0) ? g_col0 : g_col1;
-                if ((cc_start & 1) != par) ++cc_start;
-                cc_step = 2;
+            int par = ((rr & 1) == 0) ? g_col0 : g_col1;
+            int cc_start = c_lo + (((c_lo & 1) != par) ? 1 : 0);
+            for (int cc = cc_start; cc <= c_hi; cc += 2) {
+                float v = frames_all[fbase + rr * pc.W1 + cc];
+                float st = (v > sat_lo_n) ? v3_sat_taper(v, sat_lo_n, sat_ispan_n) : 1.0f;
+                float rob = 1.0f;
+                if (use_rob && (anchor < 0.82f * sat0 && v < 0.82f * sat0)) {
+                    float ad = abs(v - ha_c);
+                    if (ad > thr_eff) { float q = thr_eff / ad; rob = q * q * q; }
+                }
+                float w_cov_base = st * rob;
+                float w_base = inv_var_rel * w_cov_base;
+                for (int p = 0; p < p_cnt; ++p) {
+                    if ((act_mask & (1u << uint(p))) == 0u) continue;
+                    float yy = float(rr) - sy[p];
+                    float xx = float(cc) - sx[p];
+                    float d = axx * xx * xx + 2.0f * axy * xx * yy + ayy * yy * yy;
+                    if (d >= 9.0f) continue;
+                    float tap_w = 1.0f;
+                    if (d > 6.0f) {
+                        float tt = (d - 6.0f) * (1.0f / 3.0f);
+                        tap_w = 1.0f - tt * tt * (3.0f - 2.0f * tt);
+                    }
+                    float k_tap = fast_exp_neg(0.5f * d) * tap_w;
+                    float w = mwp[p] * w_base * k_tap;
+                    if (w <= 1e-12f) continue;
+                    S0_cov[p] += mwp[p] * w_cov_base * k_tap;
+                    S0[p] += w; Sx[p] += w * xx; Sy[p] += w * yy;
+                    Sxx[p] += w * xx * xx; Sxy[p] += w * xx * yy; Syy[p] += w * yy * yy;
+                    if (use_curv) {
+                        float un = nx_c * xx + ny_c * yy;
+                        float q = 0.5f * un * un;
+                        Sqx[p] += w * q * xx; Sqy[p] += w * q * yy;
+                        Sqq[p] += w * q * q; Tq[p] += w * q * v;
+                    }
+                    T0[p] += w * v; Tx[p] += w * xx * v; Ty[p] += w * yy * v;
+                    Sw2[p] += w * w * inv_wvar;
+                    vmin[p] = min(vmin[p], v);
+                    vmax[p] = max(vmax[p], v);
+                }
             }
-            for (int cc = cc_start; cc <= c_hi; cc += cc_step) {
-                if (pc.is_bayer == 0 && v3_cfa_at(rr, cc, pc.cfa0, pc.cfa1, pc.cfa2) != 1u) continue;
+        }
+    }
+
+    float g_s0_cell = 0.0f;
+    if (p_cnt == 4) {
+        float min_s0_cell = min(min(S0_cov[0], S0_cov[1]), min(S0_cov[2], S0_cov[3])) * area_norm;
+        float ts_cell = clamp((min_s0_cell - 0.20f) * (1.0f / 0.65f), 0.0f, 1.0f);
+        g_s0_cell = ts_cell * ts_cell * (3.0f - 2.0f * ts_cell);
+    }
+
+    int W_out = pc.W1 * pc.out_scale;
+    for (int p = 0; p < p_cnt; ++p) {
+        float phi_fisher = 0.0f, eta_px = 1.0f, g_val = 0.0f;
+        float ha_val = ha_keys[p];
+        float a_ha_blend = 0.0f;
+        if (pc.out_scale == 2 && p_cnt == 4) {
+            float gq = v3_sample_half(flows_all, pc.Hh, pc.Wh, 0, y_base[p], x_base[p]).w;
+            a_ha_blend = 1.0f - gq * g_s0_cell;
+        } else {
+            a_ha_blend = (1.5f - S0_cov[p]) / 1.1f;
+        }
+        if (S0[p] > 1e-8f) {
+            float inv_s0 = 1.0f / S0[p];
+            float g_nw = T0[p] * inv_s0;
+            float eta_nw = clamp(Sw2[p] * inv_s0 * inv_s0, 1e-4f, 1.0f);
+            float mx = Sx[p] * inv_s0, my = Sy[p] * inv_s0;
+            float F00 = max(0.0f, Sxx[p] - Sx[p] * mx);
+            float F01 = Sxy[p] - Sx[p] * my;
+            float F11 = max(0.0f, Syy[p] - Sy[p] * my);
+            float tr_f = (F00 + F11) * inv_s0;
+            float df_f = (F00 - F11) * inv_s0;
+            float s01 = (2.0f * F01) * inv_s0;
+            float disc = sqrt(max(0.0f, df_f * df_f + s01 * s01));
+            float lam_min = max(0.0f, 0.5f * (tr_f - disc));
+            float anis_scale = 1.0f - 0.55f * (use_curv ? anis : 0.0f);
+            phi_fisher = clamp((lam_min * area_norm) / (0.16f * anis_scale), 0.0f, 1.0f) *
+                         clamp((max(S0[p], S0_cov[p]) * area_norm) / (3.0f * anis_scale), 0.0f, 1.0f);
+
+            float reg = (use_curv ? 0.008f : 0.02f) * S0[p] * inv_area;
+            float F00_r = F00 + reg, F11_r = F11 + reg;
+            float det_r = max(1e-12f, F00_r * F11_r - F01 * F01);
+            float rx_t = Tx[p] - mx * T0[p], ry_t = Ty[p] - my * T0[p];
+            float bx = (F11_r * rx_t - F01 * ry_t) / det_r;
+            float by = (F00_r * ry_t - F01 * rx_t) / det_r;
+            float q_lev = max(0.0f, S0[p] * (F11_r * mx * mx - 2.0f * F01 * mx * my + F00_r * my * my) / det_r);
+            float lev_cap = (q_lev > 0.5f) ? sqrt(0.5f / q_lev) : 1.0f;
+            float alpha_ll = phi_fisher * lev_cap;
+            float delta_g = -alpha_ll * (bx * mx + by * my);
+            float extra_var = alpha_ll * alpha_ll * q_lev;
+            if (use_curv && S0[p] * area_norm > 0.85f) {
+                float inv_area2 = inv_area * inv_area;
+                float Sq = 0.5f * (nx_c * nx_c * Sxx[p] + 2.0f * nx_c * ny_c * Sxy[p] + ny_c * ny_c * Syy[p]);
+                float mu_q = Sq * inv_s0;
+                float cqx = Sqx[p] - mu_q * Sx[p], cqy = Sqy[p] - mu_q * Sy[p];
+                float cqq = max(0.0f, Sqq[p] - mu_q * Sq);
+                float rq = Tq[p] - mu_q * T0[p];
+                float gx_q = (F11_r * cqx - F01 * cqy) / det_r;
+                float gy_q = (F00_r * cqy - F01 * cqx) / det_r;
+                float Dq = max(0.0f, cqq - (gx_q * cqx + gy_q * cqy));
+                float Dq_r = Dq + 0.003f * S0[p] * inv_area2;
+                float rq_orth = rq - (bx * cqx + by * cqy);
+                float bq = rq_orth / Dq_r;
+                float q0_orth = -mu_q + gx_q * mx + gy_q * my;
+                float q_lev_q = max(0.0f, S0[p] * q0_orth * q0_orth / Dq_r);
+                float lev_cap_q = (q_lev_q > 0.35f) ? sqrt(0.35f / q_lev_q) : 1.0f;
+                float gate_q = clamp((anis - 0.25f) * 2.0f, 0.0f, 1.0f) * clamp(Dq / (0.004f * S0[p] * inv_area2), 0.0f, 1.0f);
+                float alpha_q = alpha_ll * gate_q * lev_cap_q;
+                delta_g += alpha_q * bq * q0_orth;
+                extra_var += alpha_q * alpha_q * q_lev_q;
+            }
+            g_val = clamp(g_nw + delta_g, vmin[p], vmax[p]);
+
+            float a_ha = (pc.is_clean_plate != 0 || pc.is_virtual_nd != 0 || pc.disable_ha_fallback != 0)
+                ? 0.0f : clamp(a_ha_blend, 0.0f, max_ha_blend);
+            if (a_ha > 1e-4f) g_val += a_ha * (ha_val - g_val);
+            eta_px = (1.0f - a_ha) * (1.0f - a_ha) * eta_nw * (1.0f + extra_var) + a_ha * a_ha * 0.55f;
+        } else {
+            phi_fisher = 0.0f;
+            eta_px = 1.0f;
+            if (pc.is_clean_plate != 0 || pc.is_virtual_nd != 0) {
+                g_val = g0_ha_1x[clamp(int(y_base[p] + 0.5f), 0, pc.H1 - 1) * pc.W1 + clamp(int(x_base[p] + 0.5f), 0, pc.W1 - 1)];
+            } else {
+                g_val = ha_val;
+            }
+        }
+        int Yo = (pc.out_scale == 2) ? (2 * Y1 + (p >> 1)) : Y1;
+        int Xo = (pc.out_scale == 2) ? (2 * X1 + (p & 1)) : X1;
+        int out_idx = Yo * W_out + Xo;
+        if (!eta_only) {
+            green_out[out_idx] = g_val;
+            if (pc.fcomp_off_eta > 0) fcomp_eta_out[out_idx] = 1.0f - phi_fisher;
+        }
+        if (p == 0 && is_eta_site) {
+            int eta_base = (pc.fcomp_off_eta > 0) ? pc.fcomp_off_eta : 0;
+            int ey = clamp(Y1 >> 2, 0, pc.Eh - 1);
+            int ex = clamp(X1 >> 2, 0, pc.Ew - 1);
+            fcomp_eta_out[eta_base + ey * pc.Ew + ex] = eta_px;
+        }
+    }
+}
+
+kernel void k_xt_green(
+    device const float* frames_all [[buffer(0)]],
+    device const float4* flows_all [[buffer(1)]],
+    device const float4* v3_guides [[buffer(2)]],
+    device const float* g0_ha_1x [[buffer(3)]],
+    device float* green_out [[buffer(4)]],
+    device float* fcomp_eta_out [[buffer(5)]],
+    constant PC_V3Green& pc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int X1 = int(gid.x), Y1 = int(gid.y);
+    if (X1 >= pc.W1 || Y1 >= pc.H1) return;
+
+    bool eta_only = (pc.fcomp_off_eta < 0);
+    bool is_eta_site = (((Y1 | X1) & 3) == 0);
+    if (eta_only && !is_eta_site) return;
+
+    float4 c0 = v3_guides[0];
+    float4 c2 = v3_guides[2];
+    float4 c3 = v3_guides[3];
+    float sig0_ref = c0.x, gain_ref = c0.y, sat0 = c0.z;
+    float q_luma_var = c2.z;
+    float q_nlt_s0 = c3.x, q_nlt_s1 = c3.y, q_nlt_s2 = c3.z;
+
+    auto ha_at = [&](int yy, int xx) -> float {
+        return g0_ha_1x[clamp(yy, 0, pc.H1 - 1) * pc.W1 + clamp(xx, 0, pc.W1 - 1)];
+    };
+    float ha_c = ha_at(Y1, X1);
+    float mn3 = ha_c, mx3 = ha_c;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float hv = ha_at(Y1 + dy, X1 + dx);
+            mn3 = min(mn3, hv);
+            mx3 = max(mx3, hv);
+        }
+    }
+    float c_loc = mx3 - mn3;
+    float ha_pos = max(0.0f, ha_c);
+    float min_tv = max(0.04f * ha_pos, 8.0f * sqrt(max(1e-12f, sig0_ref + gain_ref * ha_pos)));
+    auto mono5 = [&](float u0, float u1, float u2, float u3, float u4) -> float {
+        float tv = abs(u1 - u0) + abs(u2 - u1) + abs(u3 - u2) + abs(u4 - u3);
+        if (tv <= min_tv) return 0.0f;
+        return clamp((tv - abs(u4 - u0)) / tv, 0.0f, 1.0f);
+    };
+    float gm2x = ha_at(Y1, X1 - 2), gm1x = ha_at(Y1, X1 - 1), gp1x = ha_at(Y1, X1 + 1), gp2x = ha_at(Y1, X1 + 2);
+    float gm2y = ha_at(Y1 - 2, X1), gm1y = ha_at(Y1 - 1, X1), gp1y = ha_at(Y1 + 1, X1), gp2y = ha_at(Y1 + 2, X1);
+    float rho_hv = max(mono5(gm2x, gm1x, ha_c, gp1x, gp2x), mono5(gm2y, gm1y, ha_c, gp1y, gp2y));
+    float ha_keys[4] = {ha_c, ha_c, ha_c, ha_c};
+    if (pc.out_scale == 2 && !eta_only) {
+        float g01 = gp1x, g10 = gp1y, g11 = ha_at(Y1 + 1, X1 + 1);
+        ha_keys[1] = clamp((-gm1x + 9.0f * ha_c + 9.0f * g01 - gp2x) * 0.0625f, min(ha_c, g01), max(ha_c, g01));
+        ha_keys[2] = clamp((-gm1y + 9.0f * ha_c + 9.0f * g10 - gp2y) * 0.0625f, min(ha_c, g10), max(ha_c, g10));
+        float rv4[4];
+        for (int kr = -1; kr <= 2; ++kr) {
+            rv4[kr + 1] = (-ha_at(Y1 + kr, X1 - 1) + 9.0f * ha_at(Y1 + kr, X1) +
+                           9.0f * ha_at(Y1 + kr, X1 + 1) - ha_at(Y1 + kr, X1 + 2)) * 0.0625f;
+        }
+        float mn2 = min(min(ha_c, g01), min(g10, g11));
+        float mx2 = max(max(ha_c, g01), max(g10, g11));
+        ha_keys[3] = clamp((-rv4[0] + 9.0f * rv4[1] + 9.0f * rv4[2] - rv4[3]) * 0.0625f, mn2, mx2);
+    }
+
+    int cov_off = 4 + 3 * pc.N;
+    int hi = clamp(Y1 >> 1, 0, max(0, pc.Hh - 1)) * max(1, pc.Wh) + clamp(X1 >> 1, 0, max(0, pc.Wh - 1));
+    float4 cg = v3_guides[cov_off + hi];
+    float anchor = cg.w;
+    float a_pos = max(0.0f, ha_c);
+    float v_ref = sig0_ref + gain_ref * a_pos;
+    float gq_cell = (pc.out_scale == 2 && !eta_only)
+        ? v3_sample_half(flows_all, pc.Hh, pc.Wh, 0, float(Y1), float(X1)).w : 0.0f;
+    float snr_cell = max(0.0f, c_loc * c_loc - 16.0f * v_ref) / max(1e-10f, 64.0f * v_ref);
+    float detail_g = snr_cell / (1.0f + snr_cell);
+    float w_2x = (pc.out_scale == 2 && !eta_only) ? (gq_cell * detail_g) : 0.0f;
+    float axx = (pc.out_scale == 2) ? (cg.x + w_2x * (22.0f - cg.x)) : (0.72f * cg.x);
+    float axy = (pc.out_scale == 2) ? (cg.y * (1.0f - w_2x)) : (0.72f * cg.y);
+    float ayy = (pc.out_scale == 2) ? (cg.z + w_2x * (22.0f - cg.z)) : (0.72f * cg.z);
+    float area_norm = (pc.out_scale == 2 && !eta_only) ? max(1.0f, 0.5f * (axx + ayy) * (1.0f / 6.57f)) : 1.0f;
+    float inv_area = 1.0f / max(1.0f, area_norm);
+    float tr_a = axx + ayy, df_a = axx - ayy;
+    float disc_a = sqrt(max(0.0f, df_a * df_a + 4.0f * axy * axy));
+    float anis = disc_a / max(1e-6f, tr_a);
+    bool use_curv = (pc.N >= 3) && (pc.is_clean_plate == 0) && (pc.is_virtual_nd == 0) && (anis > 0.25f) && (rho_hv <= 0.35f) && (w_2x < 0.45f);
+    float nx_c = 1.0f, ny_c = 0.0f;
+    if (use_curv) {
+        float vx = (df_a >= 0.0f) ? (df_a + disc_a) : (2.0f * axy);
+        float vy = (df_a >= 0.0f) ? (2.0f * axy) : (disc_a - df_a);
+        float inv_vn = 1.0f / sqrt(max(1e-18f, vx * vx + vy * vy));
+        nx_c = vx * inv_vn; ny_c = vy * inv_vn;
+    }
+    float nlt_sq = (q_luma_var > 0.0f) ? v3_eval_nlt_sq(q_nlt_s0, q_nlt_s1, q_nlt_s2, a_pos) : 0.0f;
+    float thr_base = (pc.is_aeb == 0 && pc.any_rob != 0)
+        ? (3.5f * sqrt(max(0.0f, v_ref + q_luma_var * nlt_sq)) + 0.025f * a_pos) : 0.0f;
+    float osc_slack_hi = 0.65f * c_loc + 0.35f * rho_hv * max(0.25f * a_pos, c_loc);
+    float osc_slack_lo = 0.15f * c_loc;
+
+    int p_cnt = (eta_only || pc.out_scale == 1) ? 1 : 4;
+    float max_ha_blend = (pc.out_scale == 1) ? 0.85f : 1.0f;
+
+    float S0[4], S0_cov[4], Sx[4], Sy[4], Sxx[4], Sxy[4], Syy[4], T0[4], Tx[4], Ty[4], Sw2[4], vmin[4], vmax[4];
+    float Sqx[4], Sqy[4], Sqq[4], Tq[4];
+    float y_base[4], x_base[4];
+    for (int p = 0; p < 4; ++p) {
+        S0[p] = 0.0f; S0_cov[p] = 0.0f; Sx[p] = 0.0f; Sy[p] = 0.0f;
+        Sxx[p] = 0.0f; Sxy[p] = 0.0f; Syy[p] = 0.0f;
+        Sqx[p] = 0.0f; Sqy[p] = 0.0f; Sqq[p] = 0.0f; Tq[p] = 0.0f;
+        T0[p] = 0.0f; Tx[p] = 0.0f; Ty[p] = 0.0f;
+        Sw2[p] = 0.0f; vmin[p] = 1e30f; vmax[p] = -1e30f;
+        y_base[p] = float(Y1) + ((p >= 2) ? 0.5f : 0.0f);
+        x_base[p] = float(X1) + (((p & 1) != 0) ? 0.5f : 0.0f);
+    }
+
+    int n_1x = pc.H1 * pc.W1;
+    int n_half = pc.Hh * pc.Wh;
+
+    for (int n = 0; n < pc.N; ++n) {
+        float4 fp0 = v3_guides[4 + 3 * n + 0];
+        float4 fp1 = v3_guides[4 + 3 * n + 1];
+        float fw = fp0.x;
+        if (fw <= 0.0f) continue;
+        float rv_n = fp0.y, sh_n = fp0.z, sat_lo_n = fp0.w;
+        float sat_ispan_n = fp1.x;
+        bool use_rob = (fp1.y > 0.5f);
+        bool unit_m = (pc.is_virtual_nd != 0) || (fp1.z > 0.5f);
+        bool has_fl = (fp1.w > 0.5f);
+
+        int fbase = n * n_1x;
+        int flbase = n * n_half;
+
+        float sy[4], sx[4], mwp[4];
+        uint act_mask = 0u;
+        float max_mw_n = 0.0f;
+        for (int p = 0; p < p_cnt; ++p) {
+            float4 fm = (unit_m && !has_fl) ? float4(0.0f, 0.0f, 1.0f, 0.0f)
+                                            : v3_sample_half(flows_all, pc.Hh, pc.Wh, flbase, y_base[p], x_base[p]);
+            float mw = (unit_m ? 1.0f : fm.z) * fw;
+            mwp[p] = mw;
+            if (mw < 0.01f) continue;
+            max_mw_n = max(max_mw_n, mw);
+            float dy = has_fl ? (2.0f * fm.x) : 0.0f;
+            float dx = has_fl ? (2.0f * fm.y) : 0.0f;
+            float syv = (float(Y1 + pc.origin_y) + (y_base[p] - float(Y1)) + dy) - float(pc.origin_y);
+            float sxv = (float(X1 + pc.origin_x) + (x_base[p] - float(X1)) + dx) - float(pc.origin_x);
+            sy[p] = syv; sx[p] = sxv;
+            if (syv >= -0.5f && syv <= float(pc.H1) - 0.5f && sxv >= -0.5f && sxv <= float(pc.W1) - 0.5f) {
+                act_mask |= (1u << uint(p));
+            }
+        }
+        if (act_mask == 0u) continue;
+
+        float inv_var_rel = 1.0f, inv_wvar = 1.0f;
+        float thr_n = thr_base;
+        if (pc.is_aeb != 0 && pc.is_virtual_nd == 0) {
+            float v_n = rv_n + sh_n * a_pos;
+            if (v_ref > 1e-12f && v_n > 1e-12f) {
+                inv_var_rel = clamp(v_ref / v_n, 0.004f, 64.0f);
+                inv_wvar = 1.0f / inv_var_rel;
+            }
+            if (use_rob) thr_n = 3.5f * sqrt(max(0.0f, v_n + q_luma_var * nlt_sq)) + 0.025f * a_pos;
+        }
+
+        float min_sy = 1e9f, max_sy = -1e9f, min_sx = 1e9f, max_sx = -1e9f;
+        for (int p = 0; p < p_cnt; ++p) {
+            if ((act_mask & (1u << uint(p))) == 0u) continue;
+            min_sy = min(min_sy, sy[p]); max_sy = max(max_sy, sy[p]);
+            min_sx = min(min_sx, sx[p]); max_sx = max(max_sx, sx[p]);
+        }
+        int r_lo = max(0, int(floor(min_sy)) - 2);
+        int r_hi = min(pc.H1 - 1, int(floor(max_sy)) + 3);
+        int c_lo = max(0, int(floor(min_sx)) - 2);
+        int c_hi = min(pc.W1 - 1, int(floor(max_sx)) + 3);
+
+        float nyq_slack = 0.0f;
+        if (p_cnt == 4 && use_rob && gq_cell >= 0.25f && max_mw_n >= 0.75f * fw) {
+            float g_mn1 = 1e30f, g_mn2 = 1e30f, g_mx1 = -1e30f, g_mx2 = -1e30f;
+            int g_cnt_s = 0;
+            for (int rr = r_lo; rr <= r_hi; ++rr) {
+                for (int cc = c_lo; cc <= c_hi; ++cc) {
+                    if (v3_cfa_at(rr, cc, pc.cfa0, pc.cfa1, pc.cfa2) != 1u) continue;
+                    float gv = frames_all[fbase + rr * pc.W1 + cc];
+                    if (gv >= sat_lo_n) continue;
+                    if (gv < g_mn1) { g_mn2 = g_mn1; g_mn1 = gv; } else if (gv < g_mn2) { g_mn2 = gv; }
+                    if (gv > g_mx1) { g_mx2 = g_mx1; g_mx1 = gv; } else if (gv > g_mx2) { g_mx2 = gv; }
+                    ++g_cnt_s;
+                }
+            }
+            if (g_cnt_s >= 4 && g_mx2 > g_mn2) {
+                float stat_g = clamp((max_mw_n / fw - 0.75f) * (1.0f / 0.20f), 0.0f, 1.0f);
+                nyq_slack = 0.90f * (g_mx2 - g_mn2) * stat_g * clamp((gq_cell - 0.25f) * 2.5f, 0.0f, 1.0f);
+            }
+        }
+        float thr_eff = thr_n + max((max_mw_n >= 0.55f * fw) ? osc_slack_hi : osc_slack_lo, nyq_slack);
+
+        for (int rr = r_lo; rr <= r_hi; ++rr) {
+            for (int cc = c_lo; cc <= c_hi; ++cc) {
+                if (v3_cfa_at(rr, cc, pc.cfa0, pc.cfa1, pc.cfa2) != 1u) continue;
                 float v = frames_all[fbase + rr * pc.W1 + cc];
                 float st = (v > sat_lo_n) ? v3_sat_taper(v, sat_lo_n, sat_ispan_n) : 1.0f;
                 float rob = 1.0f;
@@ -1885,9 +2390,8 @@ kernel void k_v3_chroma(
     float rx = (float(X) + float(pc.origin_x)) - opt_cx;
     float rn = (rx * inv_opt_r) * (rx * inv_opt_r) + (ry * inv_opt_r) * (ry * inv_opt_r);
 
-    int rad_c = (pc.is_xtrans != 0) ? 3 : 2;
-    float xt_scale = (pc.is_xtrans != 0) ? ((pc.N >= 4) ? 0.85f : 0.58f) : 1.0f;
-    float dlim_c = (pc.is_xtrans != 0) ? 9.5f : 7.5f;
+    const int rad_c = 2;
+    const float dlim_c = 7.5f;
     int n_1x = pc.H1 * pc.W1;
     int n_half = pc.Hh * pc.Wh;
 
@@ -1925,15 +2429,11 @@ kernel void k_v3_chroma(
         float lca_dy = lca * ry, lca_dx = lca * rx;
         uint target_ch = (b != 0) ? 2u : 0u;
 
-        int rb_ry = -1, rb_rx = -1;
-        if (pc.is_bayer != 0) {
-            int cnt = 0;
-            for (int dy = 0; dy < 2; ++dy) {
-                for (int dx = 0; dx < 2; ++dx) {
-                    if (v3_cfa_at(dy, dx, pc.cfa0, pc.cfa1, pc.cfa2) == target_ch) { rb_ry = dy; rb_rx = dx; ++cnt; }
-                }
+        int rb_ry = 0, rb_rx = 0;
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                if (v3_cfa_bayer_at(dy, dx, pc.cfa0) == target_ch) { rb_ry = dy; rb_rx = dx; }
             }
-            if (cnt != 1) rb_ry = -1;
         }
 
         float S0 = 0.0f, Sx = 0.0f, Sy = 0.0f, Sxx = 0.0f, Sxy = 0.0f, Syy = 0.0f;
@@ -1984,18 +2484,270 @@ kernel void k_v3_chroma(
             int c_hi = min(pc.W1 - 1, int(floor(xt)) + rad_c);
             int fbase = n * n_1x;
 
-            int rr_start = r_lo, rr_step = 1, cc_start0 = c_lo, cc_step = 1;
-            if (rb_ry >= 0) {
-                if ((rr_start & 1) != rb_ry) ++rr_start;
-                rr_step = 2;
-                if ((cc_start0 & 1) != rb_rx) ++cc_start0;
-                cc_step = 2;
-            }
-            for (int rr = rr_start; rr <= r_hi; rr += rr_step) {
+            int rr_start = r_lo + (((r_lo & 1) != rb_ry) ? 1 : 0);
+            int cc_start0 = c_lo + (((c_lo & 1) != rb_rx) ? 1 : 0);
+            for (int rr = rr_start; rr <= r_hi; rr += 2) {
                 float yy = float(rr) - yt;
                 float gy_src = ((float(rr + pc.origin_y) - dy) - float(pc.origin_y)) * out_s_f;
-                for (int cc = cc_start0; cc <= c_hi; cc += cc_step) {
-                    if (rb_ry < 0 && v3_cfa_at(rr, cc, pc.cfa0, pc.cfa1, pc.cfa2) != target_ch) continue;
+                for (int cc = cc_start0; cc <= c_hi; cc += 2) {
+                    float xx = float(cc) - xt;
+                    float d_base = base_axx * xx * xx + 2.0f * base_axy * xx * yy + base_ayy * yy * yy;
+                    if (d_base > dlim_c) continue;
+                    float raw_v = frames_all[fbase + rr * pc.W1 + cc];
+                    float st_raw = (raw_v > sat_lo_n) ? v3_sat_taper(raw_v, sat_lo_n, sat_ispan_n) : 1.0f;
+                    float v = raw_v * wb;
+                    float gx_src = ((float(cc + pc.origin_x) - dx) - float(pc.origin_x)) * out_s_f;
+                    float g_ref = bilerp_g(gy_src, gx_src);
+                    float st_g = (g_ref > g_sat_lo) ? v3_sat_taper(g_ref, g_sat_lo, g_sat_ispan) : 1.0f;
+                    float dv = v - (beta_c * g_ref + g_off_c);
+                    float rob = 1.0f;
+                    if (use_rob && (g_gd < 0.82f * sat0 && raw_v < 0.82f * sat0)) {
+                        float ad = abs(dv - anc_diff);
+                        if (ad > thr_wb) { float q = thr_wb / ad; rob = q * q * q; }
+                    }
+                    float w_kern = fast_exp_neg(0.5f * d_base * tight_mul) + 0.035f * fast_exp_neg(0.5f * d_base);
+                    float w = mw * inv_var_rel * (st_raw * st_g) * rob * w_kern;
+                    if (w <= 1e-12f) continue;
+                    S0 += w; Sx += w * xx; Sy += w * yy;
+                    Sxx += w * xx * xx; Sxy += w * xx * yy; Syy += w * yy * yy;
+                    T0 += w * dv; Tx += w * xx * dv; Ty += w * yy * dv;
+                    if (fold_n == 0) { s0_a += w; t0_a += w * dv; }
+                    else             { s0_b += w; t0_b += w * dv; }
+                    dmin = min(dmin, dv);
+                    dmax = max(dmax, dv);
+                }
+            }
+        }
+
+        float diff = anc_diff;
+        if (S0 > 1e-8f) {
+            float inv_s0 = 1.0f / S0;
+            float nw_diff = T0 * inv_s0;
+            float mx = Sx * inv_s0, my = Sy * inv_s0;
+            float F00 = max(0.0f, Sxx - Sx * mx);
+            float F01 = Sxy - Sx * my;
+            float F11 = max(0.0f, Syy - Sy * my);
+            float tr_f = (F00 + F11) * inv_s0;
+            float df_f = (F00 - F11) * inv_s0;
+            float s01 = (2.0f * F01) * inv_s0;
+            float disc = sqrt(max(0.0f, df_f * df_f + s01 * s01));
+            float lam_min = max(0.0f, 0.5f * (tr_f - disc));
+            float phi_c = clamp((lam_min * area_c_norm) / 0.14f, 0.0f, 1.0f) * clamp((S0 * area_c_norm) / 1.5f, 0.0f, 1.0f);
+            float reg = (0.02f * S0) / area_c_norm;
+            float F00_r = F00 + reg, F11_r = F11 + reg;
+            float det_r = max(1e-12f, F00_r * F11_r - F01 * F01);
+            float bx = (F11_r * (Tx - mx * T0) - F01 * (Ty - my * T0)) / det_r;
+            float by = (F00_r * (Ty - my * T0) - F01 * (Tx - mx * T0)) / det_r;
+            float q_lev = max(0.0f, S0 * (F11_r * mx * mx - 2.0f * F01 * mx * my + F00_r * my * my) / det_r);
+            float lev_cap = (q_lev > 0.35f) ? sqrt(0.35f / q_lev) : 1.0f;
+            float alpha_ll = phi_c * lev_cap;
+            float d_ll = clamp(nw_diff - alpha_ll * (bx * mx + by * my), dmin, dmax);
+            float cov_w = clamp(S0 / 0.35f, 0.0f, 1.0f);
+            diff = cov_w * d_ll + (1.0f - cov_w) * anc_diff;
+        }
+        float hl_mul = 1.0f;
+        if (hl_lim < 100.0f && g_here > 0.82f * sat0 && diff > 0.0f) {
+            float tg = clamp((g_here - 0.82f * sat0) / max(1e-5f, 0.16f * sat0), 0.0f, 1.0f);
+            hl_mul *= 1.0f - tg * tg * (3.0f - 2.0f * tg);
+        }
+        float peak = max(g_here, anchor_raw);
+        if (peak > hl_lim) {
+            float t = clamp((peak - hl_lim) / 0.14f, 0.0f, 1.0f);
+            hl_mul *= (1.0f - t) * (1.0f - t);
+        }
+        diff *= hl_mul;
+        if (pc.emit_fold_pilots != 0 && S0 > 1e-6f && s0_a > 0.05f * S0 && s0_b > 0.05f * S0) {
+            pil_a_ch[b] = clamp(t0_a / s0_a, dmin, dmax) * hl_mul;
+            pil_b_ch[b] = clamp(t0_b / s0_b, dmin, dmax) * hl_mul;
+            has_pil_ch[b] = true;
+        }
+        if (b == 0) dR_u32[Y * pc.W1 + X] = as_type<uint>(diff);
+        else        dB_u32[Y * pc.W1 + X] = as_type<uint>(diff);
+    }
+    if (pc.emit_fold_pilots != 0) {
+        int out_i = n_1x + Y * pc.W1 + X;
+        if (has_pil_ch[0] && has_pil_ch[1]) {
+            dR_u32[out_i] = as_type<uint>(half2(half(pil_a_ch[0]), half(pil_a_ch[1])));
+            dB_u32[out_i] = as_type<uint>(half2(half(pil_b_ch[0]), half(pil_b_ch[1])));
+        } else {
+            dR_u32[out_i] = 0x7FFF7FFFu;
+            dB_u32[out_i] = 0x7FFF7FFFu;
+        }
+    }
+}
+
+kernel void k_xt_chroma(
+    device const float* frames_all [[buffer(0)]],
+    device const float4* flows_all [[buffer(1)]],
+    device const float4* v3_guides [[buffer(2)]],
+    device const float* green_in [[buffer(3)]],
+    device uint* dR_u32 [[buffer(4)]],
+    device uint* dB_u32 [[buffer(5)]],
+    constant PC_V3Chroma& pc [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int X = int(gid.x), Y = int(gid.y);
+    if (X >= pc.W1 || Y >= pc.H1) return;
+
+    float4 c0 = v3_guides[0], c1 = v3_guides[1], c2 = v3_guides[2], c3 = v3_guides[3];
+    float sig0_ref = c0.x, gain_ref = c0.y, sat0 = c0.z, wb_r = c0.w;
+    float wb_b = c1.x, hl_lim = c1.y, lca_rk1 = c1.z, lca_rk2 = c1.w;
+    float lca_bk1 = c2.x, lca_bk2 = c2.y, q_chroma_var = c2.w;
+    float q_nlt_s0 = c3.x, q_nlt_s1 = c3.y, q_nlt_s2 = c3.z;
+
+    int cov_off = 4 + 3 * pc.N;
+    int anc_off = cov_off + pc.Hh * pc.Wh;
+    int hi = clamp(Y >> 1, 0, max(0, pc.Hh - 1)) * max(1, pc.Wh) + clamp(X >> 1, 0, max(0, pc.Wh - 1));
+    float4 cg = v3_guides[cov_off + hi];
+    float base_axx = 0.55f * cg.x, base_axy = 0.55f * cg.y, base_ayy = 0.55f * cg.z, g_gd = cg.w;
+
+    float yh_b = clamp((float(Y) + 0.5f) * 0.5f - 0.5f, 0.0f, float(max(0, pc.Hh - 1)));
+    float xh_b = clamp((float(X) + 0.5f) * 0.5f - 0.5f, 0.0f, float(max(0, pc.Wh - 1)));
+    int hr0 = min(int(floor(yh_b)), max(0, pc.Hh - 2)), hr1 = min(hr0 + 1, max(0, pc.Hh - 1));
+    int hc0 = min(int(floor(xh_b)), max(0, pc.Wh - 2)), hc1 = min(hc0 + 1, max(0, pc.Wh - 1));
+    float hfy = yh_b - float(hr0), hfx = xh_b - float(hc0);
+    float4 ab00 = v3_guides[anc_off + hr0 * pc.Wh + hc0];
+    float4 ab01 = v3_guides[anc_off + hr0 * pc.Wh + hc1];
+    float4 ab10 = v3_guides[anc_off + hr1 * pc.Wh + hc0];
+    float4 ab11 = v3_guides[anc_off + hr1 * pc.Wh + hc1];
+    float2 anc_interp = mix(mix(ab00.xy, ab01.xy, hfx), mix(ab10.xy, ab11.xy, hfx), hfy);
+    float2 bt00 = float2(as_type<half2>(ab00.z)), bt01 = float2(as_type<half2>(ab01.z));
+    float2 bt10 = float2(as_type<half2>(ab10.z)), bt11 = float2(as_type<half2>(ab11.z));
+    float2 beta_interp = clamp(mix(mix(bt00, bt01, hfx), mix(bt10, bt11, hfx), hfy), 0.0f, 1.0f);
+    float2 sp00 = float2(as_type<half2>(ab00.w)), sp01 = float2(as_type<half2>(ab01.w));
+    float2 sp10 = float2(as_type<half2>(ab10.w)), sp11 = float2(as_type<half2>(ab11.w));
+    float2 span_interp = mix(mix(sp00, sp01, hfx), mix(sp10, sp11, hfx), hfy);
+    float g_mean_here = g_gd;
+    if (beta_interp.x < 0.9999f || beta_interp.y < 0.9999f) {
+        auto g_bar_cell = [&](int hr, int hc) -> float {
+            int rm = max(0, hr - 1), rp = min(max(0, pc.Hh - 1), hr + 1);
+            int cm = max(0, hc - 1), cp = min(max(0, pc.Wh - 1), hc + 1);
+            int rs[3] = {rm, hr, rp}, cs[3] = {cm, hc, cp};
+            const float kw[3] = {0.25f, 0.50f, 0.25f};
+            float acc = 0.0f;
+            for (int dy = 0; dy < 3; ++dy) {
+                int ro = cov_off + rs[dy] * max(1, pc.Wh);
+                acc += kw[dy] * (kw[0] * v3_guides[ro + cs[0]].w + kw[1] * v3_guides[ro + cs[1]].w + kw[2] * v3_guides[ro + cs[2]].w);
+            }
+            return acc;
+        };
+        g_mean_here = mix(mix(g_bar_cell(hr0, hc0), g_bar_cell(hr0, hc1), hfx),
+                          mix(g_bar_cell(hr1, hc0), g_bar_cell(hr1, hc1), hfx), hfy);
+    }
+
+    int Ho = pc.H1 * pc.out_scale, Wo = pc.W1 * pc.out_scale;
+    float g_here = green_in[(Y * pc.out_scale) * Wo + (X * pc.out_scale)];
+    float out_s_f = float(pc.out_scale);
+    auto bilerp_g = [&](float y, float x) -> float {
+        y = clamp(y, 0.0f, float(Ho - 1));
+        x = clamp(x, 0.0f, float(Wo - 1));
+        int y0 = int(floor(y)), x0 = int(floor(x));
+        int y1i = min(y0 + 1, Ho - 1), x1i = min(x0 + 1, Wo - 1);
+        float fy = y - float(y0), fx = x - float(x0);
+        return mix(mix(green_in[y0 * Wo + x0], green_in[y0 * Wo + x1i], fx),
+                   mix(green_in[y1i * Wo + x0], green_in[y1i * Wo + x1i], fx), fy);
+    };
+
+    float opt_cy = 0.5f * float(pc.full_H1), opt_cx = 0.5f * float(pc.full_W1);
+    float inv_opt_r = 1.0f / max(1.0f, max(opt_cy, opt_cx));
+    float ry = (float(Y) + float(pc.origin_y)) - opt_cy;
+    float rx = (float(X) + float(pc.origin_x)) - opt_cx;
+    float rn = (rx * inv_opt_r) * (rx * inv_opt_r) + (ry * inv_opt_r) * (ry * inv_opt_r);
+
+    const int rad_c = 3;
+    const float xt_scale = (pc.N >= 4) ? 0.85f : 0.58f;
+    const float dlim_c = 9.5f;
+    int n_1x = pc.H1 * pc.W1;
+    int n_half = pc.Hh * pc.Wh;
+
+    float4 fp0_0 = v3_guides[4], fp1_0 = v3_guides[5];
+    float g_sat_lo = fp0_0.w, g_sat_ispan = fp1_0.x;
+    if (pc.is_aeb != 0) {
+        for (int fn = 1; fn < pc.N; ++fn) {
+            float4 fp0_n = v3_guides[4 + 3 * fn + 0];
+            if (fp0_n.w > g_sat_lo) {
+                g_sat_lo = fp0_n.w;
+                g_sat_ispan = v3_guides[4 + 3 * fn + 1].x;
+            }
+        }
+    }
+
+    float pil_a_ch[2] = {0.0f, 0.0f}, pil_b_ch[2] = {0.0f, 0.0f};
+    bool has_pil_ch[2] = {false, false};
+    for (int b = 0; b < 2; ++b) {
+        float anc_diff = (b != 0) ? anc_interp.y : anc_interp.x;
+        float chr_span = (b != 0) ? span_interp.y : span_interp.x;
+        float beta_c = (b != 0) ? beta_interp.y : beta_interp.x;
+        float g_off_c = (1.0f - beta_c) * g_mean_here;
+        float wb = (b != 0) ? wb_b : wb_r;
+        float anchor_raw = max(0.0f, (beta_c * g_gd + g_off_c + anc_diff) / max(1e-4f, wb));
+        float c_pos = max(0.0f, max(anchor_raw, g_gd));
+        float s_scale = max(1e-7f, max(g_mean_here, c_pos * wb));
+        float opp_b = clamp((chr_span - 0.04f * s_scale) / (0.30f * s_scale), 0.0f, 1.0f);
+        float tight_mul = (0.55f + 1.05f * opp_b) * (1.0f / 0.55f);
+        float area_c_norm = tight_mul;
+        float v_ref = sig0_ref + gain_ref * c_pos;
+        float nlt_sq = (q_chroma_var > 0.0f) ? v3_eval_nlt_sq(q_nlt_s0, q_nlt_s1, q_nlt_s2, c_pos) : 0.0f;
+        float thr_base_wb = (pc.is_aeb == 0 && pc.any_rob != 0)
+            ? (wb * (4.0f * sqrt(max(0.0f, v_ref + q_chroma_var * nlt_sq)) + 0.03f * c_pos)) : 0.0f;
+        float lca = (b != 0) ? (lca_bk1 + lca_bk2 * rn) : (lca_rk1 + lca_rk2 * rn);
+        float lca_dy = lca * ry, lca_dx = lca * rx;
+        uint target_ch = (b != 0) ? 2u : 0u;
+
+
+        float S0 = 0.0f, Sx = 0.0f, Sy = 0.0f, Sxx = 0.0f, Sxy = 0.0f, Syy = 0.0f;
+        float T0 = 0.0f, Tx = 0.0f, Ty = 0.0f;
+        float s0_a = 0.0f, t0_a = 0.0f, s0_b = 0.0f, t0_b = 0.0f;
+        float dmin = 1e30f, dmax = -1e30f;
+
+        for (int n = 0; n < pc.N; ++n) {
+            float4 fp0 = v3_guides[4 + 3 * n + 0];
+            float4 fp1 = v3_guides[4 + 3 * n + 1];
+            float4 fp2 = v3_guides[4 + 3 * n + 2];
+            float fw = fp0.x;
+            if (fw <= 0.0f) continue;
+            int fold_n = ((n + 1) >> 1) & 1;
+            float rv_n = fp0.y, sh_n = fp0.z, sat_lo_n = fp0.w;
+            float sat_ispan_n = fp1.x;
+            bool use_rob = (fp1.y > 0.5f);
+            bool unit_m = (pc.is_virtual_nd != 0) || (fp1.z > 0.5f);
+            bool has_fl = (fp1.w > 0.5f);
+
+            float4 fm = (unit_m && !has_fl) ? float4(0.0f, 0.0f, 1.0f, 0.0f)
+                                            : v3_sample_half(flows_all, pc.Hh, pc.Wh, n * n_half, float(Y), float(X));
+            float mw = (unit_m ? 1.0f : fm.z) * fw;
+            if (mw < 0.01f) continue;
+
+            float ois_y = (b != 0) ? fp2.z : fp2.x;
+            float ois_x = (b != 0) ? fp2.w : fp2.y;
+            float dy = (has_fl ? (2.0f * fm.x) : 0.0f) + lca_dy + ois_y;
+            float dx = (has_fl ? (2.0f * fm.y) : 0.0f) + lca_dx + ois_x;
+            float yt = (float(Y + pc.origin_y) + dy) - float(pc.origin_y);
+            float xt = (float(X + pc.origin_x) + dx) - float(pc.origin_x);
+            if (yt < -0.5f || yt > float(pc.H1) - 0.5f || xt < -0.5f || xt > float(pc.W1) - 0.5f) continue;
+
+            float inv_var_rel = 1.0f;
+            float thr_wb = thr_base_wb;
+            if (pc.is_aeb != 0 && pc.is_virtual_nd == 0) {
+                float v_n = rv_n + sh_n * c_pos;
+                if (v_ref > 1e-12f && v_n > 1e-12f) inv_var_rel = clamp(v_ref / v_n, 0.02f, 32.0f);
+                if (use_rob) thr_wb = wb * (4.0f * sqrt(max(0.0f, v_n + q_chroma_var * nlt_sq)) + 0.03f * c_pos);
+            }
+            if (use_rob && chr_span > 0.0f && mw >= 0.72f * fw) {
+                thr_wb += 1.35f * chr_span * clamp((mw / fw - 0.72f) * (1.0f / 0.20f), 0.0f, 1.0f);
+            }
+
+            int r_lo = max(0, int(floor(yt)) - (rad_c - 1));
+            int r_hi = min(pc.H1 - 1, int(floor(yt)) + rad_c);
+            int c_lo = max(0, int(floor(xt)) - (rad_c - 1));
+            int c_hi = min(pc.W1 - 1, int(floor(xt)) + rad_c);
+            int fbase = n * n_1x;
+
+            for (int rr = r_lo; rr <= r_hi; ++rr) {
+                float yy = float(rr) - yt;
+                float gy_src = ((float(rr + pc.origin_y) - dy) - float(pc.origin_y)) * out_s_f;
+                for (int cc = c_lo; cc <= c_hi; ++cc) {
+                    if (v3_cfa_at(rr, cc, pc.cfa0, pc.cfa1, pc.cfa2) != target_ch) continue;
                     float xx = float(cc) - xt;
                     float d_base = xt_scale * (base_axx * xx * xx + 2.0f * base_axy * xx * yy + base_ayy * yy * yy);
                     if (d_base > dlim_c) continue;
@@ -5429,405 +6181,6 @@ kernel void k_m5b_clamp(
     }
 }
 
-struct PC_C13Warp {
-    int H1, W1, Hh, Wh;
-    int sy0, sy_cnt, hy0, hy_cnt;
-    int band_y0, band_h, frame_n, has_flow;
-    int has_mw, write_fallback, pad0, pad1;
-    uint cfa0, cfa1, cfa2, pad2;
-};
-
-static inline uint cfa_at_c13_msl(uint cfa0, uint cfa1, uint cfa2, int r, int c) {
-    int idx = (r % 6) * 6 + (c % 6);
-    uint w = (idx < 16) ? cfa0 : ((idx < 32) ? cfa1 : cfa2);
-    return (w >> uint((idx & 15) * 2)) & 3u;
-}
-
-static inline float3 c13_eval_raw_rgb(device const float* raw_slice, constant PC_C13Warp& pc, float y, float x) {
-    int iy = int(floor(y)), ix = int(floor(x));
-    int r_lo = max(0, iy - 2), r_hi = min(pc.H1 - 1, iy + 3);
-    int c_lo = max(0, ix - 2), c_hi = min(pc.W1 - 1, ix + 3);
-    float sum[3] = {0.0f, 0.0f, 0.0f};
-    float wt[3]  = {0.0f, 0.0f, 0.0f};
-    float kx[6];
-    int cw = c_hi - c_lo + 1;
-    for (int dc = 0; dc < cw; ++dc) kx[dc] = max(0.0f, 3.0f - abs(float(c_lo + dc) - x));
-    for (int r = r_lo; r <= r_hi; ++r) {
-        float ky = max(0.0f, 3.0f - abs(float(r) - y));
-        if (ky <= 0.0f) continue;
-        int sr = clamp(r - pc.sy0, 0, pc.sy_cnt - 1);
-        int ro = sr * pc.W1 + c_lo;
-        for (int dc = 0; dc < cw; ++dc) {
-            float val = raw_slice[ro + dc];
-            if (isnan(val) || isinf(val)) continue;
-            uint ch = cfa_at_c13_msl(pc.cfa0, pc.cfa1, pc.cfa2, r, c_lo + dc);
-            float k = ky * kx[dc];
-            sum[ch] += k * val;
-            wt[ch] += k;
-        }
-    }
-    return float3(wt[0] > 0.0f ? sum[0] / wt[0] : 0.0f,
-                  wt[1] > 0.0f ? sum[1] / wt[1] : 0.0f,
-                  wt[2] > 0.0f ? sum[2] / wt[2] : 0.0f);
-}
-
-kernel void k_c13_warp_rgb(
-    device const float* raw_slice [[buffer(0)]],
-    device const float4* flow_mw_slice [[buffer(1)]],
-    device float* rgb_stack [[buffer(2)]],
-    device float* fallback_rgb [[buffer(3)]],
-    constant PC_C13Warp& pc [[buffer(6)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    int c = int(gid.x), yr = int(gid.y);
-    if (c >= pc.Wh || yr >= pc.band_h) return;
-    int r = pc.band_y0 + yr;
-    float nan_v = as_type<float>(0x7fc00000u);
-
-    if (pc.write_fallback != 0) {
-        float3 fb = c13_eval_raw_rgb(raw_slice, pc, float(2 * r), float(2 * c));
-        int foff = (yr * pc.Wh + c) * 3;
-        fallback_rgb[foff + 0] = fb.x; fallback_rgb[foff + 1] = fb.y; fallback_rgb[foff + 2] = fb.z;
-    }
-
-    int hloc = clamp(r - pc.hy0, 0, pc.hy_cnt - 1) * pc.Wh + c;
-    float4 fm = (pc.has_flow != 0 || pc.has_mw != 0) ? flow_mw_slice[hloc] : float4(0.0f, 0.0f, 1.0f, 0.0f);
-    bool ok = (pc.has_mw == 0 || fm.z >= 0.7f);
-    float y = 2.0f * (float(r) + ((pc.has_flow != 0) ? fm.x : 0.0f));
-    float x = 2.0f * (float(c) + ((pc.has_flow != 0) ? fm.y : 0.0f));
-    if (isnan(y) || isinf(y) || isnan(x) || isinf(x) ||
-        y < 0.0f || x < 0.0f || y > float(pc.H1 - 1) || x > float(pc.W1 - 1)) ok = false;
-
-    int out_off = ((pc.frame_n * pc.band_h + yr) * pc.Wh + c) * 3;
-    if (!ok) {
-        rgb_stack[out_off + 0] = nan_v; rgb_stack[out_off + 1] = nan_v; rgb_stack[out_off + 2] = nan_v;
-    } else {
-        float3 v = c13_eval_raw_rgb(raw_slice, pc, y, x);
-        rgb_stack[out_off + 0] = v.x; rgb_stack[out_off + 1] = v.y; rgb_stack[out_off + 2] = v.z;
-    }
-}
-
-struct PC_C13Scene { int Wh, band_y0, band_h, N; };
-kernel void k_c13_scene(
-    device const float* rgb_stack [[buffer(0)]],
-    device const float* fallback_rgb [[buffer(1)]],
-    device float* scene_out [[buffer(2)]],
-    constant PC_C13Scene& pc [[buffer(6)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    int c = int(gid.x), yr = int(gid.y);
-    if (c >= pc.Wh || yr >= pc.band_h) return;
-    int px_loc = yr * pc.Wh + c;
-    int frame_stride = pc.band_h * pc.Wh * 3;
-    int dst_off = ((pc.band_y0 + yr) * pc.Wh + c) * 3;
-    for (int ch = 0; ch < 3; ++ch) {
-        float arr[16];
-        int cnt = 0;
-        for (int n = 0; n < pc.N; ++n) {
-            float v = rgb_stack[n * frame_stride + px_loc * 3 + ch];
-            if (!isnan(v)) arr[cnt++] = v;
-        }
-        if (cnt == 0) {
-            scene_out[dst_off + ch] = fallback_rgb[px_loc * 3 + ch];
-        } else {
-            for (int i = 1; i < cnt; ++i) {
-                float key = arr[i]; int j = i - 1;
-                while (j >= 0 && arr[j] > key) { arr[j + 1] = arr[j]; --j; }
-                arr[j + 1] = key;
-            }
-            scene_out[dst_off + ch] = arr[cnt >> 1];
-        }
-    }
-}
-
-struct PC_C13Med4Ph {
-    int H1, W1, is_col, out_stride;
-    int res_off, row4_off, pad0, pad1;
-};
-
-static inline uint c13_f2sk(float v) {
-    uint u = as_type<uint>(v);
-    return ((u & 0x80000000u) != 0u) ? (~u) : (u | 0x80000000u);
-}
-
-static inline float c13_sk2f(uint k) {
-    uint u = ((k & 0x80000000u) != 0u) ? (k ^ 0x80000000u) : (~k);
-    return as_type<float>(u);
-}
-
-static inline void c13_radix_select(
-    int tid, int line_idx, int k0, int k_step, int line_len,
-    device const float* res, device const float* row4, constant PC_C13Med4Ph& pc,
-    threadgroup atomic_uint s_hist[256], threadgroup uint s_pref[256], threadgroup atomic_uint* s_cnt_all,
-    thread uint& out_cnt, thread float& out_med
-) {
-    uint prefix_val = 0u, rem = 0u, cnt = 0u;
-    for (int pass = 0; pass < 4; ++pass) {
-        int sh = (3 - pass) * 8;
-        uint mask_hi = (pass == 0) ? 0u : (~((1u << (sh + 8)) - 1u));
-        atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
-        if (pass == 0 && tid == 0) atomic_store_explicit(s_cnt_all, 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint l_cnt = 0u;
-        for (int k = k0 + tid * k_step; k < line_len; k += 256 * k_step) {
-            float v = (pc.is_col == 0)
-                ? res[pc.res_off + line_idx * pc.W1 + k]
-                : res[pc.res_off + k * pc.W1 + line_idx];
-            if (pc.is_col != 0 && !isnan(v)) v -= row4[pc.row4_off + k * 4 + (line_idx & 3)];
-            if (isnan(v) || isinf(v)) continue;
-            uint sk = c13_f2sk(v);
-            if (pass == 0) {
-                ++l_cnt;
-                atomic_fetch_add_explicit(&s_hist[(sk >> 24) & 0xFFu], 1u, memory_order_relaxed);
-            } else if (((sk ^ prefix_val) & mask_hi) == 0u) {
-                atomic_fetch_add_explicit(&s_hist[(sk >> sh) & 0xFFu], 1u, memory_order_relaxed);
-            }
-        }
-        if (pass == 0 && l_cnt > 0u) atomic_fetch_add_explicit(s_cnt_all, l_cnt, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (pass == 0) {
-            cnt = atomic_load_explicit(s_cnt_all, memory_order_relaxed);
-            if (cnt < 8u) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                out_cnt = cnt;
-                out_med = 0.0f;
-                return;
-            }
-            rem = cnt >> 1;
-        }
-        s_pref[tid] = atomic_load_explicit(&s_hist[tid], memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int off = 1; off < 256; off <<= 1) {
-            uint add_v = (tid >= off) ? s_pref[tid - off] : 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid >= off) s_pref[tid] += add_v;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (tid == 0) {
-            uint found_b = 0u, before = 0u;
-            for (uint b = 0u; b < 256u; ++b) {
-                uint cend = s_pref[b];
-                if (rem < cend) { found_b = b; before = (b == 0u) ? 0u : s_pref[b - 1u]; break; }
-            }
-            s_pref[0] = found_b;
-            s_pref[1] = rem - before;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix_val |= (s_pref[0] << sh);
-        rem = s_pref[1];
-    }
-    out_cnt = cnt;
-    out_med = c13_sk2f(prefix_val);
-}
-
-kernel void k_c13_med_4ph(
-    device const float* res [[buffer(0)]],
-    device const float* row4 [[buffer(1)]],
-    device float* out_ph [[buffer(2)]],
-    device uint* out_val [[buffer(3)]],
-    constant PC_C13Med4Ph& pc [[buffer(6)]],
-    uint wgx [[threadgroup_position_in_grid]],
-    uint tid_u [[thread_index_in_threadgroup]]
-) {
-    threadgroup atomic_uint s_hist[256];
-    threadgroup uint s_pref[256];
-    threadgroup atomic_uint s_cnt_all;
-    int tid = int(tid_u), line_idx = int(wgx);
-    int n_lines = (pc.is_col == 0) ? pc.H1 : pc.W1;
-    int line_len = (pc.is_col == 0) ? pc.W1 : pc.H1;
-    if (line_idx >= n_lines) return;
-
-    float meds[4]; uint cnts[4];
-    bool need_pool = false;
-    for (int ph = 0; ph < 4; ++ph) {
-        c13_radix_select(tid, line_idx, ph, 4, line_len, res, row4, pc, s_hist, s_pref, &s_cnt_all, cnts[ph], meds[ph]);
-        if (cnts[ph] < 8u) need_pool = true;
-    }
-    uint pool_cnt = 0u; float pool_med = 0.0f;
-    if (need_pool) c13_radix_select(tid, line_idx, 0, 2, line_len, res, row4, pc, s_hist, s_pref, &s_cnt_all, pool_cnt, pool_med);
-    if (tid == 0) {
-        bool have_pool = (pool_cnt >= 8u);
-        for (int ph = 0; ph < 4; ++ph) {
-            int oi = ph * pc.out_stride + line_idx;
-            if (cnts[ph] >= 8u) { out_ph[oi] = meds[ph]; out_val[oi] = 1u; }
-            else if (have_pool) { out_ph[oi] = pool_med; out_val[oi] = 1u; }
-            else { out_ph[oi] = 0.0f; out_val[oi] = 0u; }
-        }
-    }
-}
-
-struct PC_C13Hp97 { int sz, is_col, out_off, pad0; };
-kernel void k_c13_hp97(
-    device const float* in_ph [[buffer(0)]],
-    device const uint* in_val [[buffer(1)]],
-    device float* out_rc [[buffer(2)]],
-    constant PC_C13Hp97& pc [[buffer(6)]],
-    uint g [[thread_position_in_grid]]
-) {
-    int total = pc.sz * 4;
-    if (int(g) >= total) return;
-    int ph = int(g) / pc.sz, i = int(g) % pc.sz, base = ph * pc.sz;
-    int dst_idx = pc.out_off + ((pc.is_col == 0) ? (i * 4 + ph) : (ph * pc.sz + i));
-    if (in_val[base + i] == 0u) { out_rc[dst_idx] = 0.0f; return; }
-    int d0 = max(-48, -i), d1 = min(48, pc.sz - 1 - i);
-    float sum = 0.0f, den = 0.0f;
-    for (int d = d0; d <= d1; ++d) {
-        int j = i + d;
-        if (in_val[base + j] == 0u) continue;
-        float w = exp(-0.5f * float(d * d) / 256.0f);
-        sum += w * in_ph[base + j];
-        den += w;
-    }
-    out_rc[dst_idx] = in_ph[base + i] - sum / max(1e-20f, den);
-}
-
-struct PC_C13SensorRes {
-    int H, W, Hh, Wh;
-    int band_y0, band_h, hy0, hy_cnt;
-    int out_off, raw_has_band, has_flow, has_mw;
-    float read_variance, shot;
-    uint cfa0, cfa1, cfa2, pad0;
-};
-
-static inline float4 sample_flow_sr_b_msl(device const float4* flow_in, constant PC_C13SensorRes& pc, float y, float x) {
-    y = clamp(y, 0.0f, float(pc.Hh - 1)); x = clamp(x, 0.0f, float(pc.Wh - 1));
-    int y0 = int(floor(y)), x0 = int(floor(x));
-    int y1 = min(y0 + 1, pc.Hh - 1), x1 = min(x0 + 1, pc.Wh - 1);
-    float fy = y - float(y0), fx = x - float(x0);
-    int sy0 = clamp(y0 - pc.hy0, 0, pc.hy_cnt - 1);
-    int sy1 = clamp(y1 - pc.hy0, 0, pc.hy_cnt - 1);
-    return mix(mix(flow_in[sy0 * pc.Wh + x0], flow_in[sy0 * pc.Wh + x1], fx),
-               mix(flow_in[sy1 * pc.Wh + x0], flow_in[sy1 * pc.Wh + x1], fx), fy);
-}
-
-static inline float sensor_scene_b_msl(device const float* scene_in, int Hh, int Wh, float y, float x, int ch) {
-    y = clamp(y, 0.0f, float(Hh - 1)); x = clamp(x, 0.0f, float(Wh - 1));
-    int r = int(floor(y)), c = int(floor(x));
-    int r1 = min(r + 1, Hh - 1), c1 = min(c + 1, Wh - 1);
-    float ty = y - float(r), tx = x - float(c);
-    return (1.0f - ty) * ((1.0f - tx) * scene_in[(r * Wh + c) * 3 + ch] + tx * scene_in[(r * Wh + c1) * 3 + ch]) +
-           ty * ((1.0f - tx) * scene_in[(r1 * Wh + c) * 3 + ch] + tx * scene_in[(r1 * Wh + c1) * 3 + ch]);
-}
-
-kernel void k_c13_sensor_res(
-    device const float* raw_in [[buffer(0)]],
-    device const float4* flow_in [[buffer(1)]],
-    device const float* scene_in [[buffer(2)]],
-    device float* residual_out [[buffer(3)]],
-    constant PC_C13SensorRes& pc [[buffer(6)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    int X = int(gid.x), yr = int(gid.y);
-    if (X >= pc.W || yr >= pc.band_h) return;
-    int Y = pc.band_y0 + yr;
-    int oi = pc.out_off + yr * pc.W + X;
-    int ri = ((pc.raw_has_band != 0) ? yr : Y) * pc.W + X;
-    residual_out[oi] = as_type<float>(0x7fc00000u);
-
-    float y = float(Y), x = float(X);
-    if (pc.has_flow != 0) {
-        for (int k = 0; k < 5; ++k) {
-            float4 f = sample_flow_sr_b_msl(flow_in, pc, y * 0.5f, x * 0.5f);
-            float yy = float(Y) - 2.0f * f.x, xx = float(X) - 2.0f * f.y;
-            bool settled = (yy == y && xx == x);
-            y = yy; x = xx;
-            if (settled) break;
-        }
-    }
-    if (isnan(y) || isinf(y) || isnan(x) || isinf(x) ||
-        y < 0.0f || x < 0.0f || y > float(pc.H - 1) || x > float(pc.W - 1)) return;
-    if (pc.has_mw != 0 && sample_flow_sr_b_msl(flow_in, pc, y * 0.5f, x * 0.5f).z < 0.7f) return;
-    int ch = int(cfa_at_c13_msl(pc.cfa0, pc.cfa1, pc.cfa2, Y, X));
-    float estimate = sensor_scene_b_msl(scene_in, pc.Hh, pc.Wh, y * 0.5f, x * 0.5f, ch);
-    float v = raw_in[ri];
-    if (isnan(v + estimate) || isinf(v + estimate) || estimate >= 0.15f) return;
-    float sigma = sqrt(max(1e-12f, pc.read_variance + pc.shot * max(0.0f, estimate)));
-    float gx = 0.5f * (sensor_scene_b_msl(scene_in, pc.Hh, pc.Wh, y * 0.5f, (x + 1.0f) * 0.5f, ch) -
-                       sensor_scene_b_msl(scene_in, pc.Hh, pc.Wh, y * 0.5f, (x - 1.0f) * 0.5f, ch));
-    float gy = 0.5f * (sensor_scene_b_msl(scene_in, pc.Hh, pc.Wh, (y + 1.0f) * 0.5f, x * 0.5f, ch) -
-                       sensor_scene_b_msl(scene_in, pc.Hh, pc.Wh, (y - 1.0f) * 0.5f, x * 0.5f, ch));
-    if (gx * gx + gy * gy >= 4.0f * sigma * sigma) return;
-    residual_out[oi] = v - estimate;
-}
-
-struct PC_C13HotMap {
-    int H1, W1, N, band_y0;
-    int band_h, wg_x, col_base_off, pad0;
-    float hot_sigma, hot_thr, pad1, pad2;
-};
-
-kernel void k_c13_hot_map(
-    device const float* res_band [[buffer(0)]],
-    device const float* rc_atlas [[buffer(1)]],
-    device float* hot_band [[buffer(2)]],
-    device float* wg_stats [[buffer(3)]],
-    constant PC_C13HotMap& pc [[buffer(6)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid_u [[thread_index_in_threadgroup]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    threadgroup float s_b[256], s_a[256], s_r[256], s_s[256], s_c[256];
-    int tid = int(tid_u), wgx = int(tgp.x), wgy = int(tgp.y);
-    int gx = int(gid.x), gy = int(gid.y);
-    float pb = 0.0f, pa = 0.0f, pr = 0.0f, ps = 0.0f, pchg = 0.0f;
-    if (gx < pc.W1 && gy < pc.band_h) {
-        int r = pc.band_y0 + gy, c_ph = gx & 3, r_ph = r & 3;
-        int frame_stride = pc.band_h * pc.W1, row4_stride = pc.H1 * 4, col4_stride = 4 * pc.W1;
-        int px = gy * pc.W1 + gx;
-        float cv[16], rc[16], dv_arr[16]; bool ok[16];
-        int valid_cnt = 0, above_thr = 0;
-        for (int n = 0; n < pc.N; ++n) {
-            float v = res_band[n * frame_stride + px];
-            float cor0 = rc_atlas[(n * row4_stride + r * 4) + c_ph] +
-                         rc_atlas[pc.col_base_off + n * col4_stride + r_ph * pc.W1 + gx];
-            cv[n] = v; rc[n] = cor0;
-            bool fin = (!isnan(v) && !isinf(v));
-            ok[n] = fin;
-            if (fin) {
-                float dv = v - cor0;
-                dv_arr[valid_cnt++] = dv;
-                if (abs(dv) > pc.hot_thr) ++above_thr;
-            }
-        }
-        float hot = 0.0f;
-        if (valid_cnt * 4 >= pc.N * 3 && valid_cnt >= 3 && above_thr >= (valid_cnt >> 1)) {
-            for (int i = 1; i < valid_cnt; ++i) {
-                float key = dv_arr[i]; int j = i - 1;
-                while (j >= 0 && dv_arr[j] > key) { dv_arr[j + 1] = dv_arr[j]; --j; }
-                dv_arr[j + 1] = key;
-            }
-            float center = dv_arr[valid_cnt >> 1];
-            float tol = max(3.0f * pc.hot_sigma, 0.35f * abs(center));
-            int agree = 0;
-            for (int i = 0; i < valid_cnt; ++i) if (dv_arr[i] * center > 0.0f && abs(dv_arr[i] - center) < tol) ++agree;
-            if (abs(center) > pc.hot_thr && agree * 4 >= valid_cnt * 3) hot = center;
-        }
-        hot_band[px] = hot;
-        for (int n = 0; n < pc.N; ++n) {
-            float cor = rc[n] + hot;
-            if (ok[n]) { float v = cv[n], d = v - cor; pb += v * v; pa += d * d; ps += 1.0f; }
-            pr += cor * cor;
-            if (cor != 0.0f) pchg += 1.0f;
-        }
-    }
-    s_b[tid] = pb; s_a[tid] = pa; s_r[tid] = pr; s_s[tid] = ps; s_c[tid] = pchg;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_b[tid] += s_b[tid + stride]; s_a[tid] += s_a[tid + stride];
-            s_r[tid] += s_r[tid + stride]; s_s[tid] += s_s[tid + stride]; s_c[tid] += s_c[tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0) {
-        int wgi = (wgy * pc.wg_x + wgx) * 5;
-        wg_stats[wgi + 0] = s_b[0]; wg_stats[wgi + 1] = s_a[0];
-        wg_stats[wgi + 2] = s_r[0]; wg_stats[wgi + 3] = s_s[0]; wg_stats[wgi + 4] = s_c[0];
-    }
-}
-
 struct PC_Gc2sFineInit {
     int H1, W1, Hh, Wh;
     float wb_r2_eta, wb_b2_eta, var_g_rel, var_gm_rel;
@@ -6480,6 +6833,9 @@ enum KernelId {
     K_V3_PREP_GUIDES,
     K_V3_GREEN,
     K_V3_CHROMA,
+    K_XT_PREP_GUIDES,
+    K_XT_GREEN,
+    K_XT_CHROMA,
     K_V3_VST_FWD,
     K_V3_FFT64_SURE,
     K_V3_DV_HALF,
@@ -6495,12 +6851,6 @@ enum KernelId {
     K_M5A_JACOBIAN,
     K_M5B_FFT64,
     K_M5B_CLAMP,
-    K_C13_WARP_RGB,
-    K_C13_SCENE,
-    K_C13_MED_4PH,
-    K_C13_HP97,
-    K_C13_SENSOR_RES,
-    K_C13_HOT_MAP,
     K_GC2S_FINE_INIT,
     K_GC2S_RESTRICT,
     K_GC2S_DIFFUSE,
@@ -6515,13 +6865,11 @@ static const char* kKernelNames[K_COUNT] = {
     "k_edge_polish", "k_dv_map", "k_gauss_1d", "k_gat_inv_quad", "k_median3x3",
     "k_glint_desat", "k_atrous_1d", "k_assemble_rgb", "k_rl_lum", "k_rl_prep_h",
     "k_rl_prep_v", "k_rl_ratio", "k_rl_update", "k_rl_apply", "k_sensor_residual",
-    "k_v3_prep_guides", "k_v3_green", "k_v3_chroma", "k_v3_vst_fwd", "k_v3_fft64_sure",
+    "k_v3_prep_guides", "k_v3_green", "k_v3_chroma", "k_xt_prep_guides", "k_xt_green", "k_xt_chroma", "k_v3_vst_fwd", "k_v3_fft64_sure",
     "k_v3_dv_half", "k_v3_vst_inv", "k_v3_impulse_clamp", "k_v3_down2", "k_v3_up2_lap",
     "k_v3_odd_huber", "k_v3_assemble_rgb",
     "k_m5a_zero_u32", "k_m5a_scatter", "k_m5a_update", "k_m5a_jacobian",
     "k_m5b_fft64", "k_m5b_clamp",
-    "k_c13_warp_rgb", "k_c13_scene", "k_c13_med_4ph", "k_c13_hp97",
-    "k_c13_sensor_res", "k_c13_hot_map",
     "k_gc2s_fine_init", "k_gc2s_restrict", "k_gc2s_diffuse", "k_gc2s_prolong", "k_gc2s_resolve"
 };
 
@@ -7352,13 +7700,13 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
             PC_V3PrepGuides pcpg{H1, W1, Hh, Wh, 4 + 3 * job.N,
                                  float(job.pg_sig0_sq), float(job.pg_gain),
                                  cfa_w[0], cfa_w[1], cfa_w[2]};
-            enc_2d(enc, K_V3_PREP_GUIDES, {b_icov, b_canc, b_boost, b_guides}, &pcpg, sizeof(pcpg), Wh, Hh);
+            enc_2d(enc, is_bayer ? K_V3_PREP_GUIDES : K_XT_PREP_GUIDES, {b_icov, b_canc, b_boost, b_guides}, &pcpg, sizeof(pcpg), Wh, Hh);
 
             PC_V3Green pcg{H1, W1, Hh, Wh, Ew, Eh, job.N, out_scale,
                            job.origin_y, job.origin_x, is_bayer ? 1 : 0, job.is_clean_plate ? 1 : 0,
                            job.is_virtual_nd ? 1 : 0, is_aeb ? 1 : 0, any_rob ? 1 : 0, fcomp_off_eta,
                            cfa_w[0], cfa_w[1], cfa_w[2], job.disable_ha_fallback ? 1 : 0};
-            enc_2d(enc, K_V3_GREEN, {b_frames_all, b_flows_all, b_guides, b_g0ha, b_green0, b_fcomp_eta}, &pcg, sizeof(pcg), W1, H1);
+            enc_2d(enc, is_bayer ? K_V3_GREEN : K_XT_GREEN, {b_frames_all, b_flows_all, b_guides, b_g0ha, b_green0, b_fcomp_eta}, &pcg, sizeof(pcg), W1, H1);
 
             [enc endEncoding];
             [cb commit];
@@ -7391,7 +7739,7 @@ static bool run_stage45_gpu_v3_full(Stage45GpuJob& job) {
                             job.eff_opt_origin_y(), job.eff_opt_origin_x(), is_bayer ? 1 : 0, job.is_xtrans ? 1 : 0,
                             job.is_virtual_nd ? 1 : 0, is_aeb ? 1 : 0, any_rob ? 1 : 0, job.is_astro ? 1 : 0,
                             cfa_w[0], cfa_w[1], cfa_w[2], emit_fold_pilots ? 1 : 0};
-            enc_2d(enc, K_V3_CHROMA, {b_frames_all, b_flows_all, b_guides, b_green0, b_dR, b_dB}, &pcc, sizeof(pcc), W1, H1);
+            enc_2d(enc, is_bayer ? K_V3_CHROMA : K_XT_CHROMA, {b_frames_all, b_flows_all, b_guides, b_green0, b_dR, b_dB}, &pcc, sizeof(pcc), W1, H1);
 
             [enc endEncoding];
             [cb commit];
@@ -8953,378 +9301,6 @@ bool run_m5b_deconv_gpu(M5bDeconvGpuJob& job) {
         job.out_samples = size_t(H) * W * 3;
         job.out_changed = total_chg;
         job.out_rms_update = std::sqrt(total_rms_sq / std::max<size_t>(1, job.out_samples));
-        return true;
-    }
-}
-
-bool run_silicon_cleanup_gpu(SiliconCleanupGpuJob& job) {
-    if (!job.raw || !job.cfa || job.H < 64 || job.W < 64 || (job.H & 1) || (job.W & 1)) {
-        job.out_err = "Invalid C13 GPU parameters";
-        return false;
-    }
-    const int N = int(job.raw->size());
-    if (N < 4 || N > 16) {
-        job.out_err = "C13 GPU supports 4..16 frames";
-        return false;
-    }
-    const int H1 = job.H, W1 = job.W, Hh = H1 / 2, Wh = W1 / 2;
-    const size_t n_1x = size_t(H1) * W1;
-    const size_t n_half = size_t(Hh) * Wh;
-    const bool has_flow = job.fy && job.fx && !job.fy->empty() && !job.fx->empty();
-    const bool has_mw = job.mw && !job.mw->empty();
-    for (int n = 0; n < N; ++n) {
-        if ((*job.raw)[n].size() != n_1x) { job.out_err = "C13 raw plane size mismatch"; return false; }
-        if (has_flow && (n >= int(job.fy->size()) || (*job.fy)[n].size() != n_half || (*job.fx)[n].size() != n_half)) {
-            job.out_err = "C13 flow plane size mismatch"; return false;
-        }
-        if (has_mw && (n >= int(job.mw->size()) || (*job.mw)[n].size() != n_half)) {
-            job.out_err = "C13 mw plane size mismatch"; return false;
-        }
-    }
-
-    std::vector<std::array<float, 2>> bounds_y((size_t)N, {0.0f, 0.0f});
-    if (has_flow) {
-        for (int n = 0; n < N; ++n) {
-            float ymn = 2.0f * (*job.fy)[n][0], ymx = ymn;
-            for (size_t i = 0; i < n_half; ++i) {
-                const float fyv = (*job.fy)[n][i], fxv = (*job.fx)[n][i];
-                if (!std::isfinite(fyv) || !std::isfinite(fxv)) {
-                    job.out_err = "Non-finite flow in C13 GPU";
-                    return false;
-                }
-                const float dy = 2.0f * fyv;
-                ymn = std::min(ymn, dy);
-                ymx = std::max(ymx, dy);
-            }
-            bounds_y[n] = {ymn, ymx};
-        }
-    }
-
-    @autoreleasepool {
-        auto& ctx = global_metal();
-        if (!ctx.ensure_init()) {
-            job.out_err = ctx.init_err;
-            return false;
-        }
-        std::lock_guard<std::mutex> run_lk(ctx.run_mtx);
-
-        const size_t max_ssbo = std::min<size_t>(ctx.dev.maxBufferLength, 256ULL << 20);
-        const size_t scene_bytes = size_t(n_half) * 3 * sizeof(float);
-        const size_t res_single_bytes = size_t(n_1x) * sizeof(float);
-        const size_t flow_full_bytes = size_t(n_half) * 4 * sizeof(float);
-        if (scene_bytes > ctx.dev.maxBufferLength || res_single_bytes > ctx.dev.maxBufferLength ||
-            flow_full_bytes > ctx.dev.maxBufferLength) {
-            job.out_err = "Metal maxBufferLength too small for C13";
-            return false;
-        }
-
-        const int band_hh_cap = std::max(16, std::min(Hh, int(max_ssbo / std::max<size_t>(1, size_t(N) * Wh * 12))));
-        const size_t warp_stack_bytes = size_t(N) * band_hh_cap * Wh * 3 * sizeof(float);
-        const size_t fb_bytes = size_t(band_hh_cap) * Wh * 3 * sizeof(float);
-
-        const bool single_pass = (size_t(N) * res_single_bytes <= max_ssbo);
-        const int res_band_h_cap = single_pass
-            ? H1
-            : std::max(16, std::min(H1, int(max_ssbo / std::max<size_t>(1, size_t(N) * W1 * 4))));
-        const size_t res_buf_bytes = single_pass
-            ? size_t(N) * res_single_bytes
-            : std::max(res_single_bytes, size_t(N) * res_band_h_cap * W1 * sizeof(float));
-
-        const int max_hw = std::max(H1, W1);
-        const size_t ph_bytes = size_t(4) * max_hw * sizeof(float);
-        const size_t val_bytes = size_t(4) * max_hw * sizeof(uint32_t);
-        const int row4_frame_floats = H1 * 4;
-        const int col4_frame_floats = 4 * W1;
-        const int col_base_off = N * row4_frame_floats;
-        const size_t rc_atlas_bytes = size_t(N) * (row4_frame_floats + col4_frame_floats) * sizeof(float);
-        const size_t hot_band_bytes = size_t(res_band_h_cap) * W1 * sizeof(float);
-        const int wg_x = (W1 + 15) / 16;
-        const int max_wg_y = (res_band_h_cap + 15) / 16;
-        const size_t wg_bytes = size_t(wg_x) * max_wg_y * 5 * sizeof(float);
-
-        id<MTLBuffer> b_scene = ctx.acquire_buf(0, scene_bytes);
-        id<MTLBuffer> b_stack = ctx.acquire_buf(1, warp_stack_bytes);
-        id<MTLBuffer> b_fb    = ctx.acquire_buf(2, fb_bytes);
-        id<MTLBuffer> b_raw   = ctx.acquire_buf(3, res_single_bytes);
-        id<MTLBuffer> b_flow  = ctx.acquire_buf(4, flow_full_bytes);
-        id<MTLBuffer> b_res   = ctx.acquire_buf(5, res_buf_bytes);
-        id<MTLBuffer> b_ph    = ctx.acquire_buf(6, ph_bytes);
-        id<MTLBuffer> b_val   = ctx.acquire_buf(7, val_bytes);
-        id<MTLBuffer> b_rc    = ctx.acquire_buf(8, rc_atlas_bytes);
-        id<MTLBuffer> b_hot   = ctx.acquire_buf(9, hot_band_bytes);
-        id<MTLBuffer> b_wg    = ctx.acquire_buf(10, wg_bytes);
-        if (!b_scene || !b_stack || !b_fb || !b_raw || !b_flow ||
-            !b_res || !b_ph || !b_val || !b_rc || !b_hot || !b_wg) {
-            job.out_err = "Metal C13 buffer allocation failed";
-            return false;
-        }
-
-        uint32_t cfa_w[3] = {0, 0, 0};
-        for (int i = 0; i < 36; ++i) cfa_w[i / 16] |= uint32_t(job.cfa[i]) << ((i % 16) * 2);
-
-        // Step A: Half-res median scene synthesis in vertical bands
-        for (int by0 = 0; by0 < Hh; by0 += band_hh_cap) {
-            const int bh = std::min(band_hh_cap, Hh - by0);
-            for (int n = 0; n < N; ++n) {
-                int sy0 = std::max(0, std::min(H1 - 1, int(std::floor(2.0f * by0 + bounds_y[n][0])) - 3));
-                int sy1 = std::max(0, std::min(H1 - 1, int(std::ceil(2.0f * (by0 + bh - 1) + bounds_y[n][1])) + 4));
-                if (n == 0) {
-                    sy0 = std::min(sy0, std::max(0, 2 * by0 - 3));
-                    sy1 = std::max(sy1, std::min(H1 - 1, 2 * (by0 + bh - 1) + 4));
-                }
-                if (sy1 < sy0) { sy0 = 0; sy1 = 0; }
-                const int sy_cnt = sy1 - sy0 + 1;
-                std::memcpy([b_raw contents], (*job.raw)[n].data() + size_t(sy0) * W1, size_t(sy_cnt) * W1 * sizeof(float));
-
-                if (has_flow || has_mw) {
-                    float* fdst = (float*)[b_flow contents];
-                    const float* fy = has_flow ? (*job.fy)[n].data() + size_t(by0) * Wh : nullptr;
-                    const float* fx = has_flow ? (*job.fx)[n].data() + size_t(by0) * Wh : nullptr;
-                    const float* mw = has_mw ? (*job.mw)[n].data() + size_t(by0) * Wh : nullptr;
-                    for (size_t i = 0; i < size_t(bh) * Wh; ++i) {
-                        fdst[i * 4 + 0] = fy ? fy[i] : 0.0f;
-                        fdst[i * 4 + 1] = fx ? fx[i] : 0.0f;
-                        fdst[i * 4 + 2] = mw ? mw[i] : 1.0f;
-                        fdst[i * 4 + 3] = 0.0f;
-                    }
-                }
-
-                id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:ctx.pipes[K_C13_WARP_RGB]];
-                [enc setBuffer:b_raw offset:0 atIndex:0];
-                [enc setBuffer:b_flow offset:0 atIndex:1];
-                [enc setBuffer:b_stack offset:0 atIndex:2];
-                [enc setBuffer:b_fb offset:0 atIndex:3];
-                PC_C13Warp wpc{
-                    H1, W1, Hh, Wh, sy0, sy_cnt, by0, bh,
-                    by0, bh, n, has_flow ? 1 : 0, has_mw ? 1 : 0, (n == 0) ? 1 : 0, 0, 0,
-                    cfa_w[0], cfa_w[1], cfa_w[2], 0
-                };
-                [enc setBytes:&wpc length:sizeof(wpc) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((Wh + 15) / 16, (bh + 15) / 16, 1)
-                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.status == MTLCommandBufferStatusError) return false;
-            }
-            id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ctx.pipes[K_C13_SCENE]];
-            [enc setBuffer:b_stack offset:0 atIndex:0];
-            [enc setBuffer:b_fb offset:0 atIndex:1];
-            [enc setBuffer:b_scene offset:0 atIndex:2];
-            PC_C13Scene spc{Wh, by0, bh, N};
-            [enc setBytes:&spc length:sizeof(spc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((Wh + 15) / 16, (bh + 15) / 16, 1)
-                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) return false;
-        }
-
-        auto load_res_band = [&](int n, int band_y0, int band_h, int raw_has_band, int& hy0, int& hy_cnt) {
-            const size_t r_sz = size_t(raw_has_band ? band_h : H1) * W1 * sizeof(float);
-            std::memcpy([b_raw contents], (*job.raw)[n].data() + size_t(raw_has_band ? band_y0 : 0) * W1, r_sz);
-            hy0 = 0; hy_cnt = 1;
-            if (has_flow || has_mw) {
-                const float yb_lo = float(band_y0) - bounds_y[n][1] - 4.0f;
-                const float yb_hi = float(band_y0 + band_h - 1) - bounds_y[n][0] + 4.0f;
-                const int hlo = has_flow
-                    ? std::max(0, std::min(Hh - 1, int(std::floor(0.5f * std::min(float(band_y0), yb_lo))) - 2))
-                    : std::max(0, std::min(Hh - 1, band_y0 / 2 - 2));
-                const int hhi = has_flow
-                    ? std::max(hlo, std::min(Hh - 1, int(std::ceil(0.5f * std::max(float(band_y0 + band_h - 1), yb_hi))) + 2))
-                    : std::max(hlo, std::min(Hh - 1, (band_y0 + band_h) / 2 + 2));
-                hy0 = hlo;
-                hy_cnt = hhi - hlo + 1;
-                float* fdst = (float*)[b_flow contents];
-                const float* fy = has_flow ? (*job.fy)[n].data() + size_t(hy0) * Wh : nullptr;
-                const float* fx = has_flow ? (*job.fx)[n].data() + size_t(hy0) * Wh : nullptr;
-                const float* mw = has_mw ? (*job.mw)[n].data() + size_t(hy0) * Wh : nullptr;
-                for (size_t i = 0; i < size_t(hy_cnt) * Wh; ++i) {
-                    fdst[i * 4 + 0] = fy ? fy[i] : 0.0f;
-                    fdst[i * 4 + 1] = fx ? fx[i] : 0.0f;
-                    fdst[i * 4 + 2] = mw ? mw[i] : 1.0f;
-                    fdst[i * 4 + 3] = 0.0f;
-                }
-            }
-        };
-
-        // Step B: Sensor residual + Row/Col 4-phase medians + 97-tap highpass
-        for (int n = 0; n < N; ++n) {
-            int hy0 = 0, hy_cnt = 1;
-            load_res_band(n, 0, H1, 0, hy0, hy_cnt);
-            const int res_off = single_pass ? int(size_t(n) * n_1x) : 0;
-            const int row4_off = n * row4_frame_floats;
-            const int col4_off = col_base_off + n * col4_frame_floats;
-
-            id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-            [enc setComputePipelineState:ctx.pipes[K_C13_SENSOR_RES]];
-            [enc setBuffer:b_raw offset:0 atIndex:0];
-            [enc setBuffer:b_flow offset:0 atIndex:1];
-            [enc setBuffer:b_scene offset:0 atIndex:2];
-            [enc setBuffer:b_res offset:0 atIndex:3];
-            PC_C13SensorRes srpc{
-                H1, W1, Hh, Wh, 0, H1, hy0, hy_cnt, res_off, 0, has_flow ? 1 : 0, has_mw ? 1 : 0,
-                job.read_variance, job.shot, cfa_w[0], cfa_w[1], cfa_w[2], 0
-            };
-            [enc setBytes:&srpc length:sizeof(srpc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((W1 + 15) / 16, (H1 + 15) / 16, 1)
-                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-            [enc setComputePipelineState:ctx.pipes[K_C13_MED_4PH]];
-            [enc setBuffer:b_res offset:0 atIndex:0];
-            [enc setBuffer:b_rc offset:0 atIndex:1];
-            [enc setBuffer:b_ph offset:0 atIndex:2];
-            [enc setBuffer:b_val offset:0 atIndex:3];
-            PC_C13Med4Ph rmpc{H1, W1, 0, H1, res_off, 0, 0, 0};
-            [enc setBytes:&rmpc length:sizeof(rmpc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(H1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:ctx.pipes[K_C13_HP97]];
-            [enc setBuffer:b_ph offset:0 atIndex:0];
-            [enc setBuffer:b_val offset:0 atIndex:1];
-            [enc setBuffer:b_rc offset:0 atIndex:2];
-            PC_C13Hp97 rhpc{H1, 0, row4_off, 0};
-            [enc setBytes:&rhpc length:sizeof(rhpc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((H1 * 4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:ctx.pipes[K_C13_MED_4PH]];
-            [enc setBuffer:b_res offset:0 atIndex:0];
-            [enc setBuffer:b_rc offset:0 atIndex:1];
-            [enc setBuffer:b_ph offset:0 atIndex:2];
-            [enc setBuffer:b_val offset:0 atIndex:3];
-            PC_C13Med4Ph cmpc{H1, W1, 1, W1, res_off, row4_off, 0, 0};
-            [enc setBytes:&cmpc length:sizeof(cmpc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(W1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:ctx.pipes[K_C13_HP97]];
-            [enc setBuffer:b_ph offset:0 atIndex:0];
-            [enc setBuffer:b_val offset:0 atIndex:1];
-            [enc setBuffer:b_rc offset:0 atIndex:2];
-            PC_C13Hp97 chpc{W1, 1, col4_off, 0};
-            [enc setBytes:&chpc length:sizeof(chpc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((W1 * 4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) {
-                job.out_err = "Metal C13 row/col FPN failed";
-                return false;
-            }
-        }
-
-        // Step C: Consensus hot pixels + statistics
-        const float p_h = 0.075f;
-        const float hot_sigma = std::sqrt(std::max(1e-12f, job.read_variance + p_h * (job.shot + job.quad * p_h)));
-        const float hot_thr = 4.0f * hot_sigma;
-        std::vector<float> hot_host(n_1x, 0.0f);
-        double tot_before = 0.0, tot_after = 0.0, tot_rms = 0.0;
-        size_t tot_samples = 0, tot_changed = 0;
-
-        for (int band_y0 = 0; band_y0 < H1; band_y0 += res_band_h_cap) {
-            const int band_h = std::min(res_band_h_cap, H1 - band_y0);
-            if (!single_pass) {
-                for (int n = 0; n < N; ++n) {
-                    int hy0 = 0, hy_cnt = 1;
-                    load_res_band(n, band_y0, band_h, 1, hy0, hy_cnt);
-                    id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:ctx.pipes[K_C13_SENSOR_RES]];
-                    [enc setBuffer:b_raw offset:0 atIndex:0];
-                    [enc setBuffer:b_flow offset:0 atIndex:1];
-                    [enc setBuffer:b_scene offset:0 atIndex:2];
-                    [enc setBuffer:b_res offset:0 atIndex:3];
-                    PC_C13SensorRes srpc{
-                        H1, W1, Hh, Wh, band_y0, band_h, hy0, hy_cnt, n * band_h * W1, 1,
-                        has_flow ? 1 : 0, has_mw ? 1 : 0, job.read_variance, job.shot, cfa_w[0], cfa_w[1], cfa_w[2], 0
-                    };
-                    [enc setBytes:&srpc length:sizeof(srpc) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake((W1 + 15) / 16, (band_h + 15) / 16, 1)
-                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
-                    if (cb.status == MTLCommandBufferStatusError) return false;
-                }
-            }
-            const int wg_y = (band_h + 15) / 16;
-            id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:ctx.pipes[K_C13_HOT_MAP]];
-            [enc setBuffer:b_res offset:0 atIndex:0];
-            [enc setBuffer:b_rc offset:0 atIndex:1];
-            [enc setBuffer:b_hot offset:0 atIndex:2];
-            [enc setBuffer:b_wg offset:0 atIndex:3];
-            PC_C13HotMap hpc{H1, W1, N, band_y0, band_h, wg_x, col_base_off, 0, hot_sigma, hot_thr, 0.0f, 0.0f};
-            [enc setBytes:&hpc length:sizeof(hpc) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(wg_x, wg_y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) return false;
-
-            std::memcpy(hot_host.data() + size_t(band_y0) * W1, [b_hot contents], size_t(band_h) * W1 * sizeof(float));
-            const float* wgs = (const float*)[b_wg contents];
-            for (int w = 0; w < wg_x * wg_y; ++w) {
-                tot_before += double(wgs[w * 5 + 0]);
-                tot_after += double(wgs[w * 5 + 1]);
-                tot_rms += double(wgs[w * 5 + 2]);
-                tot_samples += size_t(wgs[w * 5 + 3] + 0.5f);
-                tot_changed += size_t(wgs[w * 5 + 4] + 0.5f);
-            }
-        }
-
-        // Step D: Multi-threaded host subtraction raw[n][pix] -= row4 + col4 + hot
-        const float* rc_ptr = (const float*)[b_rc contents];
-        const int p_nt = (job.n_threads > 1 && H1 >= 64) ? std::min(job.n_threads, 8) : 1;
-        auto apply_rows = [&](int r0, int r1) {
-            const float* row4_base = rc_ptr;
-            const float* col4_base = rc_ptr + col_base_off;
-            for (int n = 0; n < N; ++n) {
-                float* raw_n = (*job.raw)[n].data();
-                const float* row4_n = row4_base + size_t(n) * row4_frame_floats;
-                const float* col4_n = col4_base + size_t(n) * col4_frame_floats;
-                for (int r = r0; r < r1; ++r) {
-                    const float* r4 = row4_n + size_t(r) * 4;
-                    const float* c4 = col4_n + size_t(r & 3) * W1;
-                    const float* ht = hot_host.data() + size_t(r) * W1;
-                    float* dst = raw_n + size_t(r) * W1;
-                    int c = 0;
-                    for (; c + 4 <= W1; c += 4) {
-                        dst[c + 0] -= (r4[0] + c4[c + 0] + ht[c + 0]);
-                        dst[c + 1] -= (r4[1] + c4[c + 1] + ht[c + 1]);
-                        dst[c + 2] -= (r4[2] + c4[c + 2] + ht[c + 2]);
-                        dst[c + 3] -= (r4[3] + c4[c + 3] + ht[c + 3]);
-                    }
-                    for (; c < W1; ++c) dst[c] -= (r4[c & 3] + c4[c] + ht[c]);
-                }
-            }
-        };
-        if (p_nt <= 1) {
-            apply_rows(0, H1);
-        } else {
-            std::vector<heraw_sync::JoiningThread> workers;
-            workers.reserve(p_nt);
-            const int ch = (H1 + p_nt - 1) / p_nt;
-            for (int t = 0; t < p_nt; ++t) {
-                const int r0 = t * ch, r1 = std::min(H1, r0 + ch);
-                if (r0 < r1) workers.emplace_back([&, r0, r1]() { apply_rows(r0, r1); });
-            }
-        }
-
-        job.out_before = tot_before;
-        job.out_after = tot_after;
-        job.out_samples = tot_samples;
-        job.out_changed = tot_changed;
-        job.out_rms_update = std::sqrt(tot_rms / std::max<size_t>(1, n_1x * N));
-        job.out_peak_scratch_bytes = (size_t(n_half) * 3 + size_t(N) * (n_1x + 4 * H1 + 4 * W1) + n_1x) * sizeof(float);
         return true;
     }
 }

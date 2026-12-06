@@ -1,0 +1,308 @@
+#version 450
+float fast_exp_neg(float x) {
+    return exp(-clamp(x, 0.0, 40.0));
+}
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer B0 { float frames_all[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { vec4 flows_all[]; };
+layout(set = 0, binding = 2) readonly buffer B2 { vec4 v3_guides[]; };
+layout(set = 0, binding = 3) readonly buffer B3 { float green_in[]; };
+layout(set = 0, binding = 4) writeonly buffer B4 { uint dR_u32[]; };
+layout(set = 0, binding = 5) writeonly buffer B5 { uint dB_u32[]; };
+
+layout(push_constant) uniform PC {
+    int H1, W1, Hh, Wh, N, out_scale, full_H1, full_W1;
+    int origin_y, origin_x, is_bayer, is_xtrans;
+    int is_virtual_nd, is_aeb, any_rob, is_astro;
+    uint cfa0, cfa1, cfa2;
+    int emit_fold_pilots;
+} pc;
+
+uint cfa_at(int r, int c) {
+    int idx = (r % 6) * 6 + (c % 6);
+    uint w = (idx < 16) ? pc.cfa0 : ((idx < 32) ? pc.cfa1 : pc.cfa2);
+    return (w >> uint((idx & 15) * 2)) & 3u;
+}
+
+float eval_nlt_sq(float s0, float s1, float s2, float iv) {
+    float x = clamp(iv, 0.0, 1.0);
+    return max(0.0, s0 + x * (s1 + x * s2));
+}
+
+float sat_taper(float v, float lo, float inv_span) {
+    float t = (v - lo) * inv_span;
+    if (t >= 1.0) return 1e-4;
+    return max(1e-4, 0.5 * (1.0 + cos(3.14159265 * t)));
+}
+
+vec4 sample_half(int base, float y1, float x1) {
+    if (pc.Hh < 2 || pc.Wh < 2) return flows_all[base];
+    float yc = clamp(0.5 * y1 - 0.25, 0.0, float(pc.Hh - 1));
+    float xc = clamp(0.5 * x1 - 0.25, 0.0, float(pc.Wh - 1));
+    int y0 = clamp(int(yc), 0, pc.Hh - 2);
+    int x0 = clamp(int(xc), 0, pc.Wh - 2);
+    int y1i = min(y0 + 1, pc.Hh - 1);
+    int x1i = min(x0 + 1, pc.Wh - 1);
+    float fy = clamp(yc - float(y0), 0.0, 1.0);
+    float fx = clamp(xc - float(x0), 0.0, 1.0);
+    int idx0 = base + y0 * pc.Wh + x0;
+    int idx1 = base + y1i * pc.Wh + x0;
+    vec4 v0 = mix(flows_all[idx0], flows_all[idx0 + 1], fx);
+    vec4 v1 = mix(flows_all[idx1], flows_all[idx1 + 1], fx);
+    return mix(v0, v1, fy);
+}
+
+float bilerp_g(float y, float x) {
+    int Ho = pc.H1 * pc.out_scale, Wo = pc.W1 * pc.out_scale;
+    y = clamp(y, 0.0, float(Ho - 1));
+    x = clamp(x, 0.0, float(Wo - 1));
+    int y0 = int(floor(y)), x0 = int(floor(x));
+    int y1i = min(y0 + 1, Ho - 1), x1i = min(x0 + 1, Wo - 1);
+    float fy = y - float(y0), fx = x - float(x0);
+    return mix(mix(green_in[y0 * Wo + x0], green_in[y0 * Wo + x1i], fx),
+               mix(green_in[y1i * Wo + x0], green_in[y1i * Wo + x1i], fx), fy);
+}
+
+void main() {
+    int X = int(gl_GlobalInvocationID.x);
+    int Y = int(gl_GlobalInvocationID.y);
+    if (X >= pc.W1 || Y >= pc.H1) return;
+
+    vec4 c0 = v3_guides[0], c1 = v3_guides[1], c2 = v3_guides[2], c3 = v3_guides[3];
+    float sig0_ref = c0.x, gain_ref = c0.y, sat0 = c0.z, wb_r = c0.w;
+    float wb_b = c1.x, hl_lim = c1.y, lca_rk1 = c1.z, lca_rk2 = c1.w;
+    float lca_bk1 = c2.x, lca_bk2 = c2.y, q_chroma_var = c2.w;
+    float q_nlt_s0 = c3.x, q_nlt_s1 = c3.y, q_nlt_s2 = c3.z;
+
+    int cov_off = 4 + 3 * pc.N;
+    int anc_off = cov_off + pc.Hh * pc.Wh;
+    int hi = clamp(Y >> 1, 0, max(0, pc.Hh - 1)) * max(1, pc.Wh) + clamp(X >> 1, 0, max(0, pc.Wh - 1));
+    vec4 cg = v3_guides[cov_off + hi];
+    float base_axx = 0.55 * cg.x, base_axy = 0.55 * cg.y, base_ayy = 0.55 * cg.z, g_gd = cg.w;
+
+    float yh_b = clamp((float(Y) + 0.5) * 0.5 - 0.5, 0.0, float(max(0, pc.Hh - 1)));
+    float xh_b = clamp((float(X) + 0.5) * 0.5 - 0.5, 0.0, float(max(0, pc.Wh - 1)));
+    int hr0 = min(int(floor(yh_b)), max(0, pc.Hh - 2)), hr1 = min(hr0 + 1, max(0, pc.Hh - 1));
+    int hc0 = min(int(floor(xh_b)), max(0, pc.Wh - 2)), hc1 = min(hc0 + 1, max(0, pc.Wh - 1));
+    float hfy = yh_b - float(hr0), hfx = xh_b - float(hc0);
+    vec4 ab00 = v3_guides[anc_off + hr0 * pc.Wh + hc0];
+    vec4 ab01 = v3_guides[anc_off + hr0 * pc.Wh + hc1];
+    vec4 ab10 = v3_guides[anc_off + hr1 * pc.Wh + hc0];
+    vec4 ab11 = v3_guides[anc_off + hr1 * pc.Wh + hc1];
+    vec2 anc_interp = mix(mix(ab00.xy, ab01.xy, hfx), mix(ab10.xy, ab11.xy, hfx), hfy);
+    vec2 bt00 = unpackHalf2x16(floatBitsToUint(ab00.z)), bt01 = unpackHalf2x16(floatBitsToUint(ab01.z));
+    vec2 bt10 = unpackHalf2x16(floatBitsToUint(ab10.z)), bt11 = unpackHalf2x16(floatBitsToUint(ab11.z));
+    vec2 beta_interp = clamp(mix(mix(bt00, bt01, hfx), mix(bt10, bt11, hfx), hfy), 0.0, 1.0);
+    vec2 sp00 = unpackHalf2x16(floatBitsToUint(ab00.w)), sp01 = unpackHalf2x16(floatBitsToUint(ab01.w));
+    vec2 sp10 = unpackHalf2x16(floatBitsToUint(ab10.w)), sp11 = unpackHalf2x16(floatBitsToUint(ab11.w));
+    vec2 span_interp = mix(mix(sp00, sp01, hfx), mix(sp10, sp11, hfx), hfy);
+    float g_mean_here = g_gd;
+    if (beta_interp.x < 0.9999 || beta_interp.y < 0.9999) {
+        float kw[3] = float[3](0.25, 0.50, 0.25);
+        float gb4[4];
+        int hrs[4] = int[4](hr0, hr0, hr1, hr1);
+        int hcs[4] = int[4](hc0, hc1, hc0, hc1);
+        for (int q = 0; q < 4; ++q) {
+            int rm = max(0, hrs[q] - 1), rp = min(max(0, pc.Hh - 1), hrs[q] + 1);
+            int cm = max(0, hcs[q] - 1), cp = min(max(0, pc.Wh - 1), hcs[q] + 1);
+            int rs[3] = int[3](rm, hrs[q], rp);
+            int cs[3] = int[3](cm, hcs[q], cp);
+            float acc = 0.0;
+            for (int dy = 0; dy < 3; ++dy) {
+                int ro = cov_off + rs[dy] * max(1, pc.Wh);
+                acc += kw[dy] * (kw[0] * v3_guides[ro + cs[0]].w + kw[1] * v3_guides[ro + cs[1]].w + kw[2] * v3_guides[ro + cs[2]].w);
+            }
+            gb4[q] = acc;
+        }
+        g_mean_here = mix(mix(gb4[0], gb4[1], hfx), mix(gb4[2], gb4[3], hfx), hfy);
+    }
+
+    int Wo = pc.W1 * pc.out_scale;
+    float g_here = green_in[(Y * pc.out_scale) * Wo + (X * pc.out_scale)];
+    float out_s_f = float(pc.out_scale);
+
+    float opt_cy = 0.5 * float(pc.full_H1), opt_cx = 0.5 * float(pc.full_W1);
+    float inv_opt_r = 1.0 / max(1.0, max(opt_cy, opt_cx));
+    float ry = (float(Y) + float(pc.origin_y)) - opt_cy;
+    float rx = (float(X) + float(pc.origin_x)) - opt_cx;
+    float rn = (rx * inv_opt_r) * (rx * inv_opt_r) + (ry * inv_opt_r) * (ry * inv_opt_r);
+
+    const int rad_c = 3;
+    const float xt_scale = (pc.N >= 4) ? 0.85 : 0.58;
+    const float dlim_c = 9.5;
+    int n_1x = pc.H1 * pc.W1;
+    int n_half = pc.Hh * pc.Wh;
+
+    vec4 fp0_0 = v3_guides[4], fp1_0 = v3_guides[5];
+    float g_sat_lo = fp0_0.w, g_sat_ispan = fp1_0.x;
+    if (pc.is_aeb != 0) {
+        for (int fn = 1; fn < pc.N; ++fn) {
+            vec4 fp0_n = v3_guides[4 + 3 * fn + 0];
+            if (fp0_n.w > g_sat_lo) {
+                g_sat_lo = fp0_n.w;
+                g_sat_ispan = v3_guides[4 + 3 * fn + 1].x;
+            }
+        }
+    }
+
+    float pil_a_ch[2] = float[2](0.0, 0.0);
+    float pil_b_ch[2] = float[2](0.0, 0.0);
+    bool has_pil_ch[2] = bool[2](false, false);
+    for (int b = 0; b < 2; ++b) {
+        float anc_diff = (b != 0) ? anc_interp.y : anc_interp.x;
+        float chr_span = (b != 0) ? span_interp.y : span_interp.x;
+        float beta_c = (b != 0) ? beta_interp.y : beta_interp.x;
+        float g_off_c = (1.0 - beta_c) * g_mean_here;
+        float wb = (b != 0) ? wb_b : wb_r;
+        float anchor_raw = max(0.0, (beta_c * g_gd + g_off_c + anc_diff) / max(1e-4, wb));
+        float c_pos = max(0.0, max(anchor_raw, g_gd));
+        float s_scale = max(1e-7, max(g_mean_here, c_pos * wb));
+        float opp_b = clamp((chr_span - 0.04 * s_scale) / (0.30 * s_scale), 0.0, 1.0);
+        float tight_mul = (0.55 + 1.05 * opp_b) * (1.0 / 0.55);
+        float area_c_norm = tight_mul;
+        float v_ref = sig0_ref + gain_ref * c_pos;
+        float nlt_sq = (q_chroma_var > 0.0) ? eval_nlt_sq(q_nlt_s0, q_nlt_s1, q_nlt_s2, c_pos) : 0.0;
+        float thr_base_wb = (pc.is_aeb == 0 && pc.any_rob != 0)
+            ? (wb * (4.0 * sqrt(max(0.0, v_ref + q_chroma_var * nlt_sq)) + 0.03 * c_pos)) : 0.0;
+        float lca = (b != 0) ? (lca_bk1 + lca_bk2 * rn) : (lca_rk1 + lca_rk2 * rn);
+        float lca_dy = lca * ry, lca_dx = lca * rx;
+        uint target_ch = (b != 0) ? 2u : 0u;
+
+
+        float S0 = 0.0, Sx = 0.0, Sy = 0.0, Sxx = 0.0, Sxy = 0.0, Syy = 0.0, T0 = 0.0, Tx = 0.0, Ty = 0.0;
+        float s0_a = 0.0, t0_a = 0.0, s0_b = 0.0, t0_b = 0.0;
+        float dmin = 1e30, dmax = -1e30;
+
+        for (int n = 0; n < pc.N; ++n) {
+            vec4 fp0 = v3_guides[4 + 3 * n + 0];
+            vec4 fp1 = v3_guides[4 + 3 * n + 1];
+            vec4 fp2 = v3_guides[4 + 3 * n + 2];
+            float fw = fp0.x;
+            if (fw <= 0.0) continue;
+            int fold_n = ((n + 1) >> 1) & 1;
+            float rv_n = fp0.y, sh_n = fp0.z, sat_lo_n = fp0.w;
+            float sat_ispan_n = fp1.x;
+            bool use_rob = (fp1.y > 0.5);
+            bool unit_m = (pc.is_virtual_nd != 0) || (fp1.z > 0.5);
+            bool has_fl = (fp1.w > 0.5);
+
+            vec4 fm = (unit_m && !has_fl) ? vec4(0.0, 0.0, 1.0, 0.0) : sample_half(n * n_half, float(Y), float(X));
+            float mw = (unit_m ? 1.0 : fm.z) * fw;
+            if (mw < 0.01) continue;
+
+            float ois_y = (b != 0) ? fp2.z : fp2.x;
+            float ois_x = (b != 0) ? fp2.w : fp2.y;
+            float dy = (has_fl ? (2.0 * fm.x) : 0.0) + lca_dy + ois_y;
+            float dx = (has_fl ? (2.0 * fm.y) : 0.0) + lca_dx + ois_x;
+            precise float yt = (float(Y + pc.origin_y) + dy) - float(pc.origin_y);
+            precise float xt = (float(X + pc.origin_x) + dx) - float(pc.origin_x);
+            if (yt < -0.5 || yt > float(pc.H1) - 0.5 || xt < -0.5 || xt > float(pc.W1) - 0.5) continue;
+
+            float inv_var_rel = 1.0;
+            float thr_wb = thr_base_wb;
+            if (pc.is_aeb != 0 && pc.is_virtual_nd == 0) {
+                float v_n = rv_n + sh_n * c_pos;
+                if (v_ref > 1e-12 && v_n > 1e-12) inv_var_rel = clamp(v_ref / v_n, 0.02, 32.0);
+                if (use_rob) thr_wb = wb * (4.0 * sqrt(max(0.0, v_n + q_chroma_var * nlt_sq)) + 0.03 * c_pos);
+            }
+            if (use_rob && chr_span > 0.0 && mw >= 0.72 * fw) {
+                thr_wb += 1.35 * chr_span * clamp((mw / fw - 0.72) * (1.0 / 0.20), 0.0, 1.0);
+            }
+
+            int r_lo = max(0, int(floor(yt)) - (rad_c - 1));
+            int r_hi = min(pc.H1 - 1, int(floor(yt)) + rad_c);
+            int c_lo = max(0, int(floor(xt)) - (rad_c - 1));
+            int c_hi = min(pc.W1 - 1, int(floor(xt)) + rad_c);
+            int fbase = n * n_1x;
+
+            for (int rr = r_lo; rr <= r_hi; ++rr) {
+                float yy = float(rr) - yt;
+                precise float gy_src = ((float(rr + pc.origin_y) - dy) - float(pc.origin_y)) * out_s_f;
+                for (int cc = c_lo; cc <= c_hi; ++cc) {
+                    if (cfa_at(rr, cc) != target_ch) continue;
+                    float xx = float(cc) - xt;
+                    float d_base = xt_scale * (base_axx * xx * xx + 2.0 * base_axy * xx * yy + base_ayy * yy * yy);
+                    if (d_base > dlim_c) continue;
+                    float raw_v = frames_all[fbase + rr * pc.W1 + cc];
+                    float st_raw = (raw_v > sat_lo_n) ? sat_taper(raw_v, sat_lo_n, sat_ispan_n) : 1.0;
+                    float v = raw_v * wb;
+                    precise float gx_src = ((float(cc + pc.origin_x) - dx) - float(pc.origin_x)) * out_s_f;
+                    float g_ref = bilerp_g(gy_src, gx_src);
+                    float st_g = (g_ref > g_sat_lo) ? sat_taper(g_ref, g_sat_lo, g_sat_ispan) : 1.0;
+                    float dv = v - (beta_c * g_ref + g_off_c);
+                    float rob = 1.0;
+                    if (use_rob && (g_gd < 0.82 * sat0 && raw_v < 0.82 * sat0)) {
+                        float ad = abs(dv - anc_diff);
+                        if (ad > thr_wb) { float q = thr_wb / ad; rob = q * q * q; }
+                    }
+                    float w_kern = fast_exp_neg(0.5 * d_base * tight_mul) + 0.035 * fast_exp_neg(0.5 * d_base);
+                    float w = mw * inv_var_rel * (st_raw * st_g) * rob * w_kern;
+                    if (w <= 1e-12) continue;
+                    S0 += w; Sx += w * xx; Sy += w * yy;
+                    Sxx += w * xx * xx; Sxy += w * xx * yy; Syy += w * yy * yy;
+                    T0 += w * dv; Tx += w * xx * dv; Ty += w * yy * dv;
+                    if (fold_n == 0) { s0_a += w; t0_a += w * dv; }
+                    else             { s0_b += w; t0_b += w * dv; }
+                    dmin = min(dmin, dv);
+                    dmax = max(dmax, dv);
+                }
+            }
+        }
+
+        float diff = anc_diff;
+        if (S0 > 1e-8) {
+            float inv_s0 = 1.0 / S0;
+            float nw_diff = T0 * inv_s0;
+            float mx = Sx * inv_s0, my = Sy * inv_s0;
+            float F00 = max(0.0, Sxx - Sx * mx);
+            float F01 = Sxy - Sx * my;
+            float F11 = max(0.0, Syy - Sy * my);
+            float tr_f = (F00 + F11) * inv_s0;
+            float df_f = (F00 - F11) * inv_s0;
+            float s01 = (2.0 * F01) * inv_s0;
+            float disc = sqrt(max(0.0, df_f * df_f + s01 * s01));
+            float lam_min = max(0.0, 0.5 * (tr_f - disc));
+            float phi_c = clamp((lam_min * area_c_norm) / 0.14, 0.0, 1.0) * clamp((S0 * area_c_norm) / 1.5, 0.0, 1.0);
+            float reg = (0.02 * S0) / area_c_norm;
+            float F00_r = F00 + reg, F11_r = F11 + reg;
+            float det_r = max(1e-12, F00_r * F11_r - F01 * F01);
+            float bx = (F11_r * (Tx - mx * T0) - F01 * (Ty - my * T0)) / det_r;
+            float by = (F00_r * (Ty - my * T0) - F01 * (Tx - mx * T0)) / det_r;
+            float q_lev = max(0.0, S0 * (F11_r * mx * mx - 2.0 * F01 * mx * my + F00_r * my * my) / det_r);
+            float lev_cap = (q_lev > 0.35) ? sqrt(0.35 / q_lev) : 1.0;
+            float alpha_ll = phi_c * lev_cap;
+            float d_ll = clamp(nw_diff - alpha_ll * (bx * mx + by * my), dmin, dmax);
+            float cov_w = clamp(S0 / 0.35, 0.0, 1.0);
+            diff = cov_w * d_ll + (1.0 - cov_w) * anc_diff;
+        }
+        float hl_mul = 1.0;
+        if (hl_lim < 100.0 && g_here > 0.82 * sat0 && diff > 0.0) {
+            float tg = clamp((g_here - 0.82 * sat0) / max(1e-5, 0.16 * sat0), 0.0, 1.0);
+            hl_mul *= 1.0 - tg * tg * (3.0 - 2.0 * tg);
+        }
+        float peak = max(g_here, anchor_raw);
+        if (peak > hl_lim) {
+            float t = clamp((peak - hl_lim) / 0.14, 0.0, 1.0);
+            hl_mul *= (1.0 - t) * (1.0 - t);
+        }
+        diff *= hl_mul;
+        if (pc.emit_fold_pilots != 0 && S0 > 1e-6 && s0_a > 0.05 * S0 && s0_b > 0.05 * S0) {
+            pil_a_ch[b] = clamp(t0_a / s0_a, dmin, dmax) * hl_mul;
+            pil_b_ch[b] = clamp(t0_b / s0_b, dmin, dmax) * hl_mul;
+            has_pil_ch[b] = true;
+        }
+        if (b == 0) dR_u32[Y * pc.W1 + X] = floatBitsToUint(diff);
+        else        dB_u32[Y * pc.W1 + X] = floatBitsToUint(diff);
+    }
+    if (pc.emit_fold_pilots != 0) {
+        int out_i = n_1x + Y * pc.W1 + X;
+        if (has_pil_ch[0] && has_pil_ch[1]) {
+            dR_u32[out_i] = packHalf2x16(vec2(pil_a_ch[0], pil_a_ch[1]));
+            dB_u32[out_i] = packHalf2x16(vec2(pil_b_ch[0], pil_b_ch[1]));
+        } else {
+            dR_u32[out_i] = 0x7FFF7FFFu;
+            dB_u32[out_i] = 0x7FFF7FFFu;
+        }
+    }
+}
