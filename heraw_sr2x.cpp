@@ -21104,6 +21104,10 @@ static int run_cli_impl(int argc, char** argv) {
         PipelineConfig cluster_cfg = cfg;
         if (cluster_cfg.engine_mode == "fast-preview") {
             const bool cl_is_xtrans = !cl.empty() && cl[0].is_xtrans;
+            const bool fp_has_hi = !out_rgb_path.empty() || emit_rgb_in_dir;
+            const bool fp_has_1x = !cluster_cfg.out_rgb_1x_path.empty() || emit_rgb_1x_in_dir;
+            const bool fp_only_1x = (!fp_has_hi && fp_has_1x);
+            const int fp_scale_mode = fp_only_1x ? 1 : cluster_cfg.rgb_scale_mode;
             std::string fp_reject;
             if (cl.empty()) fp_reject = "empty burst";
             else if (cl_is_xtrans) fp_reject = "X-Trans 6x6 sensor (bayer1x is Bayer-only)";
@@ -21116,7 +21120,7 @@ static int run_cli_impl(int argc, char** argv) {
                      cluster_cfg.export_refocus || cluster_cfg.export_parallax_html || cluster_cfg.optics_only) fp_reject = "suite/dataset export requires standard/hq pipeline";
             else if (cluster_cfg.motion_mode != "standard") fp_reject = "non-standard --motion-mode";
             else if (cluster_cfg.preset == PipelinePreset::ASTRO) fp_reject = "--preset astro";
-            else if (cluster_cfg.rgb_scale_mode == 3 || !cluster_cfg.out_rgb_1x_path.empty() || emit_rgb_1x_in_dir) fp_reject = "dual 1x+2x RGB output";
+            else if (cluster_cfg.rgb_scale_mode == 3 || (fp_has_hi && fp_has_1x)) fp_reject = "dual 1x+2x RGB output";
             else {
                 for (const auto& p : paths) {
                     if (!heraw_fast_preview::is_bayer1x_supported_path(p)) {
@@ -21142,8 +21146,8 @@ static int run_cli_impl(int argc, char** argv) {
 
             bool fp_done = false;
             if (fp_reject.empty()) {
-                std::string fast_out_rgb = out_rgb_path;
-                if (fast_out_rgb.empty() && !out_dir_path.empty()) {
+                std::string fast_out_rgb = fp_only_1x ? cluster_cfg.out_rgb_1x_path : out_rgb_path;
+                if (fast_out_rgb.empty() && !out_dir_path.empty() && (fp_has_hi || fp_has_1x)) {
                     std::string stem = (ci < pick_cluster_stems.size() && !pick_cluster_stems[ci].empty())
                         ? pick_cluster_stems[ci] : heraw_plan::stem_of(paths[0]);
                     if (ci >= pick_cluster_stems.size() && clusters.size() > 1) {
@@ -21155,17 +21159,23 @@ static int run_cli_impl(int argc, char** argv) {
                     std::string base = out_dir_path;
                     if (!base.empty() && base.back() != '/' && base.back() != '\\') base.push_back(sep);
                     const char* ext = rgb_format_ext(cluster_cfg.rgb_format);
-                    fast_out_rgb = base + stem + (cluster_cfg.rgb_scale_mode == 15 ? "_1p5x" : (cluster_cfg.rgb_scale_mode == 1 ? "_1x" : "")) + ext;
+                    fast_out_rgb = base + stem + (fp_scale_mode == 15 ? "_1p5x" : (fp_scale_mode == 1 ? "_1x" : "")) + ext;
                 } else if (clusters.size() > 1 && !fast_out_rgb.empty()) {
                     fast_out_rgb = add_group_suffix(fast_out_rgb, global_groups_done + 1, (int)clusters.size());
                 }
+                const heraw_io::RgbFormat eff_fmt = fast_out_rgb.empty()
+                    ? cluster_cfg.rgb_format
+                    : (cluster_cfg.explicit_rgb_fmt
+                        ? cluster_cfg.rgb_format
+                        : infer_rgb_format_from_path(fast_out_rgb, cluster_cfg.rgb_format));
                 if (fast_out_rgb.empty()) {
                     fp_reject = "no RGB output path";
+                } else if (eff_fmt == heraw_io::RgbFormat::EXR ||
+                           eff_fmt == heraw_io::RgbFormat::JXS_VIS ||
+                           eff_fmt == heraw_io::RgbFormat::JXS_LOSSLESS) {
+                    fp_reject = "EXR/JXS output requires standard/hq pipeline";
                 } else {
                     ensure_parent_dir_utf8(fast_out_rgb);
-                    const heraw_io::RgbFormat eff_fmt = cluster_cfg.explicit_rgb_fmt
-                        ? cluster_cfg.rgb_format
-                        : infer_rgb_format_from_path(fast_out_rgb, cluster_cfg.rgb_format);
                     const bool want_direct_linear_tiff = (cluster_cfg.preset == PipelinePreset::SCI) &&
                         (eff_fmt == heraw_io::RgbFormat::TIFF_RAW || eff_fmt == heraw_io::RgbFormat::TIFF_DEFLATE ||
                          eff_fmt == heraw_io::RgbFormat::TIFF_LZW || eff_fmt == heraw_io::RgbFormat::TIFF_HQ);
@@ -21173,13 +21183,14 @@ static int run_cli_impl(int argc, char** argv) {
                     bayer1x::Result bres;
                     std::string berr;
                     const bool fuse_ok = heraw_fast_preview::run_bayer1x_fuse(
-                        fuse_target, paths, cluster_cfg.rgb_scale_mode, std::max(1, cluster_cfg.n_threads), true, bres, berr);
+                        fuse_target, paths, fp_scale_mode, std::max(1, cluster_cfg.n_threads), true, bres, berr);
                     if (!fuse_ok) {
                         if (!want_direct_linear_tiff) remove_utf8(fuse_target);
                         fp_reject = berr.empty() ? "bayer1x rejected input" : berr;
                     } else if (want_direct_linear_tiff) {
                         fp_done = true;
-                        log_err("[Engine] requested=fast-preview resolved=fast-preview (direct linear TIFF, %dx%d, N=%d, %.3fs).\n",
+                        log_err("[Engine] requested=fast-preview resolved=fast-preview (direct linear TIFF %s, %dx%d, N=%d, %.3fs).\n",
+                            (fp_scale_mode == 15) ? "1.5x" : (fp_scale_mode == 1 ? "1x" : "2x"),
                             bres.width, bres.height, bres.frames, bres.wall_ms * 1e-3);
                     } else {
                         int rw = 0, rh = 0;
@@ -21324,8 +21335,8 @@ static int run_cli_impl(int argc, char** argv) {
                             lin_u16.clear(); lin_u16.shrink_to_fit();
                             heraw_io::ExifBundle rot_ex = src_ex;
                             rot_ex.orientation = 1;
-                            const uint32_t snum = (cluster_cfg.rgb_scale_mode == 15) ? 3u : (cluster_cfg.rgb_scale_mode == 1 ? 1u : 2u);
-                            const uint32_t sden = (cluster_cfg.rgb_scale_mode == 15) ? 2u : 1u;
+                            const uint32_t snum = (fp_scale_mode == 15) ? 3u : (fp_scale_mode == 1 ? 1u : 2u);
+                            const uint32_t sden = (fp_scale_mode == 15) ? 2u : 1u;
                             const heraw_io::ExifBundle rgb_ex = heraw_io::scaled_exif_for_pitch(rot_ex, snum, sden);
                             const std::string stamp = cluster_cfg.no_tool_exif ? std::string() : (std::string("nijinLBS v") + NIJIN_VERSION + " [fast-preview]");
                             const int nt_w = std::max(1, cluster_cfg.n_threads);
@@ -21386,7 +21397,7 @@ static int run_cli_impl(int argc, char** argv) {
                             }
                             fp_done = true;
                             log_err("[Engine] requested=fast-preview resolved=fast-preview (%s, %dx%d, N=%d, bayer1x=%.3fs, total=%.3fs).\n",
-                                (cluster_cfg.rgb_scale_mode == 15) ? "1.5x" : (cluster_cfg.rgb_scale_mode == 1 ? "1x" : "2x"),
+                                (fp_scale_mode == 15) ? "1.5x" : (fp_scale_mode == 1 ? "1x" : "2x"),
                                 out_W, out_H, bres.frames, bres.wall_ms * 1e-3, elapsed_s(t_u0));
                         }
                     }
@@ -21407,12 +21418,29 @@ static int run_cli_impl(int argc, char** argv) {
                         fsc.unique_exposures = bres.frames;
                         fsc.n_even = (bres.frames + 1) / 2;
                         fsc.n_odd = bres.frames / 2;
-                        fsc.out_scale = (cluster_cfg.rgb_scale_mode == 1) ? 1 : 2;
-                        fsc.out_scale_exact = (cluster_cfg.rgb_scale_mode == 15) ? 1.5 : (double)fsc.out_scale;
+                        fsc.out_scale = (fp_scale_mode == 1) ? 1 : 2;
+                        fsc.out_scale_exact = (fp_scale_mode == 15) ? 1.5 : (double)fsc.out_scale;
                         fsc.mp_canvas_nominal = 1e-6 * (double)bres.width * (double)bres.height;
                         fsc.mp_1x = fsc.mp_canvas_nominal / (fsc.out_scale_exact * fsc.out_scale_exact);
                         ensure_parent_dir_utf8(fp_mjson);
                         (void)heraw_eval::write_suitability_metrics_json(fp_mjson, fsc);
+                        if (cluster_cfg.progress_json) {
+                            const double fp_wall = elapsed_s(t_u0);
+                            const char* sc_lbl = (fp_scale_mode == 15) ? "1.5x" : (fp_scale_mode == 1 ? "1x" : "2x");
+                            const std::string rep_1x = (fp_scale_mode == 1) ? fast_out_rgb : std::string();
+                            log_err("{\"event\":\"stage\",\"stage\":6,\"total_stages\":6,\"percent\":100,\"elapsed_s\":%.3f,\"message\":\"[6/6] Fast Preview (%s) exported in %.2fs\"}\n",
+                                fp_wall, sc_lbl, fp_wall);
+                            log_err(
+                                "{\"event\":\"group_done\",\"group\":%d,\"total_groups\":%d,\"wall_s\":%.3f,"
+                                "\"eta\":0.00000,\"gain\":1.000,\"ev\":0.000,\"tiles\":1,\"peak_tile_pixels\":%zu,"
+                                "\"out_raw\":\"\",\"out_rgb\":\"%s\",\"out_rgb_1x\":\"%s\","
+                                "\"out_field\":\"\",\"suite_prefix\":\"%s\"}\n",
+                                global_groups_done + 1, (int)clusters.size(), fp_wall,
+                                (size_t)bres.width * (size_t)bres.height,
+                                json_escape(fast_out_rgb).c_str(), json_escape(rep_1x).c_str(),
+                                json_escape(heraw_fs::replace_ext_utf8(fast_out_rgb)).c_str());
+                            std::fflush(stderr);
+                        }
                         ++global_groups_done;
                         continue;
                     }
