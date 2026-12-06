@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -10,7 +11,9 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1828,6 +1831,122 @@ inline void fourier_upsample_1d(const double* x, int n, double* y2) {
     for (int i = 0; i < n2; ++i) y2[i] = fy[static_cast<size_t>(i)].real();
 }
 
+// Portable 4-row-unrolled float32 GEMM: C[M x N] = A[M x K] * B[K x N] (row-major, zero deps)
+inline void sgemm_4row_f32(const float* A, const float* B, float* C, int M, int N, int K) {
+    int i = 0;
+    for (; i + 3 < M; i += 4) {
+        float* c0 = C + static_cast<size_t>(i + 0) * static_cast<size_t>(N);
+        float* c1 = C + static_cast<size_t>(i + 1) * static_cast<size_t>(N);
+        float* c2 = C + static_cast<size_t>(i + 2) * static_cast<size_t>(N);
+        float* c3 = C + static_cast<size_t>(i + 3) * static_cast<size_t>(N);
+        std::fill_n(c0, N, 0.0f);
+        std::fill_n(c1, N, 0.0f);
+        std::fill_n(c2, N, 0.0f);
+        std::fill_n(c3, N, 0.0f);
+        const float* a0 = A + static_cast<size_t>(i + 0) * static_cast<size_t>(K);
+        const float* a1 = A + static_cast<size_t>(i + 1) * static_cast<size_t>(K);
+        const float* a2 = A + static_cast<size_t>(i + 2) * static_cast<size_t>(K);
+        const float* a3 = A + static_cast<size_t>(i + 3) * static_cast<size_t>(K);
+        for (int k = 0; k < K; ++k) {
+            const float v0 = a0[k], v1 = a1[k], v2 = a2[k], v3 = a3[k];
+            const float* bk = B + static_cast<size_t>(k) * static_cast<size_t>(N);
+            for (int j = 0; j < N; ++j) {
+                const float b = bk[j];
+                c0[j] += v0 * b;
+                c1[j] += v1 * b;
+                c2[j] += v2 * b;
+                c3[j] += v3 * b;
+            }
+        }
+    }
+    for (; i < M; ++i) {
+        float* c0 = C + static_cast<size_t>(i) * static_cast<size_t>(N);
+        std::fill_n(c0, N, 0.0f);
+        const float* a0 = A + static_cast<size_t>(i) * static_cast<size_t>(K);
+        for (int k = 0; k < K; ++k) {
+            const float v0 = a0[k];
+            const float* bk = B + static_cast<size_t>(k) * static_cast<size_t>(N);
+            for (int j = 0; j < N; ++j) c0[j] += v0 * bk[j];
+        }
+    }
+}
+
+struct DctFactorF32 {
+    int n = 0;
+    int m = 0;
+    int mp = 0;
+    std::vector<float> C;  // [n x mp]
+    std::vector<float> CT; // [mp x n]
+};
+
+inline const DctFactorF32& get_dct_factor_f32(int n) {
+    static std::mutex mu;
+    static std::map<int, DctFactorF32> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(n);
+    if (it != cache.end()) return it->second;
+    DctFactorF32 f;
+    f.n = n;
+    f.m = n / 2 + 1;
+    f.mp = (f.m + 7) & ~7;
+    f.C.assign(static_cast<size_t>(n) * static_cast<size_t>(f.mp), 0.0f);
+    f.CT.assign(static_cast<size_t>(f.mp) * static_cast<size_t>(n), 0.0f);
+    const double s0 = std::sqrt(1.0 / static_cast<double>(n));
+    const double sk = std::sqrt(2.0 / static_cast<double>(n));
+    for (int i = 0; i < n; ++i) {
+        const double ang_base = kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(n);
+        f.C[static_cast<size_t>(i) * static_cast<size_t>(f.mp) + 0u] = static_cast<float>(s0);
+        f.CT[static_cast<size_t>(i)] = static_cast<float>(s0);
+        for (int k = 1; k < f.m; ++k) {
+            const float v = static_cast<float>(sk * std::cos(ang_base * static_cast<double>(k)));
+            f.C[static_cast<size_t>(i) * static_cast<size_t>(f.mp) + static_cast<size_t>(k)] = v;
+            f.CT[static_cast<size_t>(k) * static_cast<size_t>(n) + static_cast<size_t>(i)] = v;
+        }
+    }
+    return cache.emplace(n, std::move(f)).first->second;
+}
+
+struct FourierUp2OddF32 {
+    int n1 = 0;
+    std::vector<float> U;  // [n1 x n1]: odd_row[k] = sum_j U[k, j] * in[j]
+    std::vector<float> UT; // [n1 x n1]: odd_col[k] = sum_j in[j] * UT[j, k]
+};
+
+inline const FourierUp2OddF32& get_fourier_up2_odd_f32(int n1, int pad) {
+    static std::mutex mu;
+    static std::map<std::pair<int, int>, FourierUp2OddF32> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    const auto key = std::make_pair(n1, pad);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    const int p = n1 + 2 * pad;
+    const int p2 = 2 * p;
+    std::vector<double> delta(static_cast<size_t>(p), 0.0);
+    std::vector<double> h0(static_cast<size_t>(p2), 0.0);
+    delta[0] = 1.0;
+    fourier_upsample_1d(delta.data(), p, h0.data());
+    FourierUp2OddF32 mat;
+    mat.n1 = n1;
+    mat.UT.assign(static_cast<size_t>(n1) * static_cast<size_t>(n1), 0.0f);
+    for (int j = 0; j < p; ++j) {
+        const int src_col = mirror_101(j - pad, n1);
+        float* row = mat.UT.data() + static_cast<size_t>(src_col) * static_cast<size_t>(n1);
+        for (int k = 0; k < n1; ++k) {
+            int idx = (2 * k + 1 + 2 * pad - 2 * j) % p2;
+            if (idx < 0) idx += p2;
+            row[k] += static_cast<float>(h0[static_cast<size_t>(idx)]);
+        }
+    }
+    mat.U.resize(mat.UT.size());
+    for (int r = 0; r < n1; ++r) {
+        for (int c = 0; c < n1; ++c) {
+            mat.U[static_cast<size_t>(r) * static_cast<size_t>(n1) + static_cast<size_t>(c)] =
+                mat.UT[static_cast<size_t>(c) * static_cast<size_t>(n1) + static_cast<size_t>(r)];
+        }
+    }
+    return cache.emplace(key, std::move(mat)).first->second;
+}
+
 } // namespace detail
 
 // Reflect-padded Fourier 2x upsampler U(a) on native point grid: U(a)[::2, ::2] == a (inverse.py:8-13)
@@ -1947,6 +2066,98 @@ inline std::vector<float> dct2_highpass_2x_3ch(const float* rgb2, int h2, int w2
     return low;
 }
 
+// Fast float32 factored DCT-II lowpass/highpass & odd-only Fourier 2x upsampler for tiled image passband locking
+// (exact to <= 5.5e-7 vs double reference; double paths above stay bit-exact for paired_raw.v3 < 1e-8 leak gate).
+inline std::vector<float> upsample_2x_fourier_3ch_f32(const float* rgb1, int h1, int w1) {
+    if (!rgb1 || h1 < 2 || w1 < 2 || h1 > 384 || w1 > 384) {
+        return upsample_2x_fourier_3ch(rgb1, h1, w1);
+    }
+    const int h2 = 2 * h1, w2 = 2 * w1;
+    const int pad = std::min(12, std::max(1, std::min(h1, w1) - 1));
+    const auto& uh = detail::get_fourier_up2_odd_f32(h1, pad);
+    const auto& uw = detail::get_fourier_up2_odd_f32(w1, pad);
+    const size_t np1 = static_cast<size_t>(h1) * static_cast<size_t>(w1);
+    const size_t np2 = static_cast<size_t>(h2) * static_cast<size_t>(w2);
+    thread_local std::vector<float> p_in, p_odd_x, mid_even, mid_odd;
+    p_in.resize(3u * np1);
+    p_odd_x.resize(3u * np1);
+    mid_even.resize(static_cast<size_t>(h1) * static_cast<size_t>(w2));
+    mid_odd.resize(static_cast<size_t>(h1) * static_cast<size_t>(w2));
+    for (size_t i = 0; i < np1; ++i) {
+        p_in[0u * np1 + i] = rgb1[i * 3u + 0u];
+        p_in[1u * np1 + i] = rgb1[i * 3u + 1u];
+        p_in[2u * np1 + i] = rgb1[i * 3u + 2u];
+    }
+    detail::sgemm_4row_f32(p_in.data(), uw.UT.data(), p_odd_x.data(), 3 * h1, w1, w1);
+    std::vector<float> out(np2 * 3u);
+    for (int c = 0; c < 3; ++c) {
+        const float* pe = p_in.data() + static_cast<size_t>(c) * np1;
+        const float* po = p_odd_x.data() + static_cast<size_t>(c) * np1;
+        for (int y = 0; y < h1; ++y) {
+            float* m = mid_even.data() + static_cast<size_t>(y) * static_cast<size_t>(w2);
+            const float* re = pe + static_cast<size_t>(y) * static_cast<size_t>(w1);
+            const float* ro = po + static_cast<size_t>(y) * static_cast<size_t>(w1);
+            for (int x = 0; x < w1; ++x) {
+                m[2 * x] = re[x];
+                m[2 * x + 1] = ro[x];
+            }
+        }
+        detail::sgemm_4row_f32(uh.U.data(), mid_even.data(), mid_odd.data(), h1, w2, h1);
+        for (int y = 0; y < h1; ++y) {
+            const float* re = mid_even.data() + static_cast<size_t>(y) * static_cast<size_t>(w2);
+            const float* ro = mid_odd.data() + static_cast<size_t>(y) * static_cast<size_t>(w2);
+            float* de = out.data() + static_cast<size_t>(2 * y) * static_cast<size_t>(w2) * 3u;
+            float* do_ = out.data() + static_cast<size_t>(2 * y + 1) * static_cast<size_t>(w2) * 3u;
+            for (int x = 0; x < w2; ++x) {
+                de[static_cast<size_t>(x) * 3u + static_cast<size_t>(c)] = re[x];
+                do_[static_cast<size_t>(x) * 3u + static_cast<size_t>(c)] = ro[x];
+            }
+        }
+    }
+    return out;
+}
+
+inline std::vector<float> dct2_lowpass_2x_3ch_f32(const float* rgb2, int h2, int w2) {
+    if (!rgb2 || h2 < 2 || w2 < 2 || h2 > 768 || w2 > 768) {
+        return dct2_lowpass_2x_3ch(rgb2, h2, w2);
+    }
+    const size_t np = static_cast<size_t>(h2) * static_cast<size_t>(w2);
+    const auto& fh = detail::get_dct_factor_f32(h2);
+    const auto& fw = detail::get_dct_factor_f32(w2);
+    const int mh = fh.mp, mw = fw.mp;
+    std::vector<float> out(np * 3u);
+    thread_local std::vector<float> p_in, t1, z, t2, p_out;
+    p_in.resize(3u * np);
+    t1.resize(static_cast<size_t>(3 * h2) * static_cast<size_t>(mw));
+    z.resize(static_cast<size_t>(mh) * static_cast<size_t>(mw));
+    t2.resize(static_cast<size_t>(mh) * static_cast<size_t>(w2));
+    p_out.resize(3u * np);
+    for (size_t i = 0; i < np; ++i) {
+        p_in[0u * np + i] = rgb2[i * 3u + 0u];
+        p_in[1u * np + i] = rgb2[i * 3u + 1u];
+        p_in[2u * np + i] = rgb2[i * 3u + 2u];
+    }
+    detail::sgemm_4row_f32(p_in.data(), fw.C.data(), t1.data(), 3 * h2, mw, w2);
+    for (int c = 0; c < 3; ++c) {
+        const float* t1c = t1.data() + static_cast<size_t>(c) * static_cast<size_t>(h2) * static_cast<size_t>(mw);
+        detail::sgemm_4row_f32(fh.CT.data(), t1c, z.data(), mh, mw, h2);
+        detail::sgemm_4row_f32(z.data(), fw.CT.data(), t2.data(), mh, w2, mw);
+        detail::sgemm_4row_f32(fh.C.data(), t2.data(), p_out.data() + static_cast<size_t>(c) * np, h2, w2, mh);
+    }
+    for (size_t i = 0; i < np; ++i) {
+        out[i * 3u + 0u] = p_out[0u * np + i];
+        out[i * 3u + 1u] = p_out[1u * np + i];
+        out[i * 3u + 2u] = p_out[2u * np + i];
+    }
+    return out;
+}
+
+inline std::vector<float> dct2_highpass_2x_3ch_f32(const float* rgb2, int h2, int w2) {
+    auto low = dct2_lowpass_2x_3ch_f32(rgb2, h2, w2);
+    for (size_t i = 0; i < low.size(); ++i) low[i] = rgb2[i] - low[i];
+    return low;
+}
+
 // Compute cross-fold gain g1 or alias-subtracted outer gain g2 on non-G2 test observations (anchored.py:24-46)
 inline std::vector<float> compute_cross_fold_gain(
     const std::array<std::vector<float>, 2>& fold_base_2x,   // [2][2*th * 2*tw * 3]
@@ -1954,7 +2165,8 @@ inline std::vector<float> compute_cross_fold_gain(
     const std::vector<ObsGroup>& test_obs,
     int th, int tw,
     const std::array<float, 3>& noise,
-    bool spectral
+    bool spectral,
+    bool fast_f32 = false
 ) {
     const size_t np1 = static_cast<size_t>(th) * static_cast<size_t>(tw);
     const size_t np2 = static_cast<size_t>(2 * th) * static_cast<size_t>(2 * tw);
@@ -1975,7 +2187,9 @@ inline std::vector<float> compute_cross_fold_gain(
                     sub1[i1 + 2] = fold_change_2x[static_cast<size_t>(f)][i2 + 2];
                 }
             }
-            alt_2x = upsample_2x_fourier_3ch(sub1.data(), th, tw);
+            alt_2x = fast_f32
+                ? upsample_2x_fourier_3ch_f32(sub1.data(), th, tw)
+                : upsample_2x_fourier_3ch(sub1.data(), th, tw);
         }
 
         std::array<std::vector<float>, 3> base_c, chg_c, alt_c;
@@ -2069,11 +2283,12 @@ inline std::vector<float> synthesize_passband_locked_2x(
     const float* g2_1x,   // g_2    [th * tw * 3]
     int th, int tw,
     std::vector<float>* out_superband_obs_weight = nullptr,
-    double* out_lowband_leak_rms = nullptr
+    double* out_lowband_leak_rms = nullptr,
+    bool fast_f32 = false
 ) {
     const int h2 = 2 * th, w2 = 2 * tw;
     const size_t np2 = static_cast<size_t>(h2) * static_cast<size_t>(w2);
-    auto hy = dct2_highpass_2x_3ch(cand_2x, h2, w2);
+    auto hy = fast_f32 ? dct2_highpass_2x_3ch_f32(cand_2x, h2, w2) : dct2_highpass_2x_3ch(cand_2x, h2, w2);
     std::vector<float> field(np2 * 3u);
     for (int y = 0; y < h2; ++y) {
         const float fy = static_cast<float>(y) * 0.5f;
@@ -2097,9 +2312,9 @@ inline std::vector<float> synthesize_passband_locked_2x(
             }
         }
     }
-    auto delta = dct2_highpass_2x_3ch(hy.data(), h2, w2);
+    auto delta = fast_f32 ? dct2_highpass_2x_3ch_f32(hy.data(), h2, w2) : dct2_highpass_2x_3ch(hy.data(), h2, w2);
     if (out_lowband_leak_rms) {
-        const auto leak = dct2_lowpass_2x_3ch(delta.data(), h2, w2);
+        const auto leak = fast_f32 ? dct2_lowpass_2x_3ch_f32(delta.data(), h2, w2) : dct2_lowpass_2x_3ch(delta.data(), h2, w2);
         double ss = 0.0;
         for (float v : leak) ss += static_cast<double>(v) * static_cast<double>(v);
         *out_lowband_leak_rms = std::sqrt(ss / static_cast<double>(std::max<size_t>(1u, leak.size())));
@@ -2455,7 +2670,9 @@ inline void passband_lock_stage4c_band_2x(
     double pg_sig0_sq, double pg_gain,
     const float* lca_coeffs = nullptr,
     const std::vector<float>* frame_ois_shifts = nullptr,
-    float opt_cy_1x = 0.0f, float opt_cx_1x = 0.0f, float inv_opt_r_1x = 0.0f
+    float opt_cy_1x = 0.0f, float opt_cx_1x = 0.0f, float inv_opt_r_1x = 0.0f,
+    int n_threads = 1,
+    int pre_s4c_y0_1x = 0
 ) {
     if (!pre_s4c_rgb2 || !post_s4c_rgb2 || sub_H1 < 32 || W1 < 32 || band_frames.size() < 5u) return;
     std::vector<int> comps;
@@ -2469,39 +2686,101 @@ inline void passband_lock_stage4c_band_2x(
     const int cy1 = (core_y1_1x > cy0) ? std::min(sub_H1, core_y1_1x) : sub_H1;
     if (cy1 - cy0 < 16) return;
 
-    // Process in non-overlapping 128x128 1x tiles (256x256 2x tiles) with 16-px halo where Stage 4c modified superband
+    // Process in non-overlapping 128x128 1x tiles (256x256 2x tiles) with 16-px halo where Stage 4c modified superband.
+    // Race-free 2-row ping-pong Jacobi schedule: all columns of tile-row `tr` run in parallel reading untouched
+    // `post_s4c_rgb2`, writing cores into `row_buf[tr & 1]`, and committing `row_buf[(tr - 1) & 1]` right after
+    // tile-row `tr` finishes (when row `tr + 1` can no longer read any halo from `tr - 1`).
     constexpr int kTile1x = 128;
     constexpr int kHalo1x = 16;
     const int W2 = W1 * 2;
     const float base_noise = static_cast<float>(std::sqrt(std::max(1e-10, pg_sig0_sq + 0.15 * pg_gain)));
     const std::array<float, 3> noise_arr{base_noise, base_noise, base_noise};
 
+    struct TileRowDesc { int ty0, th_core, wy0, wh; };
+    struct TileColDesc { int tx0, tw_core, wx0, ww; };
+    std::vector<TileRowDesc> ty_rows;
     for (int ty0 = cy0; ty0 < cy1; ty0 += kTile1x) {
         const int th_core = std::min(kTile1x, cy1 - ty0);
         if (th_core < 8) continue;
         const int wy0 = std::max(0, ty0 - kHalo1x);
+        if (wy0 < pre_s4c_y0_1x) continue;
         int wy1 = std::min(sub_H1, ty0 + th_core + kHalo1x);
         if ((wy1 - wy0) & 1) --wy1;
         const int wh = wy1 - wy0;
         if (wh < 16) continue;
+        ty_rows.push_back({ty0, th_core, wy0, wh});
+    }
+    std::vector<TileColDesc> tx_cols;
+    for (int tx0 = 0; tx0 < W1; tx0 += kTile1x) {
+        const int tw_core = std::min(kTile1x, W1 - tx0);
+        if (tw_core < 8) continue;
+        const int wx0 = std::max(0, tx0 - kHalo1x);
+        int wx1 = std::min(W1, tx0 + tw_core + kHalo1x);
+        if ((wx1 - wx0) & 1) --wx1;
+        const int ww = wx1 - wx0;
+        if (ww < 16) continue;
+        tx_cols.push_back({tx0, tw_core, wx0, ww});
+    }
+    if (ty_rows.empty() || tx_cols.empty()) return;
 
-        for (int tx0 = 0; tx0 < W1; tx0 += kTile1x) {
-            const int tw_core = std::min(kTile1x, W1 - tx0);
-            if (tw_core < 8) continue;
-            const int wx0 = std::max(0, tx0 - kHalo1x);
-            int wx1 = std::min(W1, tx0 + tw_core + kHalo1x);
-            if ((wx1 - wx0) & 1) --wx1;
-            const int ww = wx1 - wx0;
-            if (ww < 16) continue;
+    // Pre-populate cached DCT2 & Fourier-up2 float32 factor tables on main thread so parallel workers hit read-only caches
+    for (const auto& rd : ty_rows) {
+        if (2 * rd.wh <= 768) (void)detail::get_dct_factor_f32(2 * rd.wh);
+        for (const auto& cd : tx_cols) {
+            if (2 * cd.ww <= 768) (void)detail::get_dct_factor_f32(2 * cd.ww);
+            if (rd.wh >= 2 && cd.ww >= 2 && rd.wh <= 384 && cd.ww <= 384) {
+                const int pad = std::min(12, std::max(1, std::min(rd.wh, cd.ww) - 1));
+                (void)detail::get_fourier_up2_odd_f32(rd.wh, pad);
+                (void)detail::get_fourier_up2_odd_f32(cd.ww, pad);
+            }
+        }
+    }
 
-            // Check if Stage 4c made a non-trivial update in this tile
-            double max_d2 = 0.0;
+    int max_th_core = 0;
+    for (const auto& rd : ty_rows) max_th_core = std::max(max_th_core, rd.th_core);
+    const size_t row_buf_sz = static_cast<size_t>(2 * max_th_core) * static_cast<size_t>(W2) * 3u;
+    std::array<std::vector<float>, 2> row_buf;
+    row_buf[0].resize(row_buf_sz);
+    if (ty_rows.size() > 1u) row_buf[1].resize(row_buf_sz);
+    std::array<std::vector<uint8_t>, 2> row_written;
+    row_written[0].assign(tx_cols.size(), 0u);
+    row_written[1].assign(tx_cols.size(), 0u);
+
+    auto commit_tile_row = [&](size_t tr_idx) {
+        const size_t slot = tr_idx & 1u;
+        const auto& rd = ty_rows[tr_idx];
+        const int copy_h = 2 * rd.th_core;
+        for (size_t ci = 0; ci < tx_cols.size(); ++ci) {
+            if (!row_written[slot][ci]) continue;
+            const auto& cd = tx_cols[ci];
+            const int copy_w = 2 * cd.tw_core;
+            for (int r = 0; r < copy_h; ++r) {
+                std::copy_n(
+                    row_buf[slot].data() + (static_cast<size_t>(r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * cd.tx0)) * 3u,
+                    static_cast<size_t>(copy_w) * 3u,
+                    post_s4c_rgb2 + (static_cast<size_t>(2 * rd.ty0 + r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * cd.tx0)) * 3u);
+            }
+        }
+    };
+
+    const int eff_threads = std::max(1, std::min<int>(n_threads, static_cast<int>(tx_cols.size())));
+
+    for (size_t tr = 0; tr < ty_rows.size(); ++tr) {
+        const size_t slot = tr & 1u;
+        const auto& rd = ty_rows[tr];
+        std::fill(row_written[slot].begin(), row_written[slot].end(), static_cast<uint8_t>(0));
+
+        auto run_col = [&](size_t ci) {
+            const auto& cd = tx_cols[ci];
+            const int wh = rd.wh, ww = cd.ww;
             const int wh2 = 2 * wh, ww2 = 2 * ww;
+            double max_d2 = 0.0;
             std::vector<float> pre_t(static_cast<size_t>(wh2) * static_cast<size_t>(ww2) * 3u);
             std::vector<float> post_t(pre_t.size());
+            const int pre_row0 = 2 * (rd.wy0 - pre_s4c_y0_1x);
             for (int r = 0; r < wh2; ++r) {
-                const float* p0 = pre_s4c_rgb2 + (static_cast<size_t>(2 * wy0 + r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * wx0)) * 3u;
-                const float* p1 = post_s4c_rgb2 + (static_cast<size_t>(2 * wy0 + r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * wx0)) * 3u;
+                const float* p0 = pre_s4c_rgb2 + (static_cast<size_t>(pre_row0 + r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * cd.wx0)) * 3u;
+                const float* p1 = post_s4c_rgb2 + (static_cast<size_t>(2 * rd.wy0 + r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * cd.wx0)) * 3u;
                 float* d0 = pre_t.data() + static_cast<size_t>(r) * static_cast<size_t>(ww2) * 3u;
                 float* d1 = post_t.data() + static_cast<size_t>(r) * static_cast<size_t>(ww2) * 3u;
                 for (int k = 0; k < ww2 * 3; ++k) {
@@ -2511,9 +2790,9 @@ inline void passband_lock_stage4c_band_2x(
                     max_d2 = std::max(max_d2, df * df);
                 }
             }
-            if (max_d2 < 1e-12) continue;
+            if (max_d2 < 1e-12) return;
 
-            const auto base_low = dct2_lowpass_2x_3ch(pre_t.data(), wh2, ww2);
+            const auto base_low = dct2_lowpass_2x_3ch_f32(pre_t.data(), wh2, ww2);
 
             std::vector<ObsGroup> obs;
             obs.reserve(comps.size() * 4u);
@@ -2525,15 +2804,15 @@ inline void passband_lock_stage4c_band_2x(
                     band_fy[static_cast<size_t>(n)].empty() ? nullptr : band_fy[static_cast<size_t>(n)].data(),
                     band_fx[static_cast<size_t>(n)].empty() ? nullptr : band_fx[static_cast<size_t>(n)].data(),
                     band_mw[static_cast<size_t>(n)].empty() ? nullptr : band_mw[static_cast<size_t>(n)].data(),
-                    false, wy0, wx0, wh, ww, static_cast<int>(k & 1u), n, sat_n, obs,
+                    false, rd.wy0, cd.wx0, wh, ww, static_cast<int>(k & 1u), n, sat_n, obs,
                     lca_coeffs, frame_ois_shifts, opt_cy_1x, opt_cx_1x, inv_opt_r_1x);
             }
             const size_t np2_w = static_cast<size_t>(wh2) * static_cast<size_t>(ww2);
             std::array<std::vector<float>, 2> f_base{base_low, base_low};
             std::array<std::vector<float>, 2> f_chg;
+            std::vector<float> num_c(np2_w), den_c(np2_w), base_c(np2_w), t_num(np2_w), t_den(np2_w);
             for (int f = 0; f < 2; ++f) {
                 std::vector<float> fold_est = base_low;
-                std::vector<float> num_c(np2_w), den_c(np2_w), base_c(np2_w);
                 for (int c = 0; c < 3; ++c) {
                     std::fill(num_c.begin(), num_c.end(), 0.0f);
                     std::fill(den_c.begin(), den_c.end(), 0.0f);
@@ -2541,7 +2820,7 @@ inline void passband_lock_stage4c_band_2x(
                     for (const auto& g : obs) {
                         if (g.fold != f || g.col != c || g.z.empty()) continue;
                         const auto op2 = detail::build_operator(g.x.data(), g.y.data(), nullptr, nullptr, g.z.size(), wh, ww, 2, false);
-                        std::vector<float> pred(g.z.size()), wdz(g.z.size()), t_num(np2_w), t_den(np2_w);
+                        std::vector<float> pred(g.z.size()), wdz(g.z.size());
                         detail::op_forward(op2, base_c.data(), pred.data());
                         for (size_t m = 0; m < g.z.size(); ++m) wdz[m] = g.w[m] * (g.z[m] - pred[m]);
                         detail::op_adjoint(op2, wdz.data(), t_num.data());
@@ -2552,23 +2831,47 @@ inline void passband_lock_stage4c_band_2x(
                         fold_est[i * 3u + static_cast<size_t>(c)] += num_c[i] / std::max(0.25f, den_c[i]);
                     }
                 }
-                f_chg[static_cast<size_t>(f)] = dct2_highpass_2x_3ch(fold_est.data(), wh2, ww2);
+                f_chg[static_cast<size_t>(f)] = dct2_highpass_2x_3ch_f32(fold_est.data(), wh2, ww2);
             }
-            const auto g2 = compute_cross_fold_gain(f_base, f_chg, obs, wh, ww, noise_arr, true);
-            const auto locked = synthesize_passband_locked_2x(base_low.data(), post_t.data(), g2.data(), wh, ww);
+            const auto g2 = compute_cross_fold_gain(f_base, f_chg, obs, wh, ww, noise_arr, true, true);
+            const auto locked = synthesize_passband_locked_2x(base_low.data(), post_t.data(), g2.data(), wh, ww, nullptr, nullptr, true);
 
-            const int copy_y0 = 2 * (ty0 - wy0);
-            const int copy_x0 = 2 * (tx0 - wx0);
-            const int copy_h = 2 * th_core;
-            const int copy_w = 2 * tw_core;
+            const int copy_y0 = 2 * (rd.ty0 - rd.wy0);
+            const int copy_x0 = 2 * (cd.tx0 - cd.wx0);
+            const int copy_h = 2 * rd.th_core;
+            const int copy_w = 2 * cd.tw_core;
             for (int r = 0; r < copy_h; ++r) {
                 std::copy_n(
                     locked.data() + (static_cast<size_t>(copy_y0 + r) * static_cast<size_t>(ww2) + static_cast<size_t>(copy_x0)) * 3u,
                     static_cast<size_t>(copy_w) * 3u,
-                    post_s4c_rgb2 + (static_cast<size_t>(2 * ty0 + r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * tx0)) * 3u);
+                    row_buf[slot].data() + (static_cast<size_t>(r) * static_cast<size_t>(W2) + static_cast<size_t>(2 * cd.tx0)) * 3u);
             }
+            row_written[slot][ci] = 1u;
+        };
+
+        if (eff_threads <= 1) {
+            for (size_t ci = 0; ci < tx_cols.size(); ++ci) run_col(ci);
+        } else {
+            std::atomic<size_t> next_col{0};
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(eff_threads));
+            for (int tid = 0; tid < eff_threads; ++tid) {
+                pool.emplace_back([&]() {
+                    while (true) {
+                        const size_t ci = next_col.fetch_add(1u, std::memory_order_relaxed);
+                        if (ci >= tx_cols.size()) break;
+                        run_col(ci);
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
+        }
+
+        if (tr >= 1u) {
+            commit_tile_row(tr - 1u);
         }
     }
+    commit_tile_row(ty_rows.size() - 1u);
 }
 
 } // namespace heraw_motion_surface

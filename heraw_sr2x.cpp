@@ -14087,16 +14087,22 @@ static int execute_sr_group(
                 if (cfa_spec.is_bayer() && need_2x && N >= 4) {
                     const bool lock_s4c_pb = (N >= 5 && !is_astro && !bracket_exposures && !cfg.relay_raw &&
                                               sub_H1 >= 32 && W1 >= 32);
+                    const int pre_cy0_1x = std::clamp(core_y0_1x, 0, sub_H1);
+                    const int pre_cy1_1x = (core_y1_1x > pre_cy0_1x) ? std::min(sub_H1, core_y1_1x) : sub_H1;
+                    const int pre_y0_1x = std::max(0, pre_cy0_1x - 16);
+                    const int pre_y1_1x = std::min(sub_H1, pre_cy1_1x + 16);
                     std::vector<float> pre_s4c;
-                    if (lock_s4c_pb) {
-                        pre_s4c.assign(band_rgb, band_rgb + (size_t)band_aH * (size_t)(W1 * 2) * 3u);
+                    if (lock_s4c_pb && pre_y1_1x > pre_y0_1x) {
+                        pre_s4c.assign(
+                            band_rgb + (size_t)(2 * pre_y0_1x) * (size_t)(W1 * 2) * 3u,
+                            band_rgb + (size_t)(2 * pre_y1_1x) * (size_t)(W1 * 2) * 3u);
                     }
                     heraw_s4c::reconstruct_sublattice_and_nyquist_subspace(
                         band_rgb, sub_H1, W1, core_y0_1x, core_y1_1x,
                         cfa6x6, {cam_wb[0], cam_wb[1], cam_wb[2]}, bracket_exposures,
                         band_frames, band_fy, band_fx, band_mw, censor_specs, s4c_opt,
                         core_execution.parallel);
-                    if (lock_s4c_pb) {
+                    if (lock_s4c_pb && !pre_s4c.empty()) {
                         uint8_t band_cfa[6][6]{};
                         for (int r6 = 0; r6 < 6; ++r6)
                             for (int c6 = 0; c6 < 6; ++c6) band_cfa[r6][c6] = cfa6x6[(sy0 + r6) % 6][c6];
@@ -14107,7 +14113,8 @@ static int execute_sr_group(
                             pg_sig0_sq, pg_gain, lca_coeffs, &frame_ois_shifts,
                             geom_contract.local_opt_cy_1x(H1, sy0),
                             geom_contract.local_opt_cx_1x(W1),
-                            geom_contract.inv_opt_radius_1x(H1, W1));
+                            geom_contract.inv_opt_radius_1x(H1, W1),
+                            n_threads, pre_y0_1x);
                     }
                 }
             }
