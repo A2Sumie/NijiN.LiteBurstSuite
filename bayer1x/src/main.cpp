@@ -8,16 +8,16 @@
 int main(int argc, char **argv) {
 #ifdef BAYER1X_WITH_NEF
     const char *help =
-        "Usage: bayer-z8-direct [--nef] [-j 1..64] -o out.tif first.NEF [next.NEF ...]\n"
-        "Fuse same-exposure Nikon HE/HE* NEFs or uncompressed Bayer DNGs at 1x. First frame is the anchor.\n"
+        "Usage: bayer-z8-direct [--nef] [--scale 1x|1.5x|2x] [-j 1..64] -o out.tif first.NEF [next.NEF ...]\n"
+        "Fuse same-exposure Nikon HE/HE* NEFs or uncompressed Bayer DNGs at 1x, 1.5x, or 2x. First frame is the anchor.\n"
         "Output: uint16 camera-linear RGB TIFF on the anchor ActiveArea in sensor storage order.\n"
-        "Default: 1 CPU thread. Diagnostics (stage times, donor weights, RSS) on stderr in JSONL.\n";
+        "Default: --scale 1x, 1 CPU thread. Diagnostics (stage times, donor weights, RSS) on stderr in JSONL.\n";
 #else
     const char *help =
-        "Usage: bayer1x [-j 1..64] -o out.tif anchor.dng [frame1.dng ...]\n"
-        "Fuse same-exposure uncompressed Bayer DNGs at 1x. First frame is the anchor.\n"
+        "Usage: bayer1x [--scale 1x|1.5x|2x] [-j 1..64] -o out.tif anchor.dng [frame1.dng ...]\n"
+        "Fuse same-exposure uncompressed Bayer DNGs at 1x, 1.5x, or 2x. First frame is the anchor.\n"
         "Output: uint16 camera-linear RGB TIFF on the anchor ActiveArea in sensor storage order.\n"
-        "Default: 1 CPU thread. Diagnostics (stage times, donor weights, RSS) on stderr in JSONL.\n";
+        "Default: --scale 1x, 1 CPU thread. Diagnostics (stage times, donor weights, RSS) on stderr in JSONL.\n";
 #endif
     std::vector<std::string> paths;
     std::string dst;
@@ -34,6 +34,15 @@ int main(int argc, char **argv) {
             if (!positional && s == "-o") {
                 edge::require(dst.empty() && i + 1 < argc, "-o needs one output");
                 dst = argv[++i];
+                continue;
+            }
+            if (!positional && s == "--scale") {
+                edge::require(i + 1 < argc, "--scale needs 1x, 1.5x, or 2x");
+                const std::string v = argv[++i];
+                if (v == "1x" || v == "1" || v == "1.0" || v == "1.0x") opts.scale = bayer1x::Scale::X1;
+                else if (v == "1.5x" || v == "1.5") opts.scale = bayer1x::Scale::X1_5;
+                else if (v == "2x" || v == "2" || v == "2.0" || v == "2.0x") opts.scale = bayer1x::Scale::X2;
+                else edge::require(false, "--scale must be 1x, 1.5x, or 2x");
                 continue;
             }
             if (!positional && (s == "-j" || s == "--threads")) {

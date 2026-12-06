@@ -1,8 +1,13 @@
 #!/bin/sh
 # Low-RSS path: write active-area DNGs on the work disk, then fuse using the same row scheduler.
 set -eu
+scale=${Z8_SCALE:-1x}
+if [ "${1:-}" = "--scale" ] && [ "$#" -ge 2 ]; then
+    scale=$2
+    shift 2
+fi
 if [ "$#" -lt 3 ]; then
-    echo 'Usage: z8-stack-staged output.tif first.NEF next.NEF [...]' >&2
+    echo 'Usage: z8-stack-staged [--scale 1x|1.5x|2x] output.tif first.NEF next.NEF [...]' >&2
     exit 2
 fi
 out=$1
@@ -26,4 +31,4 @@ for raw do
     n=$((n+1))
 done
 threads=${Z8_THREADS:-2}
-"$bin/bayer1x-fast" -j "$threads" -o "$out" "$work"/f*.dng
+"$bin/bayer1x-fast" --scale "$scale" -j "$threads" -o "$out" "$work"/f*.dng

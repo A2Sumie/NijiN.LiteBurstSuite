@@ -54,7 +54,7 @@ INC_DIR := include
 SRC_DIR := src
 WVDC_DIR := src/wvdc
 
-LIB_SRCS := $(SRC_DIR)/pipeline.cpp $(SRC_DIR)/dng.cpp $(SRC_DIR)/fusion.cpp $(SRC_DIR)/rgb.cpp
+LIB_SRCS := $(SRC_DIR)/pipeline.cpp $(SRC_DIR)/dng.cpp $(SRC_DIR)/fusion.cpp $(SRC_DIR)/rgb.cpp $(SRC_DIR)/sr.cpp
 CORE_SRCS := $(SRC_DIR)/main.cpp $(LIB_SRCS)
 WVDC_SRCS := $(WVDC_DIR)/ticoraw_dec.cpp \
              $(WVDC_DIR)/nev_container.cpp \
@@ -64,7 +64,7 @@ WVDC_SRCS := $(WVDC_DIR)/ticoraw_dec.cpp \
              $(WVDC_DIR)/session_api.cpp \
              $(WVDC_DIR)/c_api.cpp
 
-CORE_HDRS := $(INC_DIR)/bayer1x.hpp $(SRC_DIR)/edge.hpp $(SRC_DIR)/kernels.hpp $(SRC_DIR)/neon.hpp $(SRC_DIR)/colour.hpp
+CORE_HDRS := $(INC_DIR)/bayer1x.hpp $(SRC_DIR)/edge.hpp $(SRC_DIR)/kernels.hpp $(SRC_DIR)/neon.hpp $(SRC_DIR)/colour.hpp $(SRC_DIR)/sr.hpp
 NEF_HDRS := $(SRC_DIR)/direct_metrics.hpp $(SRC_DIR)/indexed_packet.hpp $(SRC_DIR)/indexed_pull.hpp \
             $(WVDC_DIR)/packet_index.inc $(WVDC_DIR)/vertical_band.inc $(WVDC_DIR)/packet_impl.inc
 

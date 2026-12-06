@@ -157,4 +157,6 @@ public:
 void render(const Frame &, int first, int last, const Noise &, Writer &, Times &);
 void render_fused(Frame &, Accumulator *, int &finished_cells, int first, int last,
                   const Noise &, Writer &, Times &);
+// Demosaic rows [first, last) into contiguous float RGB [0..Q] (3 floats/pixel, length (last-first)*w*3).
+void demosaic_to_float(const Frame &, int first, int last, const Noise &, float *dst_rgb);
 }  // namespace edge

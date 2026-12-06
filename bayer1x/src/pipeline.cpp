@@ -1,6 +1,7 @@
 #include "bayer1x.hpp"
 #include "edge.hpp"
 #include "kernels.hpp"
+#include "sr.hpp"
 #ifdef BAYER1X_WITH_NEF
 #include "indexed_pull.hpp"
 #endif
@@ -361,6 +362,9 @@ Result fuse_burst(const std::string &output_tiff,
     std::vector<const char *> cpaths;
     cpaths.reserve(input_paths.size());
     for (const auto &s : input_paths) cpaths.push_back(s.c_str());
+    if (opts.scale != Scale::X1) {
+        return edge::run_sr_pipeline(output_tiff.c_str(), cpaths, opts.threads, opts.force_nef, opts.quiet, opts.scale);
+    }
     return edge::run_pipeline(output_tiff.c_str(), cpaths, opts.threads, opts.force_nef, opts.quiet);
 }
 }  // namespace bayer1x

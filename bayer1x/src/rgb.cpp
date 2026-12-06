@@ -197,7 +197,121 @@ void render(const Frame &f, int first, int last, const Noise &noise, Writer &out
     render_fused(const_cast<Frame &>(f), nullptr, dummy, first, last, noise, out, t);
 }
 
+void demosaic_to_float(const Frame &f, int first, int last, const Noise &noise, float *dst_rgb) {
+    const int w = f.m.w, h = f.m.h;
+    if (last <= first || w <= 0 || h <= 0) return;
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+    const exact_colour::FloorLut fl(noise);
+#endif
+    auto run_span = [&](int y0, int y1) {
+        std::array<std::vector<int>, 3> g;
+        for (auto &v : g) v.resize(w);
+        auto *gp = &g[0], *gc = &g[1], *gn = &g[2];
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+        green_row(f, noise, fl, mirror(y0 - 1, h), *gp);
+        green_row(f, noise, fl, y0, *gc);
+#else
+        green_row(f, noise, mirror(y0 - 1, h), *gp);
+        green_row(f, noise, y0, *gc);
+#endif
+        for (int y = y0; y < y1; ++y) {
+            const int up = mirror(y - 1, h), dn = mirror(y + 1, h);
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+            green_row(f, noise, fl, dn, *gn);
+#else
+            green_row(f, noise, dn, *gn);
+#endif
+            const auto *p = f.raw.data() + size_t(up) * w;
+            const auto *r = f.raw.data() + size_t(y) * w;
+            const auto *n = f.raw.data() + size_t(dn) * w;
+            float *out_row = dst_rgb + size_t(y - first) * size_t(w) * 3u;
+            for (int x = 0; x < w; ++x) {
+#if defined(__aarch64__) && defined(BAYER1X_USE_R4_COLOUR)
+                if (x >= 2 && !(x & 1) && x + 9 <= w) {
+                    const int non_g = (f.m.color[phase(x, y)] == 1);
+                    const int c = f.m.color[phase(x + non_g, y)];
+                    const int k = non_g, j = 1 - k;
+                    const int16x4x2_t rc = vld2_s16(r + x);
+                    const int16x4x2_t rp = vld2_s16(p + x);
+                    const int16x4x2_t rn = vld2_s16(n + x);
+                    const int32x4x2_t gcc = vld2q_s32(gc->data() + x);
+                    const int32x4x2_t gpp = vld2q_s32(gp->data() + x);
+                    const int32x4x2_t gnn = vld2q_s32(gn->data() + x);
+                    int32x4_t all[2][3];
+                    const int32x4_t g0 = gcc.val[k], gj = gcc.val[j];
+                    all[k][1] = g0;
+                    all[j][1] = gj;
+                    const int32x4_t lu = vmovl_s16((k == 0) ? vext_s16(vdup_n_s16(p[x - 1]), rp.val[1], 3) : rp.val[0]);
+                    const int32x4_t ru = vmovl_s16((k == 0) ? rp.val[1] : vext_s16(rp.val[0], vdup_n_s16(p[x + 8]), 1));
+                    const int32x4_t ld = vmovl_s16((k == 0) ? vext_s16(vdup_n_s16(n[x - 1]), rn.val[1], 3) : rn.val[0]);
+                    const int32x4_t rd = vmovl_s16((k == 0) ? rn.val[1] : vext_s16(rn.val[0], vdup_n_s16(n[x + 8]), 1));
+                    const int32x4_t glu = (k == 0) ? vextq_s32(vdupq_n_s32((*gp)[x - 1]), gpp.val[1], 3) : gpp.val[0];
+                    const int32x4_t gru = (k == 0) ? gpp.val[1] : vextq_s32(gpp.val[0], vdupq_n_s32((*gp)[x + 8]), 1);
+                    const int32x4_t gld = (k == 0) ? vextq_s32(vdupq_n_s32((*gn)[x - 1]), gnn.val[1], 3) : gnn.val[0];
+                    const int32x4_t grd = (k == 0) ? gnn.val[1] : vextq_s32(gnn.val[0], vdupq_n_s32((*gn)[x + 8]), 1);
+                    const int32x4_t aa = vaddq_s32(vsubq_s32(lu, glu), vsubq_s32(rd, grd));
+                    const int32x4_t bb = vaddq_s32(vsubq_s32(ru, gru), vsubq_s32(ld, gld));
+                    const int32x4_t flv = exact_colour::floor4(fl, 2 - c, g0);
+                    const int32x4_t ga = vaddq_s32(flv, vaddq_s32(vabdq_s32(lu, rd), vabdq_s32(glu, grd)));
+                    const int32x4_t gb = vaddq_s32(flv, vaddq_s32(vabdq_s32(ru, ld), vabdq_s32(gru, gld)));
+                    all[k][c] = vmovl_s16(rc.val[k]);
+                    all[k][2 - c] = vaddq_s32(g0, exact_colour::mix4(exact_colour::divzero<1>(aa), exact_colour::divzero<1>(bb), ga, gb));
+                    const int32x4_t rl = vmovl_s16((k == 0) ? rc.val[0] : vext_s16(vdup_n_s16(r[x - 1]), rc.val[1], 3));
+                    const int32x4_t rr = vmovl_s16((k == 0) ? vext_s16(rc.val[0], vdup_n_s16(r[x + 8]), 1) : rc.val[1]);
+                    const int32x4_t gl = (k == 0) ? gcc.val[0] : vextq_s32(vdupq_n_s32((*gc)[x - 1]), gcc.val[1], 3);
+                    const int32x4_t gr = (k == 0) ? vextq_s32(gcc.val[0], vdupq_n_s32((*gc)[x + 8]), 1) : gcc.val[1];
+                    const int32x4_t hor = vaddq_s32(vsubq_s32(rl, gl), vsubq_s32(rr, gr));
+                    const int32x4_t vert = vaddq_s32(vsubq_s32(vmovl_s16(rp.val[j]), gpp.val[j]),
+                                                     vsubq_s32(vmovl_s16(rn.val[j]), gnn.val[j]));
+                    all[j][c] = vaddq_s32(gj, exact_colour::divzero<1>(hor));
+                    all[j][2 - c] = vaddq_s32(gj, exact_colour::divzero<1>(vert));
+                    const int32x4_t zero = vdupq_n_s32(0), qmax = vdupq_n_s32(Q);
+                    float32x4x3_t lo3, hi3;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float32x4_t f0 = vcvtq_f32_s32(vmaxq_s32(zero, vminq_s32(all[0][ch], qmax)));
+                        const float32x4_t f1 = vcvtq_f32_s32(vmaxq_s32(zero, vminq_s32(all[1][ch], qmax)));
+                        lo3.val[ch] = vzip1q_f32(f0, f1);
+                        hi3.val[ch] = vzip2q_f32(f0, f1);
+                    }
+                    vst3q_f32(out_row + size_t(x) * 3u, lo3);
+                    vst3q_f32(out_row + size_t(x + 4) * 3u, hi3);
+                    x += 7;
+                    continue;
+                }
+#endif
+                int l = mirror(x - 1, w), d = mirror(x + 1, w), color = f.m.color[phase(x, y)], green = (*gc)[x];
+                int ch[3];
+                ch[1] = green;
+                if (color == 1) {
+                    const int hc = f.m.color[phase(x + 1, y)], vc = 2 - hc;
+                    ch[hc] = green + (r[l] - (*gc)[l] + r[d] - (*gc)[d]) / 2;
+                    ch[vc] = green + (p[x] - (*gp)[x] + n[x] - (*gn)[x]) / 2;
+                } else {
+                    ch[color] = r[x];
+                    const int floor = std::max(4, int(2 * noise.at(2 - color, green)));
+                    const int nw = p[l] - (*gp)[l], se = n[d] - (*gn)[d], ne = p[d] - (*gp)[d], sw = n[l] - (*gn)[l];
+                    ch[2 - color] = green + mix((nw + se) / 2, (ne + sw) / 2,
+                                                std::abs(p[l] - n[d]) + std::abs((*gp)[l] - (*gn)[d]) + floor,
+                                                std::abs(p[d] - n[l]) + std::abs((*gp)[d] - (*gn)[l]) + floor);
+                }
+                for (int cc = 0; cc < 3; ++cc) out_row[3 * x + cc] = float(std::clamp(ch[cc], 0, Q));
+            }
+            std::swap(gp, gc);
+            std::swap(gc, gn);
+        }
+    };
+    const int n_rows = last - first;
+    const int nw = std::min(edge_fast::jobs, std::max(1, n_rows / 4));
+    if (nw >= 2) {
+        edge_fast::pool().parallel_blocks(n_rows, nw, [&](int b, int e, int) { run_span(first + b, first + e); });
+    } else {
+        run_span(first, last);
+    }
+}
+
 Writer::Writer(const char *dst, const Meta &m, Times &timing) : path(dst), w(m.w), h(m.h), t(timing) {
+    require(w > 0 && h > 0 && uint64_t(w) * uint64_t(h) * 6u + 4096u < UINT32_MAX,
+            "output RGB TIFF exceeds classic 4 GiB TIFF limit");
     std::string name = path + ".XXXXXX";
     int fd = mkstemp(name.data());
     require(fd >= 0, "cannot create output " + path);

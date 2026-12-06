@@ -1,12 +1,17 @@
 #!/bin/sh
 # Default NEF entry: native row schedule, indexed compressed input.
 set -eu
+scale=${Z8_SCALE:-1x}
+if [ "${1:-}" = "--scale" ] && [ "$#" -ge 2 ]; then
+    scale=$2
+    shift 2
+fi
 if [ "$#" -lt 3 ]; then
-    echo 'Usage: z8-stack output.tif first.NEF next.NEF [...]' >&2
+    echo 'Usage: z8-stack [--scale 1x|1.5x|2x] output.tif first.NEF next.NEF [...]' >&2
     exit 2
 fi
 out=$1
 shift
 bin=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 threads=${Z8_THREADS:-2}
-exec "$bin/bayer-z8-direct" --nef -j "$threads" -o "$out" -- "$@"
+exec "$bin/bayer-z8-direct" --nef --scale "$scale" -j "$threads" -o "$out" -- "$@"
