@@ -101,6 +101,109 @@ inline uint64_t peek64z(const uint8_t* buf, size_t byte_len, size_t bit_pos) {
     return shift ? ((hi << shift) | (lo >> (8u - shift))) : hi;
 }
 
+// Register-resident 64-bit MSB-first bitreader for bit-exact hot entropy loops.
+struct FastMsbReader {
+    const uint8_t* base = nullptr;
+    size_t byte_len = 0;
+    size_t bits_max = 0;
+    size_t bit_pos = 0;
+    uint64_t buf = 0;
+    int avail = 0;
+
+    inline void init(const uint8_t* p, size_t len) noexcept {
+        base = p;
+        byte_len = len;
+        bits_max = len * 8u;
+        bit_pos = 0;
+        buf = 0;
+        avail = 0;
+    }
+
+    inline void refill(bool need60 = false) noexcept {
+        const size_t bi = bit_pos >> 3;
+        const unsigned sh = static_cast<unsigned>(bit_pos & 7u);
+        if (!need60) {
+            if (bi + 8u <= byte_len) [[likely]] {
+                buf = rd_be64_fast(base + bi) << sh;
+                avail = 64 - static_cast<int>(sh);
+                return;
+            }
+        } else {
+            if (bi + 9u <= byte_len) [[likely]] {
+                const uint64_t hi = rd_be64_fast(base + bi);
+                const uint64_t lo = base[bi + 8u];
+                buf = sh ? ((hi << sh) | (lo >> (8u - sh))) : hi;
+                avail = 64;
+                return;
+            }
+        }
+        if (bit_pos >= bits_max) {
+            buf = 0;
+            avail = 0;
+            return;
+        }
+        const size_t rem = bits_max - bit_pos;
+        avail = static_cast<int>(rem < 64u ? rem : 64u);
+        buf = peek64z(base, byte_len, bit_pos);
+    }
+
+    inline void consume(int n) noexcept {
+        buf = (n < 64) ? (buf << static_cast<unsigned>(n)) : 0ULL;
+        bit_pos += static_cast<size_t>(n);
+        avail -= n;
+    }
+};
+
+constexpr uint8_t kNibToLaneMask[16] = {
+    0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15,
+};
+
+constexpr uint8_t kNibPop[16] = {
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+};
+
+struct Nib1Lut {
+    // 0 -> -m, 1 -> 0, 2 -> +m for [nib][s_nib][lane]
+    uint8_t code[16][16][4];
+};
+
+consteval Nib1Lut make_nib1_lut() noexcept {
+    Nib1Lut t{};
+    for (unsigned nib = 0; nib < 16u; ++nib) {
+        const unsigned nzmask = kNibToLaneMask[nib];
+        for (unsigned sn = 0; sn < 16u; ++sn) {
+            const unsigned neg = detail::kSignExpandTable.mask[nzmask][sn];
+            for (unsigned j = 0; j < 4u; ++j) {
+                if ((nzmask & (1u << j)) == 0u) {
+                    t.code[nib][sn][j] = 1u;
+                } else {
+                    t.code[nib][sn][j] = (neg & (1u << j)) ? 0u : 2u;
+                }
+            }
+        }
+    }
+    return t;
+}
+
+inline constexpr Nib1Lut kNib1Lut = make_nib1_lut();
+
+struct Deint2Lut {
+    uint8_t r[256][4];
+};
+
+consteval Deint2Lut make_deint2_lut() noexcept {
+    Deint2Lut t{};
+    for (unsigned b8 = 0; b8 < 256u; ++b8) {
+        t.r[b8][0] = static_cast<uint8_t>(((b8 >> 6) & 2u) | ((b8 >> 3) & 1u));
+        t.r[b8][1] = static_cast<uint8_t>(((b8 >> 5) & 2u) | ((b8 >> 2) & 1u));
+        t.r[b8][2] = static_cast<uint8_t>(((b8 >> 4) & 2u) | ((b8 >> 1) & 1u));
+        t.r[b8][3] = static_cast<uint8_t>(((b8 >> 3) & 2u) | (b8 & 1u));
+    }
+    return t;
+}
+
+inline constexpr Deint2Lut kDeint2Lut = make_deint2_lut();
+
 inline uint32_t read_bits_msb(const uint8_t* buf, size_t byte_len, size_t& bit_pos, int n_bits) {
     if (n_bits <= 0) {
         return 0;
@@ -1008,14 +1111,12 @@ bool decode_single_slice_entropy_and_hdwt(
             const uint8_t* const gcli_sub = sig_sub + sig_B;
             const uint8_t* const data_sub = gcli_sub + gcli_B;
             const uint8_t* const sign_sub = data_sub + data_B;
-            const size_t gcli_bits_max = gcli_B * 8u;
-            const size_t data_bits_max = data_B * 8u;
-            const size_t sign_bits_max = sign_B * 8u;
 
             size_t s_bp = 0;
-            size_t g_bp = 0;
-            size_t d_bp = 0;
-            size_t sgn_bp = 0;
+            FastMsbReader gr, dr, sr;
+            gr.init(gcli_sub, gcli_B);
+            dr.init(data_sub, data_B);
+            sr.init(sign_sub, sign_B);
 
             for (int si = 0; si < geom.pkt_seg_count[pkt_idx]; ++si) {
                 const SegmentDesc& sd = geom.segs[geom.pkt_seg_ids[pkt_idx][si]];
@@ -1029,16 +1130,21 @@ bool decode_single_slice_entropy_and_hdwt(
                 const uint8_t* const g_ref = ww.gcli_buf.data() + sd.pv_ofs_grp;
                 int32_t* const coeff_dst = ww.seg_bufs[sd.seg_id].data();
 
-                // 1. Decode GCLI values into gcli_buf
+                // 1. Decode GCLI values into gcli_buf using register-resident MSB bitreader
                 if (pkt_is_raw) {
                     for (int cg = 0; cg < sd.len_grp; ++cg) {
-                        if (g_bp + 4u > gcli_bits_max) {
-                            return false;
+                        if (gr.avail < 4) [[unlikely]] {
+                            gr.refill(false);
+                            if (gr.avail < 4) [[unlikely]] {
+                                return false;
+                            }
                         }
-                        g_out[cg] = static_cast<uint8_t>(
-                            read_bits_msb(gcli_sub, gcli_B, g_bp, 4));
+                        g_out[cg] = static_cast<uint8_t>(gr.buf >> 60);
+                        gr.consume(4);
                     }
                 } else {
+                    const int max_u = 2 * bw;
+                    const bool k_ok = (k <= bw);
                     for (int sg = 0; sg < sd.sig_groups; ++sg) {
                         const int cg0 = sg * 8;
                         const int cnt = std::min(8, sd.len_grp - cg0);
@@ -1047,38 +1153,44 @@ bool decode_single_slice_entropy_and_hdwt(
                             all_z = ((sig_sub[s_bp >> 3] >> (7u - (s_bp & 7u))) & 1u) != 0;
                             ++s_bp;
                         }
+                        if (!all_z && cnt == 8 && k_ok) {
+                            if (gr.avail < 8) [[unlikely]] {
+                                gr.refill(false);
+                            }
+                            if (gr.avail >= 8 && (gr.buf >> 56) == 0ULL) {
+                                gr.consume(8);
+                                all_z = true;
+                            }
+                        }
                         if (all_z) {
                             if (!use_vpred) {
                                 std::memset(g_out + cg0, static_cast<uint8_t>(k), static_cast<size_t>(cnt));
                             } else {
-                                for (int i = 0; i < cnt; ++i) {
-                                    const int ref = static_cast<int>(g_ref[cg0 + i]);
-                                    g_out[cg0 + i] = static_cast<uint8_t>(std::max(ref, k));
+#if NIJIN_ARM_NEON
+                                if (cnt == 8) {
+                                    vst1_u8(g_out + cg0,
+                                            vmax_u8(vld1_u8(g_ref + cg0), vdup_n_u8(static_cast<uint8_t>(k))));
+                                } else
+#endif
+                                {
+                                    for (int i = 0; i < cnt; ++i) {
+                                        const int ref = static_cast<int>(g_ref[cg0 + i]);
+                                        g_out[cg0 + i] = static_cast<uint8_t>(std::max(ref, k));
+                                    }
                                 }
                             }
                         } else {
                             for (int i = 0; i < cnt; ++i) {
-                                int u = 0;
-                                while (true) {
-                                    if (g_bp >= gcli_bits_max) {
-                                        return false;
-                                    }
-                                    const uint64_t w = peek64z(gcli_sub, gcli_B, g_bp);
-                                    const int ones = count_leading_ones_64(w);
-                                    const size_t avail = gcli_bits_max - g_bp;
-                                    if (static_cast<size_t>(ones) >= avail) {
-                                        return false;
-                                    }
-                                    u += ones;
-                                    if (u > 2 * bw) {
-                                        return false;
-                                    }
-                                    if (ones < 64) {
-                                        g_bp += static_cast<size_t>(ones) + 1u;
-                                        break;
-                                    }
-                                    g_bp += 64u;
+                                // bw <= 20 => max_u = 2*bw <= 40 => max valid unary code <= 41 bits;
+                                // refill(false) provides >= 57 bits away from EOF, eliminating any refill loop.
+                                if (gr.avail < 41) [[unlikely]] {
+                                    gr.refill(false);
                                 }
+                                const int u = count_leading_ones_64(gr.buf);
+                                if (u >= gr.avail || u > max_u) [[unlikely]] {
+                                    return false;
+                                }
+                                gr.consume(u + 1);
                                 const int ref = use_vpred ? static_cast<int>(g_ref[cg0 + i]) : 0;
                                 const int t = std::max(ref, k);
                                 const int dl = t - k;
@@ -1101,29 +1213,85 @@ bool decode_single_slice_entropy_and_hdwt(
                     }
                 }
 
-                // 2. Branchless SWAR 4-lane magnitude unpack, uniform dequantization, and signs
+                // 2. Fast magnitude unpack, uniform dequantization, and signs
                 const unsigned q_shift = static_cast<unsigned>(16 - k);
+                const uint64_t k_rep = static_cast<uint64_t>(static_cast<uint8_t>(k)) * 0x0101010101010101ULL;
+                const uint32_t m_one = (kUniformDqMul[0] >> q_shift) << fq;
+                const int32_t m1_lut[3] = {-static_cast<int32_t>(m_one), 0, static_cast<int32_t>(m_one)};
+                const uint32_t m2_lut[4] = {
+                    0u,
+                    ((1u * kUniformDqMul[1]) >> q_shift) << fq,
+                    ((2u * kUniformDqMul[1]) >> q_shift) << fq,
+                    ((3u * kUniformDqMul[1]) >> q_shift) << fq,
+                };
                 for (int cg = 0; cg < sd.len_grp; ++cg) {
+                    if (cg + 8 <= sd.len_grp) {
+                        uint64_t g8 = 0;
+                        std::memcpy(&g8, g_out + cg, 8);
+                        if (g8 == k_rep) {
+                            std::memset(coeff_dst + 4 * cg, 0, 32u * sizeof(int32_t));
+                            cg += 7;
+                            continue;
+                        }
+                    }
                     const int n_bits = static_cast<int>(g_out[cg]) - k;
                     int32_t* const d4 = coeff_dst + 4 * cg;
                     if (n_bits <= 0) {
                         d4[0] = d4[1] = d4[2] = d4[3] = 0;
                         continue;
                     }
-                    if (n_bits > 15 || d_bp + static_cast<size_t>(n_bits) * 4u > data_bits_max) [[unlikely]] {
+                    if (n_bits > 15) [[unlikely]] {
                         return false;
                     }
-                    const uint64_t dw = peek64z(data_sub, data_B, d_bp);
-                    d_bp += static_cast<size_t>(n_bits) * 4u;
+                    const int bits4 = n_bits * 4;
+                    if (dr.avail < bits4) [[unlikely]] {
+                        dr.refill(bits4 > 57);
+                        if (dr.avail < bits4) [[unlikely]] {
+                            return false;
+                        }
+                    }
+                    const uint64_t dw = dr.buf;
+                    dr.consume(bits4);
 
-                    uint32_t r[4];
-                    deinterleave_4lanes_msb(dw, n_bits, r);
+                    if (n_bits == 1) {
+                        const uint32_t nib = static_cast<uint32_t>(dw >> 60);
+                        if (nib == 0u || m_one == 0u) {
+                            d4[0] = d4[1] = d4[2] = d4[3] = 0;
+                            continue;
+                        }
+                        const int nz_cnt = static_cast<int>(kNibPop[nib]);
+                        if (sr.avail < nz_cnt) [[unlikely]] {
+                            sr.refill(false);
+                            if (sr.avail < nz_cnt) [[unlikely]] {
+                                return false;
+                            }
+                        }
+                        const uint32_t s_nib = static_cast<uint32_t>(sr.buf >> 60);
+                        sr.consume(nz_cnt);
+                        const uint8_t* const sg = kNib1Lut.code[nib][s_nib & 15u];
+                        d4[0] = m1_lut[sg[0]];
+                        d4[1] = m1_lut[sg[1]];
+                        d4[2] = m1_lut[sg[2]];
+                        d4[3] = m1_lut[sg[3]];
+                        continue;
+                    }
 
-                    const uint32_t mul = kUniformDqMul[n_bits - 1];
-                    const uint32_t m0 = ((r[0] * mul) >> q_shift) << fq;
-                    const uint32_t m1 = ((r[1] * mul) >> q_shift) << fq;
-                    const uint32_t m2 = ((r[2] * mul) >> q_shift) << fq;
-                    const uint32_t m3 = ((r[3] * mul) >> q_shift) << fq;
+                    uint32_t m0, m1, m2, m3;
+                    if (n_bits == 2) {
+                        const uint8_t* const rr = kDeint2Lut.r[static_cast<uint32_t>(dw >> 56)];
+                        m0 = m2_lut[rr[0]];
+                        m1 = m2_lut[rr[1]];
+                        m2 = m2_lut[rr[2]];
+                        m3 = m2_lut[rr[3]];
+                    } else {
+                        uint32_t r[4];
+                        deinterleave_4lanes_msb(dw, n_bits, r);
+                        const uint32_t mul = kUniformDqMul[n_bits - 1];
+                        m0 = ((r[0] * mul) >> q_shift) << fq;
+                        m1 = ((r[1] * mul) >> q_shift) << fq;
+                        m2 = ((r[2] * mul) >> q_shift) << fq;
+                        m3 = ((r[3] * mul) >> q_shift) << fq;
+                    }
                     const uint32_t nzmask =
                         (m0 != 0u ? 1u : 0u) |
                         (m1 != 0u ? 2u : 0u) |
@@ -1134,12 +1302,14 @@ bool decode_single_slice_entropy_and_hdwt(
                         continue;
                     }
                     const int nz_cnt = std::popcount(nzmask);
-                    if (sgn_bp + static_cast<size_t>(nz_cnt) > sign_bits_max) [[unlikely]] {
-                        return false;
+                    if (sr.avail < nz_cnt) [[unlikely]] {
+                        sr.refill(false);
+                        if (sr.avail < nz_cnt) [[unlikely]] {
+                            return false;
+                        }
                     }
-                    const uint32_t s_nib = static_cast<uint32_t>(
-                        peek64z(sign_sub, sign_B, sgn_bp) >> 60);
-                    sgn_bp += static_cast<size_t>(nz_cnt);
+                    const uint32_t s_nib = static_cast<uint32_t>(sr.buf >> 60);
+                    sr.consume(nz_cnt);
 
                     const uint8_t neg_mask = detail::kSignExpandTable.mask[nzmask][s_nib & 15u];
                     const int32_t n0 = -static_cast<int32_t>(neg_mask & 1u);
@@ -1153,9 +1323,9 @@ bool decode_single_slice_entropy_and_hdwt(
                 }
             }
 
-            if (((g_bp + 7u) >> 3) != gcli_B ||
-                ((d_bp + 7u) >> 3) != data_B ||
-                ((sgn_bp + 7u) >> 3) != sign_B) {
+            if (((gr.bit_pos + 7u) >> 3) != gcli_B ||
+                ((dr.bit_pos + 7u) >> 3) != data_B ||
+                ((sr.bit_pos + 7u) >> 3) != sign_B) {
                 return false;
             }
             cur += payload_total;
@@ -1264,25 +1434,27 @@ NIJIN_TARGET_AVX2 inline const int32_t* get_spatial_row_avx2(
     int r,
     int32_t* const v_lh_planes[3],
     int n_prec,
-    int w_pix) {
+    int w_pix,
+    int origin = 0,
+    int pitch = 0) {
     const int slot = r & 3;
     if (ww.comp_row_tag[ci][slot] == r) [[likely]] {
         return ww.comp_ring[ci][slot].data();
     }
     const size_t stride = static_cast<size_t>(w_pix);
     const int32_t* const lo_base = v_lh_planes[ci];
-    const int32_t* const hi_base = lo_base + static_cast<size_t>(n_prec) * stride;
+    const int32_t* const hi_base = lo_base + static_cast<size_t>(pitch ? pitch : n_prec) * stride;
     const int k = r >> 1;
     const int ev0_r = 2 * k;
     const int ev0_slot = ev0_r & 3;
     int32_t* const ev0_ptr = ww.comp_ring[ci][ev0_slot].data();
     if (ww.comp_row_tag[ci][ev0_slot] != ev0_r) {
-        const int32_t* const L0 = lo_base + static_cast<size_t>(k) * stride;
-        const int32_t* const Hc = hi_base + static_cast<size_t>(k) * stride;
+        const int32_t* const L0 = lo_base + static_cast<size_t>(k - origin) * stride;
+        const int32_t* const Hc = hi_base + static_cast<size_t>(k - origin) * stride;
         if (k == 0) {
             vert_idwt_even_k0_avx2(L0, Hc, ev0_ptr, w_pix);
         } else {
-            const int32_t* const Hp = hi_base + static_cast<size_t>(k - 1) * stride;
+            const int32_t* const Hp = hi_base + static_cast<size_t>(k - 1 - origin) * stride;
             vert_idwt_even_avx2(L0, Hp, Hc, ev0_ptr, w_pix);
         }
         ww.comp_row_tag[ci][ev0_slot] = ev0_r;
@@ -1290,15 +1462,15 @@ NIJIN_TARGET_AVX2 inline const int32_t* get_spatial_row_avx2(
     if ((r & 1) == 0) {
         return ev0_ptr;
     }
-    const int32_t* const Hc = hi_base + static_cast<size_t>(k) * stride;
+    const int32_t* const Hc = hi_base + static_cast<size_t>(k - origin) * stride;
     int32_t* const odd_ptr = ww.comp_ring[ci][slot].data();
     if (k + 1 < n_prec) {
         const int ev1_r = 2 * (k + 1);
         const int ev1_slot = ev1_r & 3;
         int32_t* const ev1_ptr = ww.comp_ring[ci][ev1_slot].data();
         if (ww.comp_row_tag[ci][ev1_slot] != ev1_r) {
-            const int32_t* const Ln = lo_base + static_cast<size_t>(k + 1) * stride;
-            const int32_t* const Hn = hi_base + static_cast<size_t>(k + 1) * stride;
+            const int32_t* const Ln = lo_base + static_cast<size_t>(k + 1 - origin) * stride;
+            const int32_t* const Hn = hi_base + static_cast<size_t>(k + 1 - origin) * stride;
             vert_idwt_even_avx2(Ln, Hc, Hn, ev1_ptr, w_pix);
             ww.comp_row_tag[ci][ev1_slot] = ev1_r;
         }
@@ -2069,7 +2241,9 @@ NIJIN_NOINLINE NIJIN_TARGET_AVX2 void run_rct_nlt_strip_avx2(
     int32_t max_value,
     const uint16_t* baked_lut,
     int lut_max_idx,
-    const detail::CropRect* crop) {
+    const detail::CropRect* crop,
+    int origin = 0,
+    int pitch = 0) {
     ww.reset_ring_tags();
     const bool has_crop = (crop != nullptr && crop->enabled);
     const uint32_t dst_y0 = has_crop ? crop->y : 0u;
@@ -2077,20 +2251,20 @@ NIJIN_NOINLINE NIJIN_TARGET_AVX2 void run_rct_nlt_strip_avx2(
 
     auto compute_y0_at = [&](int r, int32_t* out_y0) {
         const int r_up = (r > 0) ? (r - 1) : 0;
-        const size_t row = static_cast<size_t>(r) * static_cast<size_t>(w_pix);
-        const size_t row_up = static_cast<size_t>(r_up) * static_cast<size_t>(w_pix);
-        const int32_t* const yl_r = get_spatial_row_avx2(ww, 0, r, v_lh_planes, n_prec, w_pix);
+        const size_t row = static_cast<size_t>(r - 2 * origin) * static_cast<size_t>(w_pix);
+        const size_t row_up = static_cast<size_t>(r_up - 2 * origin) * static_cast<size_t>(w_pix);
+        const int32_t* const yl_r = get_spatial_row_avx2(ww, 0, r, v_lh_planes, n_prec, w_pix, origin, pitch);
         compute_y0_row_avx2(yl_r, plane_yh + row_up, plane_yh + row, out_y0, w_pix);
     };
 
     auto compute_g01_at = [&](int r, const int32_t* y0_r, const int32_t* y0_dn_r, int32_t* g0_r, int32_t* g1_r) {
         const int r_up = (r > 0) ? (r - 1) : 0;
         const int r_dn = (r + 1 < h_pix) ? (r + 1) : (h_pix - 1);
-        const size_t row = static_cast<size_t>(r) * static_cast<size_t>(w_pix);
-        const int32_t* const cr_r = get_spatial_row_avx2(ww, 1, r, v_lh_planes, n_prec, w_pix);
-        const int32_t* const cr_rdn = (r_dn == r) ? cr_r : get_spatial_row_avx2(ww, 1, r_dn, v_lh_planes, n_prec, w_pix);
-        const int32_t* const cb_r = get_spatial_row_avx2(ww, 2, r, v_lh_planes, n_prec, w_pix);
-        const int32_t* const cb_rup = (r_up == r) ? cb_r : get_spatial_row_avx2(ww, 2, r_up, v_lh_planes, n_prec, w_pix);
+        const size_t row = static_cast<size_t>(r - 2 * origin) * static_cast<size_t>(w_pix);
+        const int32_t* const cr_r = get_spatial_row_avx2(ww, 1, r, v_lh_planes, n_prec, w_pix, origin, pitch);
+        const int32_t* const cr_rdn = (r_dn == r) ? cr_r : get_spatial_row_avx2(ww, 1, r_dn, v_lh_planes, n_prec, w_pix, origin, pitch);
+        const int32_t* const cb_r = get_spatial_row_avx2(ww, 2, r, v_lh_planes, n_prec, w_pix, origin, pitch);
+        const int32_t* const cb_rup = (r_up == r) ? cb_r : get_spatial_row_avx2(ww, 2, r_up, v_lh_planes, n_prec, w_pix, origin, pitch);
         compute_g0_g1_row_avx2(
             y0_r, y0_dn_r, plane_yh + row,
             cr_r, cr_rdn,
@@ -2147,8 +2321,8 @@ NIJIN_NOINLINE NIJIN_TARGET_AVX2 void run_rct_nlt_strip_avx2(
             g0_dn_ptr = g0_cur;
         }
 
-        const int32_t* const cr_cur = get_spatial_row_avx2(ww, 1, r, v_lh_planes, n_prec, w_pix);
-        const int32_t* const cb_cur = get_spatial_row_avx2(ww, 2, r, v_lh_planes, n_prec, w_pix);
+        const int32_t* const cr_cur = get_spatial_row_avx2(ww, 1, r, v_lh_planes, n_prec, w_pix, origin, pitch);
+        const int32_t* const cb_cur = get_spatial_row_avx2(ww, 2, r, v_lh_planes, n_prec, w_pix, origin, pitch);
         const uint32_t by_ev = static_cast<uint32_t>(2 * r);
         const bool direct_row = (!has_crop) ||
             (full_width_crop && by_ev >= dst_y0 && by_ev + 1u < dst_y0 + crop->h);

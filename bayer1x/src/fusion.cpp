@@ -1,6 +1,5 @@
 #include "edge.hpp"
 #include "kernels.hpp"
-#include <future>
 #include <limits>
 #include <numeric>
 
@@ -143,7 +142,17 @@ Shift registration(const std::vector<Guide> &a, const std::vector<Guide> &b, con
 
 Accumulator::Accumulator(const Frame &a)
     : sum(a.raw.size()), weight(size_t((a.m.w + 1) / 2) * ((a.m.h + 1) / 2), 16) {
-    for (size_t i = 0; i < sum.size(); i++) sum[i] = a.raw[i] * 16;
+    const int h = a.m.h, w = a.m.w;
+    auto init_rows = [&](int r0, int r1, int) {
+        const size_t beg = size_t(r0) * w, end = size_t(r1) * w;
+        const Sample *src = a.raw.data();
+        int32_t *dst = sum.data();
+        for (size_t i = beg; i < end; ++i) dst[i] = int32_t(src[i]) * 16;
+    };
+    if (edge_fast::jobs >= 2 && size_t(w) * h >= 262144u)
+        edge_fast::pool().parallel_blocks(h, edge_fast::jobs, init_rows);
+    else
+        init_rows(0, h, 0);
 }
 
 double Accumulator::accept(const Frame &a, const Frame &b, const Noise &noise, Shift shift,
@@ -224,19 +233,16 @@ double Accumulator::accept(const Frame &a, const Frame &b, const Noise &noise, S
         }
         return accepted;
     };
-    threads = std::min(threads, pairs);
-#if EXACT_ROUND >= 3
-    if (threads == 2) {
-        uint64_t first = 0, second = 0;
-        edge_fast::pair([&] { first = range(0, pairs / 2); }, [&] { second = range(pairs / 2, pairs); });
-        return double(first + second) / (16. * w * h);
+    threads = std::clamp(threads, 1, std::max(1, pairs));
+    if (threads == 1) {
+        return double(range(0, pairs)) / (16. * w * h);
     }
-#endif
-    std::array<std::future<uint64_t>, 3> tasks;
-    for (int i = 1; i < threads; i++)
-        tasks[i - 1] = std::async(std::launch::async, range, pairs * i / threads, pairs * (i + 1) / threads);
-    uint64_t accepted = range(0, pairs / threads);
-    for (int i = 1; i < threads; i++) accepted += tasks[i - 1].get();
+    std::vector<uint64_t> partial(size_t(threads), 0);
+    edge_fast::pool().parallel_blocks(pairs, threads, [&](int first, int last, int wid) {
+        partial[size_t(wid)] += range(first, last);
+    });
+    uint64_t accepted = 0;
+    for (uint64_t v : partial) accepted += v;
     return double(accepted) / (16. * w * h);
 }
 
@@ -277,7 +283,7 @@ void Accumulator::finish(Frame &a) {
     };
     const int rows = (h + 1) / 2;
     if (edge_fast::jobs >= 2 && rows > 1)
-        edge_fast::pair([&] { run(0, rows / 2); }, [&] { run(rows / 2, rows); });
+        edge_fast::pool().parallel_blocks(rows, edge_fast::jobs, [&](int first, int last, int) { run(first, last); });
     else
         run(0, rows);
 }

@@ -21,7 +21,7 @@ struct Map {
     Map(const Map&)=delete;
 };
 
-static void convert(const char* input,const char* output,int rows){
+static void convert(const char* input,const char* output,int rows,int threads){
     check(rows>0 && rows<=4096,"band height out of range");
     std::unique_ptr<FILE,decltype(&std::fclose)> file(std::fopen(input,"rb"),&std::fclose);
     check(bool(file),"cannot open input");int fd=fileno(file.get());struct stat st{},out{};
@@ -52,7 +52,7 @@ static void convert(const char* input,const char* output,int rows){
         check(std::fwrite(head.data(),1,head.size(),f)==head.size(),"write DNG header");
         for(int r=0;r<h;r+=cap){
             const int count=std::min(cap,h-r);
-            packet->band(x,y+r,w,count,dst.data(),r+count<h?y+r+count:-1,8u<<20,2);
+            packet->band(x,y+r,w,count,dst.data(),r+count<h?y+r+count:-1,8u<<20,threads);
             const size_t samples=size_t(w)*count;
             check(std::fwrite(dst.data(),sizeof(uint16_t),samples,f)==samples,"write CFA band");
         }
@@ -60,13 +60,14 @@ static void convert(const char* input,const char* output,int rows){
         check(!std::rename(tmp.c_str(),output),"replace output");
     }catch(...){if(f)std::fclose(f);unlink(tmp.c_str());throw;}
     direct_io::stats.emit();
-    std::printf("unpack %dx%d band=%d two_threads\n",w,h,rows);
+    std::printf("unpack %dx%d band=%d threads=%d\n",w,h,rows,threads);
 }
 int main(int argc,char** argv){
-    if(argc!=3&&argc!=4){std::fprintf(stderr,"usage: z8-unpack input.NEF output.DNG [band_rows]\n");return 2;}
+    if(argc<3||argc>5){std::fprintf(stderr,"usage: z8-unpack input.NEF output.DNG [band_rows [threads]]\n");return 2;}
     try{
-        int rows=768;
-        if(argc==4){size_t end;rows=std::stoi(argv[3],&end);check(!argv[3][end],"invalid band height");}
-        convert(argv[1],argv[2],rows);return 0;
+        int rows=768, threads=2;
+        if(argc>=4){size_t end;rows=std::stoi(argv[3],&end);check(!argv[3][end],"invalid band height");}
+        if(argc>=5){size_t end;threads=std::stoi(argv[4],&end);check(!argv[4][end]&&threads>=1&&threads<=64,"invalid thread count");}
+        convert(argv[1],argv[2],rows,threads);return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"z8-unpack: %s\n",e.what());return 1;}
 }

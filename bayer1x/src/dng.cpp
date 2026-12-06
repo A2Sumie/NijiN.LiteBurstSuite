@@ -122,6 +122,72 @@ struct Dng::Impl {
 
 Dng::~Dng() = default;
 
+bool Dng::compressed() const {
+#ifdef BAYER1X_WITH_NEF
+    return p->compressed != nullptr;
+#else
+    return false;
+#endif
+}
+
+std::vector<Frame> Dng::rect_batch(const std::vector<BatchRect> &reqs, Times &t) {
+    std::vector<Frame> outs;
+    outs.reserve(reqs.size());
+#ifdef BAYER1X_WITH_NEF
+    bool all_comp = (reqs.size() > 1u && edge_fast::jobs >= 4);
+    if (all_comp) {
+        for (const auto &r : reqs) {
+            if (!r.dng || !r.dng->p->compressed) { all_comp = false; break; }
+        }
+    }
+    if (all_comp) {
+        outs.resize(reqs.size());
+        std::vector<int> extras(reqs.size(), 0);
+        std::vector<streamraw::Pull::BatchReq> pull_reqs;
+        pull_reqs.reserve(reqs.size());
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            const auto &r = reqs[i];
+            auto &d = *r.dng;
+            auto &s = *d.p;
+            require(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0 && r.x <= d.m.w - r.w && r.y <= d.m.h - r.h,
+                    "crop outside active image");
+            Frame &out = outs[i];
+            out.m = d.m;
+            out.m.w = r.w;
+            out.m.h = r.h;
+            out.m.left += r.x;
+            out.m.top += r.y;
+            for (int q = 0; q < 4; q++) {
+                int k = phase(r.x + (q & 1), r.y + (q >> 1));
+                out.m.color[q] = d.m.color[k];
+                out.m.black[q] = d.m.black[k];
+                out.m.white[q] = d.m.white[k];
+            }
+            const int extra = s.compressed->extra_rows(r.x, r.y, r.w, r.h, r.next_y);
+            extras[i] = extra;
+            out.raw.resize(size_t(r.w) * size_t(r.h + extra));
+            const auto by_phase = s.bank.bind(d.m, s.gain, s.bits, s.linear);
+            pull_reqs.push_back(streamraw::Pull::BatchReq{
+                s.compressed.get(), r.x, r.y, r.w, r.h + extra, out.raw.data(), by_phase, r.next_y,
+            });
+        }
+        const auto bytes_before = direct_io::stats.bytes;
+        streamraw::Pull::rect_batch(pull_reqs.data(), pull_reqs.size(), t);
+        t.bytes_in += direct_io::stats.bytes - bytes_before;
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            if (extras[i]) outs[i].raw.resize(size_t(reqs[i].w) * size_t(reqs[i].h));
+        }
+        return outs;
+    }
+#else
+    (void)t;
+#endif
+    for (const auto &r : reqs) {
+        outs.push_back(r.dng->rect(r.x, r.y, r.w, r.h, r.next_y));
+    }
+    return outs;
+}
+
 Dng::Dng(const char *path, Times &t, CalibrationBank &pool) : p(std::make_unique<Impl>(path, t, pool)) {
     auto &s = *p;
     auto &f = s.f;
@@ -319,7 +385,7 @@ Frame Dng::rect(int rx, int ry, int w, int h, int next_y) {
             }
         };
         if (edge_fast::jobs >= 2 && size_t(w) * h >= size_t(edge_fast::strip_budget()) / 2u)
-            edge_fast::pair([&] { convert(0, h / 2); }, [&] { convert(h / 2, h); });
+            edge_fast::pool().parallel_blocks(h, edge_fast::jobs, [&](int b, int e, int) { convert(b, e); });
         else
             convert(0, h);
         return out;

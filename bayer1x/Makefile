@@ -23,11 +23,19 @@ OPT_FLAGS := -O3
 SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 A53_FLAGS := -static -s -mcpu=cortex-a53 -mno-outline-atomics -Wno-psabi
 
-USE_R4_COLOUR ?= 0
+# Enable bit-exact R4 NEON demosaic by default on real ARM64 hosts (override with USE_R4_COLOUR=0).
+# For A53 static cross-builds, configurable separately (A53_USE_R4_COLOUR=0 keeps exact scalar TCG parity).
+USE_R4_COLOUR ?= 1
+A53_USE_R4_COLOUR ?= 0
 ifeq ($(USE_R4_COLOUR),1)
-  R4_FLAG := -DBAYER1X_USE_R4_COLOUR
+  HOST_R4_FLAG := -DBAYER1X_USE_R4_COLOUR
 else
-  R4_FLAG :=
+  HOST_R4_FLAG :=
+endif
+ifeq ($(A53_USE_R4_COLOUR),1)
+  A53_R4_FLAG := -DBAYER1X_USE_R4_COLOUR
+else
+  A53_R4_FLAG :=
 endif
 
 SRC_DIR := src
@@ -68,10 +76,10 @@ $(BUILD) $(A53_BUILD) $(SAN_BUILD):
 	@mkdir -p $@
 
 $(BUILD)/bayer1x-fast: $(CORE_SRCS) $(CORE_HDRS) | $(BUILD)
-	$(CXX) $(HOST_ARCH_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(R4_FLAG) $(EXTRA_CXXFLAGS) $(CORE_INC) $(CORE_SRCS) -o $@
+	$(CXX) $(HOST_ARCH_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(HOST_R4_FLAG) $(EXTRA_CXXFLAGS) $(CORE_INC) $(CORE_SRCS) -o $@
 
 $(BUILD)/bayer-z8-direct: $(CORE_SRCS) $(WVDC_SRCS) $(CORE_HDRS) $(NEF_HDRS) | $(BUILD)
-	$(CXX) $(HOST_ARCH_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(R4_FLAG) $(NEF_DEFS) $(EXTRA_CXXFLAGS) $(NEF_INC) $(CORE_SRCS) $(WVDC_SRCS) -o $@
+	$(CXX) $(HOST_ARCH_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(HOST_R4_FLAG) $(NEF_DEFS) $(EXTRA_CXXFLAGS) $(NEF_INC) $(CORE_SRCS) $(WVDC_SRCS) -o $@
 
 $(BUILD)/z8-unpack: $(SRC_DIR)/indexed_unpack.cpp $(WVDC_SRCS) $(NEF_HDRS) | $(BUILD)
 	$(CXX) $(HOST_ARCH_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) -DNIJINWVDC_STATIC $(EXTRA_CXXFLAGS) $(NEF_INC) $(SRC_DIR)/indexed_unpack.cpp $(WVDC_SRCS) -o $@
@@ -83,10 +91,10 @@ $(BUILD)/z8-stack-staged: scripts/z8-stack-staged | $(BUILD)
 	cp $< $@ && chmod +x $@
 
 $(A53_BUILD)/bayer1x-fast: $(CORE_SRCS) $(CORE_HDRS) | $(A53_BUILD)
-	$(A53_CXX) $(A53_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(R4_FLAG) $(EXTRA_CXXFLAGS) $(CORE_INC) $(CORE_SRCS) -o $@
+	$(A53_CXX) $(A53_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(A53_R4_FLAG) $(EXTRA_CXXFLAGS) $(CORE_INC) $(CORE_SRCS) -o $@
 
 $(A53_BUILD)/bayer-z8-direct: $(CORE_SRCS) $(WVDC_SRCS) $(CORE_HDRS) $(NEF_HDRS) | $(A53_BUILD)
-	$(A53_CXX) $(A53_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(R4_FLAG) $(NEF_DEFS) $(EXTRA_CXXFLAGS) $(NEF_INC) $(CORE_SRCS) $(WVDC_SRCS) -o $@
+	$(A53_CXX) $(A53_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) $(A53_R4_FLAG) $(NEF_DEFS) $(EXTRA_CXXFLAGS) $(NEF_INC) $(CORE_SRCS) $(WVDC_SRCS) -o $@
 
 $(A53_BUILD)/z8-unpack: $(SRC_DIR)/indexed_unpack.cpp $(WVDC_SRCS) $(NEF_HDRS) | $(A53_BUILD)
 	$(A53_CXX) $(A53_FLAGS) $(OPT_FLAGS) $(COMMON_FLAGS) -DNIJINWVDC_STATIC $(EXTRA_CXXFLAGS) $(NEF_INC) $(SRC_DIR)/indexed_unpack.cpp $(WVDC_SRCS) -o $@
@@ -98,10 +106,10 @@ $(A53_BUILD)/z8-stack-staged: scripts/z8-stack-staged | $(A53_BUILD)
 	cp $< $@ && chmod +x $@
 
 $(SAN_BUILD)/bayer1x-fast: $(CORE_SRCS) $(CORE_HDRS) | $(SAN_BUILD)
-	$(CXX) $(HOST_ARCH_FLAGS) $(SAN_FLAGS) $(COMMON_FLAGS) $(R4_FLAG) $(EXTRA_CXXFLAGS) $(CORE_INC) $(CORE_SRCS) -o $@
+	$(CXX) $(HOST_ARCH_FLAGS) $(SAN_FLAGS) $(COMMON_FLAGS) $(HOST_R4_FLAG) $(EXTRA_CXXFLAGS) $(CORE_INC) $(CORE_SRCS) -o $@
 
 $(SAN_BUILD)/bayer-z8-direct: $(CORE_SRCS) $(WVDC_SRCS) $(CORE_HDRS) $(NEF_HDRS) | $(SAN_BUILD)
-	$(CXX) $(HOST_ARCH_FLAGS) $(SAN_FLAGS) $(COMMON_FLAGS) $(R4_FLAG) $(NEF_DEFS) $(EXTRA_CXXFLAGS) $(NEF_INC) $(CORE_SRCS) $(WVDC_SRCS) -o $@
+	$(CXX) $(HOST_ARCH_FLAGS) $(SAN_FLAGS) $(COMMON_FLAGS) $(HOST_R4_FLAG) $(NEF_DEFS) $(EXTRA_CXXFLAGS) $(NEF_INC) $(CORE_SRCS) $(WVDC_SRCS) -o $@
 
 $(SAN_BUILD)/z8-unpack: $(SRC_DIR)/indexed_unpack.cpp $(WVDC_SRCS) $(NEF_HDRS) | $(SAN_BUILD)
 	$(CXX) $(HOST_ARCH_FLAGS) $(SAN_FLAGS) $(COMMON_FLAGS) -DNIJINWVDC_STATIC $(EXTRA_CXXFLAGS) $(NEF_INC) $(SRC_DIR)/indexed_unpack.cpp $(WVDC_SRCS) -o $@

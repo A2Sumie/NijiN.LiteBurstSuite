@@ -105,20 +105,28 @@ void render(const Frame &f, int first, int last, const Noise &noise, Writer &out
     const auto start = Clock::now();
     double io = t.output;
     int w = f.m.w;
-    if (edge_fast::jobs >= 2 && last - first >= 4) {
-        // Both workers compute original row formulae from immutable CFA.
-        // Publish consecutive strips in order; only a fixed output slab is resident.
-        int block = std::max(8, ((2 * 1024 * 1024) / (6 * w)) & ~1);
-        std::vector<uint16_t> data(size_t(std::min(block, last - first)) * w * 3);
+    const int n_rows = last - first;
+    if (edge_fast::jobs >= 2 && n_rows >= 4) {
+        // All workers compute original row formulae from immutable CFA.
+        // Keep slab fixed at 2 MiB for 2-thread low-RSS targets; scale modestly for wide thread counts.
+        const size_t slab_bytes = edge_fast::jobs <= 2
+                                      ? size_t(2u * 1024u * 1024u)
+                                      : std::min<size_t>(size_t(edge_fast::jobs) * 1024u * 1024u, 8u * 1024u * 1024u);
+        const int block = std::max(8, int((slab_bytes / (6u * size_t(w))) & ~size_t(1)));
+        std::vector<uint16_t> data(size_t(std::min(block, n_rows)) * w * 3);
+        auto emit = [](int, const uint16_t *) {};
         for (int y = first; y < last; y += block) {
-            int end = std::min(y + block, last), mid = (end + y) / 2;
-            auto emit = [](int, const uint16_t *) {};
-            if (mid == y)
+            const int end = std::min(y + block, last);
+            const int span = end - y;
+            const int nw = std::min(edge_fast::jobs, std::max(1, span / 2));
+            if (nw <= 1) {
                 render_span(f, y, end, noise, emit, data.data(), y);
-            else
-                edge_fast::pair([&] { render_span(f, y, mid, noise, emit, data.data(), y); },
-                                [&] { render_span(f, mid, end, noise, emit, data.data(), y); });
-            out.rows(data.data(), end - y);
+            } else {
+                edge_fast::pool().parallel_blocks(span, nw, [&](int b, int e, int) {
+                    render_span(f, y + b, y + e, noise, emit, data.data(), y);
+                });
+            }
+            out.rows(data.data(), span);
         }
     } else {
         render_span(f, first, last, noise, [&](int, const uint16_t *p) { out.row(p); });

@@ -97,10 +97,16 @@ class Dng {
     struct Impl;
     std::unique_ptr<Impl> p;
 public:
+    struct BatchRect {
+        Dng *dng = nullptr;
+        int x = 0, y = 0, w = 0, h = 0, next_y = -1;
+    };
     Meta m;
     Dng(const char *path, Times &, CalibrationBank &);
     ~Dng();
+    bool compressed() const;
     Frame rect(int x, int y, int w, int h, int next_y = -1);
+    static std::vector<Frame> rect_batch(const std::vector<BatchRect> &reqs, Times &);
 };
 
 void same_burst(const Meta &a, const Meta &b);
