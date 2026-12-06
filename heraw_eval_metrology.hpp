@@ -2281,6 +2281,8 @@ struct BurstSuitabilityScorecard {
     std::string bottleneck = "missing_evidence";   // none | missing_evidence | phase_coverage | motion_rejection | noise | diffraction | single_axis_only | anisotropic_weak_axis
     std::string measurement_status = "measured_split_half_frc";
     std::string repeatability_kind = "shared_flow_stage4a_green_split_half_frc";
+    std::string engine_requested = "auto";
+    std::string engine_used = "standard";
     int n_frames = 0;
     int n_even = 0;
     int n_odd = 0;
@@ -2927,6 +2929,8 @@ inline bool write_suitability_metrics_json(const std::string& utf8_path, const B
        << "  \"bottleneck\": \"" << sc.bottleneck << "\",\n"
        << "  \"measurement_status\": \"" << sc.measurement_status << "\",\n"
        << "  \"repeatability_kind\": \"" << sc.repeatability_kind << "\",\n"
+       << "  \"engine_requested\": \"" << sc.engine_requested << "\",\n"
+       << "  \"engine_used\": \"" << sc.engine_used << "\",\n"
        << "  \"n_frames\": " << sc.n_frames << ",\n"
        << "  \"unpacked_frames\": " << sc.unpacked_frames << ",\n"
        << "  \"unique_exposures\": " << (sc.unique_exposures > 0 ? sc.unique_exposures : sc.n_frames) << ",\n"

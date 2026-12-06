@@ -4,7 +4,9 @@
 #include "colour.hpp"
 #endif
 #include <cstring>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 namespace edge {
 namespace {
@@ -312,12 +314,18 @@ void demosaic_to_float(const Frame &f, int first, int last, const Noise &noise, 
 Writer::Writer(const char *dst, const Meta &m, Times &timing) : path(dst), w(m.w), h(m.h), t(timing) {
     require(w > 0 && h > 0 && uint64_t(w) * uint64_t(h) * 6u + 4096u < UINT32_MAX,
             "output RGB TIFF exceeds classic 4 GiB TIFF limit");
+#ifdef _WIN32
+    tmp = path + ".tmp";
+    f = fopen(tmp.c_str(), "wb");
+    if (!f) { tmp.clear(); throw std::runtime_error("cannot create output " + path); }
+#else
     std::string name = path + ".XXXXXX";
     int fd = mkstemp(name.data());
     require(fd >= 0, "cannot create output " + path);
     tmp = name;
     f = fdopen(fd, "wb");
     if (!f) { close(fd); remove(tmp.c_str()); throw std::runtime_error("cannot open output stream"); }
+#endif
     // One raw RGB strip; TIFF does not apply a tone curve to these samples.
     const char desc[] = "Camera-linear RGB; black=0 white=65535; no WB, CCM or gamma.";
     constexpr int fields = 12;
@@ -382,6 +390,9 @@ void Writer::finish() {
     int result = fclose(f);
     f = nullptr;
     require(!result, "TIFF flush failed");
+#ifdef _WIN32
+    remove(path.c_str());
+#endif
     require(!rename(tmp.c_str(), path.c_str()), "TIFF rename failed");
     tmp.clear();
     t.output += ms(begin);

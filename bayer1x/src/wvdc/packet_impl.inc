@@ -1,3 +1,13 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#endif
 // Included in the WVDC translation unit so entropy, inverse transform and NLT are the original kernels.
 namespace direct_io {
 using namespace nijinwvdc;
@@ -27,10 +37,24 @@ struct Packet::Impl {
     }
     void read_exact(uint8_t* dst,size_t pos,size_t n) const {
         while(n){
+#ifdef _WIN32
+            HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+            if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("invalid NEF handle");
+            const uint64_t off64 = uint64_t(offset) + uint64_t(pos);
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(off64 & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>(off64 >> 32);
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(n, 0x40000000u));
+            DWORD got = 0;
+            if (!ReadFile(h, dst, want, &got, &ov) || got == 0)
+                throw std::runtime_error("short or failed NEF precinct window read");
+            dst+=got;pos+=size_t(got);n-=size_t(got);++stats.reads;stats.bytes+=size_t(got);
+#else
             const ssize_t got=pread(fd,dst,n,off_t(offset+pos));
             if(got<0&&errno==EINTR)continue;
             if(got<=0)throw std::runtime_error("short or failed NEF precinct window read");
             dst+=got;pos+=size_t(got);n-=size_t(got);++stats.reads;stats.bytes+=size_t(got);
+#endif
         }
     }
 };

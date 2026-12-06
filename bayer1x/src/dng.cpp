@@ -26,15 +26,24 @@ struct File {
     }
     ~File() { fclose(f); }
     void start() {
+#ifdef _WIN32
+        require(!_fseeki64(f, 0, SEEK_END), "seek failed");
+        auto n = _ftelli64(f);
+#else
         require(!fseeko(f, 0, SEEK_END), "seek failed");
         auto n = ftello(f);
+#endif
         require(n >= 8, "short TIFF header");
         size = pos = uint64_t(n);
     }
     void read(uint64_t at, void *dst, size_t n) {
         require(at <= size && n <= size - at, "truncated DNG");
         auto begin = Clock::now();
+#ifdef _WIN32
+        if (pos != at) require(!_fseeki64(f, int64_t(at), SEEK_SET), "DNG seek failed");
+#else
         if (pos != at) require(!fseeko(f, off_t(at), SEEK_SET), "DNG seek failed");
+#endif
         require(fread(dst, 1, n, f) == n, "short DNG read");
         pos = at + n;
         t.input += ms(begin);
@@ -201,8 +210,12 @@ Dng::Dng(const char *path, Times &t, CalibrationBank &pool) : p(std::make_unique
     }
 #endif
     f.start();
+#ifndef _WIN32
     struct stat sb{};
     if (fstat(fileno(f.f), &sb) == 0 && sb.st_blksize > 0) s.io_block = size_t(sb.st_blksize);
+#else
+    s.io_block = 65536;
+#endif
     uint8_t hdr[8];
     f.read(0, hdr, 8);
     require((hdr[0] == 'I' || hdr[0] == 'M') && hdr[1] == hdr[0], "not TIFF");

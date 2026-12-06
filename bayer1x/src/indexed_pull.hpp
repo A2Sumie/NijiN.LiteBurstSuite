@@ -1,21 +1,51 @@
 #pragma once
 #include "indexed_packet.hpp"
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace edge::streamraw {
 inline bool nef_input=false;
 inline size_t burst_inputs=1;
 inline int decode_threads=2;
 struct Mapped {
-    void* area; size_t bytes;
+    void* area = nullptr;
+    size_t bytes = 0;
+#ifdef _WIN32
+    HANDLE mapping = nullptr;
+    Mapped(int fd,size_t n):bytes(n) {
+        HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        require(h != INVALID_HANDLE_VALUE, "cannot access Nikon input handle");
+        mapping = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        require(mapping != nullptr, "cannot map Nikon input");
+        area = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, bytes);
+        if (!area) { CloseHandle(mapping); mapping = nullptr; }
+        require(area != nullptr, "cannot view Nikon input"); ++direct_io::stats.maps;
+    }
+    ~Mapped(){
+        if (area) UnmapViewOfFile(area);
+        if (mapping) CloseHandle(mapping);
+    }
+#else
     Mapped(int fd,size_t n):area(mmap(nullptr,n,PROT_READ,MAP_PRIVATE,fd,0)),bytes(n) {
         require(area!=MAP_FAILED,"cannot map Nikon input"); ++direct_io::stats.maps;
     }
     ~Mapped(){munmap(area,bytes);}
+#endif
     Mapped(const Mapped&)=delete;
 };
 struct Pull;
@@ -24,7 +54,10 @@ struct Patch {
     int y=0,h=0;
     std::vector<uint16_t> raw;
 };
-inline thread_local Patch patch;
+inline Patch& thread_patch() {
+    thread_local Patch p;
+    return p;
+}
 struct Pull {
     std::unique_ptr<direct_io::Packet> packet;
     Meta meta;
@@ -36,8 +69,13 @@ struct Pull {
     int adc_y=0,adc_h=0;
     explicit Pull(FILE* f) {
         using namespace nijinwvdc;
+#ifdef _WIN32
+        int fd=_fileno(f);struct __stat64 st{};
+        require(fd>=0&&!_fstat64(fd,&st)&&st.st_size>0,"cannot size Nikon input");
+#else
         int fd=fileno(f);struct stat st{};
         require(fd>=0&&!fstat(fd,&st)&&st.st_size>0,"cannot size Nikon input");
+#endif
         Mapped map(fd,size_t(st.st_size));
         MediaReader reader;std::string err;NevFrameMeta m;
         require(reader.open_memory(static_cast<const uint8_t*>(map.area),map.bytes,err),err);
@@ -68,7 +106,7 @@ struct Pull {
         require(count==std::array<int,3>{1,2,1}&&((meta.color[0]==1)==(meta.color[3]==1)),"invalid Nikon Bayer phase");
     }
     ~Pull(){
-        if(patch.owner==this)patch.owner=nullptr;
+        if(thread_patch().owner==this)thread_patch().owner=nullptr;
         direct_io::stats.resize_carry(adc_size,0);
     }
     void reserve_adc(size_t bytes){
@@ -95,17 +133,18 @@ struct Pull {
             direct_io::stats.halo+=prefix;
         }
         // Invalidate before touching shared scratch; no half-decoded patch or stale donor can be published.
-        const bool hit=is_patch&&patch.owner==this&&patch.y==y&&patch.h==h;
-        patch.owner=nullptr;adc_h=0;
+        Patch& tp = thread_patch();
+        const bool hit=is_patch&&tp.owner==this&&tp.y==y&&tp.h==h;
+        tp.owner=nullptr;adc_h=0;
         if(save<adc_size)reserve_adc(save);
         const int rw=is_patch?meta.w:w,rx=is_patch?0:x;
         uint16_t* raw=reinterpret_cast<uint16_t*>(dst)+size_t(prefix)*w;
-        if(is_patch){patch.raw.resize(size_t(rw)*h);raw=patch.raw.data();}
+        if(is_patch){tp.raw.resize(size_t(rw)*h);raw=tp.raw.data();}
         if(prefix<h&&!hit){
             const int next=next_y>=0?top+(save?y+h:next_y):-1;
             packet->band(left+rx,top+y+prefix,rw,h-prefix,raw,next,allowance-save,decode_threads);
         } else if(hit)++direct_io::stats.patches;
-        if(is_patch){patch.owner=this;patch.y=y;patch.h=h;}
+        if(is_patch){tp.owner=this;tp.y=y;tp.h=h;}
         auto convert = [&](int j0, int j1) {
             for (int j = j0; j < j1; j++) {
                 const uint16_t *s = raw + size_t(j - prefix) * rw + (x - rx);
@@ -170,7 +209,7 @@ struct Pull {
                             size_t(prefix) * size_t(r.w) * sizeof(Sample));
                 direct_io::stats.halo += uint64_t(prefix);
             }
-            if (patch.owner == &pl) patch.owner = nullptr;
+            if (thread_patch().owner == &pl) thread_patch().owner = nullptr;
             pl.adc_h = 0;
             if (save < pl.adc_size) pl.reserve_adc(save);
             uint16_t* raw = reinterpret_cast<uint16_t*>(r.dst) + size_t(prefix) * size_t(r.w);

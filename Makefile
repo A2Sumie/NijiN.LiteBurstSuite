@@ -6,11 +6,27 @@ LIBRAW_DIR ?= $(TOOLS_BASE)/libraw-heraw
 SVT_DIR ?= $(TOOLS_BASE)/svt-jpeg-xs
 WVDC_DIR ?= $(TOOLS_BASE)/nraw-bayer-draft
 CODEC_DIR ?= $(TOOLS_BASE)/codec-deps
+BAYER1X_DIR ?= bayer1x
+BAYER1X_SRCS := $(BAYER1X_DIR)/src/pipeline.cpp $(BAYER1X_DIR)/src/dng.cpp \
+	$(BAYER1X_DIR)/src/fusion.cpp $(BAYER1X_DIR)/src/rgb.cpp $(BAYER1X_DIR)/src/sr.cpp
+BAYER1X_HDRS := $(BAYER1X_DIR)/include/bayer1x.hpp $(BAYER1X_DIR)/src/edge.hpp \
+	$(BAYER1X_DIR)/src/kernels.hpp $(BAYER1X_DIR)/src/neon.hpp $(BAYER1X_DIR)/src/colour.hpp \
+	$(BAYER1X_DIR)/src/sr.hpp $(BAYER1X_DIR)/src/direct_metrics.hpp \
+	$(BAYER1X_DIR)/src/indexed_packet.hpp $(BAYER1X_DIR)/src/indexed_pull.hpp \
+	$(BAYER1X_DIR)/src/wvdc/packet_index.inc $(BAYER1X_DIR)/src/wvdc/vertical_band.inc \
+	$(BAYER1X_DIR)/src/wvdc/packet_impl.inc
+BAYER1X_INC := -I$(BAYER1X_DIR)/include
+BAYER1X_BUILD_INC := -I$(BAYER1X_DIR)/include -I$(BAYER1X_DIR)/src -I$(BAYER1X_DIR)/src/wvdc/include -I$(BAYER1X_DIR)/src/wvdc
+BAYER1X_COMMON_DEFS := -DEXACT_ROUND=3 -DBAYER1X_WITH_NEF -DNIJINWVDC_STATIC
+BAYER1X_HOST_LIB := build/bayer1x/libbayer1x_embed.a
+BAYER1X_ASAN_LIB := build/bayer1x_asan/libbayer1x_embed.a
+BAYER1X_WIN_LIB := build/bayer1x_win/libbayer1x_embed.a
+BAYER1X_LINUX_LIB := build/bayer1x_linux/libbayer1x_embed.a
 HQ_DEFINES := -DHQ_FROZEN_M1_ARITHMETIC -DHQ_CAMERA_ANCHOR_UNITS -DHQ_CROSS_POWER -DHQ_BROAD_FIELD -DHQ_EXACT_EMPTY_ROWS -include sub100_task_qos.hpp
 WVDC_SRCS := $(WVDC_DIR)/src/nev_container.cpp $(WVDC_DIR)/src/arw_container.cpp \
 	$(WVDC_DIR)/src/ticoraw_dec.cpp $(WVDC_DIR)/src/arw6_dec.cpp \
 	$(WVDC_DIR)/src/dng_writer.cpp $(WVDC_DIR)/src/session_api.cpp $(WVDC_DIR)/src/c_api.cpp
-WVDC_FLAGS := -DHERAW_HAS_WVDC -DNIJINWVDC_STATIC -I. -I$(LIBRAW_DIR) -I$(WVDC_DIR)/include
+WVDC_FLAGS := -DHERAW_HAS_WVDC -DNIJINWVDC_STATIC -I. $(BAYER1X_INC) -I$(LIBRAW_DIR) -I$(WVDC_DIR)/include
 CODEC_STATIC_DEFS := -DJXL_STATIC_DEFINE -DJXL_THREADS_STATIC_DEFINE -DJXL_CMS_STATIC_DEFINE -DOPJ_STATIC
 CODEC_LIBS_LIST = $(1)/lib/libjxl.a $(1)/lib/libjxl_cms.a $(1)/lib/libjxl_threads.a $(1)/lib/libhwy.a \
 	$(1)/lib/libbrotlienc.a $(1)/lib/libbrotlidec.a $(1)/lib/libbrotlicommon.a \
@@ -74,7 +90,7 @@ LINUX_LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s -Wl,-z,noexecstack -ldl
 
 HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_scale_4to3.hpp heraw_tele_roi.hpp heraw_preview_jpeg.hpp heraw_autoframe.hpp heraw_types.hpp heraw_cfa_contract.hpp heraw_bayer_preproc.hpp heraw_xtrans_preproc.hpp heraw_xtrans_refine.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
 	heraw_wvdc_router.hpp heraw_wavelet_noise.hpp heraw_stage4c_subspace.hpp heraw_preview2_modules.hpp \
-	heraw_hq_manifold.hpp heraw_motion_surface_ref.hpp native_field.hpp sub100_task_qos.hpp \
+	heraw_hq_manifold.hpp heraw_motion_surface_ref.hpp native_field.hpp sub100_task_qos.hpp heraw_fast_preview.hpp $(BAYER1X_DIR)/include/bayer1x.hpp \
 	heraw_gpu_backend.hpp heraw_gpu_vulkan.hpp heraw_gpu_spirv.hpp heraw_cpu_stage45.hpp heraw_bayer_stage45.hpp heraw_xtrans_stage45.hpp $(wildcard heraw_suite_*.hpp)
 GUI_HDRS := heraw_fs_utf8.hpp heraw_brand_assets.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_gui_i18n.hpp heraw_preview_jpeg.hpp heraw_focus_meta.hpp
 VERSION := $(shell awk '$$2 == "NIJIN_VERSION" { gsub(/"/, "", $$3); print $$3 }' heraw_version.hpp)
@@ -101,6 +117,52 @@ build/wvdc_asan/%.o: $(WVDC_DIR)/src/%.cpp $(WVDC_DIR)/include/nijinWVDC.h $(WVD
 
 build/wvdc_asan/libnijinWVDC.a: $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_asan/%.o,$(WVDC_SRCS))
 	ar rcs $@ $^
+
+# Unidirectional static embed archives for standalone bayer1x (--engine fast-preview; zero WVDC symbol overlap)
+BAYER1X_HOST_R4 := $(if $(filter Darwin,$(UNAME_S)),-DBAYER1X_USE_R4_COLOUR,)
+build/bayer1x/%.o: $(BAYER1X_DIR)/src/%.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x
+	$(CXX) -O3 $(PMAP_FLAGS) $(if $(filter Linux,$(UNAME_S)),-std=gnu++20 -mavx2 -mfma,-std=c++20 -mcpu=apple-m1) -ffp-contract=fast -Wall -Wextra -Werror $(BAYER1X_COMMON_DEFS) $(BAYER1X_HOST_R4) $(BAYER1X_BUILD_INC) -c $< -o $@
+
+build/bayer1x/ticoraw_packet_only.o: $(BAYER1X_DIR)/src/wvdc/ticoraw_dec.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x
+	$(CXX) -O3 $(PMAP_FLAGS) $(if $(filter Linux,$(UNAME_S)),-std=gnu++20 -mavx2 -mfma,-std=c++20 -mcpu=apple-m1) -ffp-contract=fast -Wall -Wextra -Werror -Wno-unused-function $(BAYER1X_COMMON_DEFS) -DBAYER1X_PACKET_ONLY $(BAYER1X_BUILD_INC) -c $< -o $@
+
+$(BAYER1X_HOST_LIB): $(patsubst $(BAYER1X_DIR)/src/%.cpp,build/bayer1x/%.o,$(BAYER1X_SRCS)) build/bayer1x/ticoraw_packet_only.o
+	ar rcs $@ $^
+
+build/bayer1x_asan/%.o: $(BAYER1X_DIR)/src/%.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x_asan
+	$(CXX) -O2 -g $(PMAP_FLAGS) $(if $(filter Linux,$(UNAME_S)),-std=gnu++20 -mavx2 -mfma,-std=c++20) -ffp-contract=fast -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror $(BAYER1X_COMMON_DEFS) $(BAYER1X_HOST_R4) $(BAYER1X_BUILD_INC) -c $< -o $@
+
+build/bayer1x_asan/ticoraw_packet_only.o: $(BAYER1X_DIR)/src/wvdc/ticoraw_dec.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x_asan
+	$(CXX) -O2 -g $(PMAP_FLAGS) $(if $(filter Linux,$(UNAME_S)),-std=gnu++20 -mavx2 -mfma,-std=c++20) -ffp-contract=fast -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-function $(BAYER1X_COMMON_DEFS) -DBAYER1X_PACKET_ONLY $(BAYER1X_BUILD_INC) -c $< -o $@
+
+$(BAYER1X_ASAN_LIB): $(patsubst $(BAYER1X_DIR)/src/%.cpp,build/bayer1x_asan/%.o,$(BAYER1X_SRCS)) build/bayer1x_asan/ticoraw_packet_only.o
+	ar rcs $@ $^
+
+build/bayer1x_win/%.o: $(BAYER1X_DIR)/src/%.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x_win
+	$(WIN_CXX) -O3 $(PMAP_FLAGS) -std=gnu++20 -mavx2 -mfma -ffp-contract=fast -Wa,-muse-unaligned-vector-move -D_WIN32_WINNT=0x0602 -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Werror $(BAYER1X_COMMON_DEFS) $(BAYER1X_BUILD_INC) -c $< -o $@
+
+build/bayer1x_win/ticoraw_packet_only.o: $(BAYER1X_DIR)/src/wvdc/ticoraw_dec.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x_win
+	$(WIN_CXX) -O3 $(PMAP_FLAGS) -std=gnu++20 -mavx2 -mfma -ffp-contract=fast -Wa,-muse-unaligned-vector-move -D_WIN32_WINNT=0x0602 -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Werror -Wno-unused-function $(BAYER1X_COMMON_DEFS) -DBAYER1X_PACKET_ONLY $(BAYER1X_BUILD_INC) -c $< -o $@
+
+$(BAYER1X_WIN_LIB): $(patsubst $(BAYER1X_DIR)/src/%.cpp,build/bayer1x_win/%.o,$(BAYER1X_SRCS)) build/bayer1x_win/ticoraw_packet_only.o
+	x86_64-w64-mingw32-ar rcs $@ $^
+
+build/bayer1x_linux/%.o: $(BAYER1X_DIR)/src/%.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x_linux
+	$(LINUX_CXX) -O3 $(PMAP_FLAGS) -std=gnu++20 -mavx2 -mfma -ffp-contract=fast -Wall -Wextra -Werror $(BAYER1X_COMMON_DEFS) $(BAYER1X_BUILD_INC) -c $< -o $@
+
+build/bayer1x_linux/ticoraw_packet_only.o: $(BAYER1X_DIR)/src/wvdc/ticoraw_dec.cpp $(BAYER1X_HDRS)
+	@mkdir -p build/bayer1x_linux
+	$(LINUX_CXX) -O3 $(PMAP_FLAGS) -std=gnu++20 -mavx2 -mfma -ffp-contract=fast -Wall -Wextra -Werror -Wno-unused-function $(BAYER1X_COMMON_DEFS) -DBAYER1X_PACKET_ONLY $(BAYER1X_BUILD_INC) -c $< -o $@
+
+$(BAYER1X_LINUX_LIB): $(patsubst $(BAYER1X_DIR)/src/%.cpp,build/bayer1x_linux/%.o,$(BAYER1X_SRCS)) build/bayer1x_linux/ticoraw_packet_only.o
+	$(LINUX_AR) rcs $@ $^
 
 heraw_gpu_metal.o: heraw_gpu_metal.mm heraw_gpu_backend.hpp heraw_types.hpp sub100_task_qos.hpp
 	$(CXX) -std=c++20 -fobjc-arc -O3 -mcpu=apple-m1 $(PMAP_FLAGS) $(HQ_DEFINES) -Wall -Wextra -Werror -c heraw_gpu_metal.mm -o heraw_gpu_metal.o
@@ -194,14 +256,14 @@ build/heraw_sr2x.o: heraw_sr2x.cpp $(HDRS)
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -c heraw_sr2x.cpp -o $@
 
-nijinLBS: build/heraw_sr2x.o $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
-	$(CXX) build/heraw_sr2x.o $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS
+nijinLBS: build/heraw_sr2x.o $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
+	$(CXX) build/heraw_sr2x.o $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS
 	$(if $(filter Darwin,$(UNAME_S)),strip -x nijinLBS,)
 
 observer: nijinLBS_observer build/nijinLBS_observer
 
-nijinLBS_observer: heraw_sr2x.cpp $(HOST_GPU_OBJ) $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
-	$(CXX) $(CXXFLAGS) -DNIJIN_ENABLE_LOO_TAP heraw_sr2x.cpp $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_observer
+nijinLBS_observer: heraw_sr2x.cpp $(HOST_GPU_OBJ) $(HDRS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS)
+	$(CXX) $(CXXFLAGS) -DNIJIN_ENABLE_LOO_TAP heraw_sr2x.cpp $(HOST_GPU_OBJ) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_HOST_LIB) $(WVDC_HOST_LIB) $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_observer
 	$(if $(filter Darwin,$(UNAME_S)),strip -x nijinLBS_observer,)
 
 build/nijinLBS_observer: nijinLBS_observer
@@ -216,8 +278,8 @@ build/hq_metal/hq_metal_stubs_win.o: hq_metal/hq_metal_stubs.cpp
 	@mkdir -p build/hq_metal
 	$(WIN_CXX) -std=gnu++20 -O3 $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
 
-nijinLBS.exe: heraw_sr2x.cpp $(HDRS) build/hq_metal/hq_metal_stubs_win.o $(WIN_LIBRAW) $(WIN_SVT_LIB) $(WIN_WVDC_LIB) $(WIN_ZLIB) $(WIN_CODEC_LIBS)
-	$(WIN_CXX) $(WIN_CXXFLAGS) $(HQ_DEFINES) heraw_sr2x.cpp build/hq_metal/hq_metal_stubs_win.o $(WIN_LIBRAW) $(WIN_SVT_LIB) $(WIN_WVDC_LIB) $(WIN_CODEC_LIBS) $(WIN_ZLIB) $(WIN_LDFLAGS) -o nijinLBS.exe
+nijinLBS.exe: heraw_sr2x.cpp $(HDRS) build/hq_metal/hq_metal_stubs_win.o $(WIN_LIBRAW) $(WIN_SVT_LIB) $(BAYER1X_WIN_LIB) $(WIN_WVDC_LIB) $(WIN_ZLIB) $(WIN_CODEC_LIBS)
+	$(WIN_CXX) $(WIN_CXXFLAGS) $(HQ_DEFINES) heraw_sr2x.cpp build/hq_metal/hq_metal_stubs_win.o $(WIN_LIBRAW) $(WIN_SVT_LIB) $(BAYER1X_WIN_LIB) $(WIN_WVDC_LIB) $(WIN_CODEC_LIBS) $(WIN_ZLIB) $(WIN_LDFLAGS) -o nijinLBS.exe
 
 heraw_sr2x_gui_res.o: heraw_sr2x_gui.rc heraw_sr2x_gui.manifest heraw_sr2x_gui.ico
 	$(WIN_WINDRES) heraw_sr2x_gui.rc -O coff -o heraw_sr2x_gui_res.o
@@ -239,8 +301,8 @@ build/hq_metal/hq_metal_stubs_linux.o: hq_metal/hq_metal_stubs.cpp
 	@mkdir -p build/hq_metal
 	$(LINUX_CXX) -std=gnu++20 -O3 $(PMAP_FLAGS) -Wall -Wextra -Werror -c $< -o $@
 
-nijinLBS_linux: heraw_sr2x.cpp $(HDRS) build/hq_metal/hq_metal_stubs_linux.o $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
-	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(HQ_DEFINES) heraw_sr2x.cpp build/hq_metal/hq_metal_stubs_linux.o $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
+nijinLBS_linux: heraw_sr2x.cpp $(HDRS) build/hq_metal/hq_metal_stubs_linux.o $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(BAYER1X_LINUX_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(HQ_DEFINES) heraw_sr2x.cpp build/hq_metal/hq_metal_stubs_linux.o $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(BAYER1X_LINUX_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
 
 .PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-xtrans-pipeline test-af2d test-scale-4to3 test-tele-roi test-autoframe preview2-module-cli dmg windows-zip linux-tar clean
 
@@ -294,17 +356,17 @@ test-vulkan-lifetime: tests/test_vulkan_lifetime.cpp heraw_gpu_vulkan.hpp heraw_
 asan: nijinLBS_asan
 
 ifeq ($(UNAME_S),Linux)
-nijinLBS_asan: heraw_sr2x.cpp $(HDRS) $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
+nijinLBS_asan: heraw_sr2x.cpp $(HDRS) $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_ASAN_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
 	$(CXX) -std=gnu++20 -O2 -g -mavx2 -mfma -ffp-contract=fast $(HQ_DEFINES) -DLIBRAW_NODLL $(WVDC_FLAGS) $(CODEC_HOST_INC) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
-		heraw_sr2x.cpp $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
+		heraw_sr2x.cpp $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_ASAN_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
 else
-nijinLBS_asan: heraw_sr2x.cpp heraw_gpu_metal.mm heraw_autoframe_mac.mm $(HDRS) $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
+nijinLBS_asan: heraw_sr2x.cpp heraw_gpu_metal.mm heraw_autoframe_mac.mm $(HDRS) $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_ASAN_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS)
 	$(CXX) -std=c++20 -fobjc-arc -O2 -g $(HQ_DEFINES) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
 		-c heraw_gpu_metal.mm -o heraw_gpu_metal_asan.o
 	$(CXX) -std=c++20 -fobjc-arc -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
 		-c heraw_autoframe_mac.mm -o heraw_autoframe_mac_asan.o
 	$(CXX) -std=c++20 -O2 -g $(HQ_DEFINES) $(WVDC_FLAGS) $(CODEC_HOST_INC) -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
-		heraw_sr2x.cpp heraw_gpu_metal_asan.o heraw_autoframe_mac_asan.o $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
+		heraw_sr2x.cpp heraw_gpu_metal_asan.o heraw_autoframe_mac_asan.o $(HQ_METAL_ASAN_OBJS) $(LIBRAW_LIB) $(SVT_HOST_LIB) $(BAYER1X_ASAN_LIB) build/wvdc_asan/libnijinWVDC.a $(CODEC_HOST_LIBS) $(LDFLAGS) -o nijinLBS_asan
 endif
 
 dmg: nijinLBS nijinLBS_gui

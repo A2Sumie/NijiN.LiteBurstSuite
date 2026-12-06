@@ -7,7 +7,9 @@
 #endif
 #include <cstring>
 #include <memory>
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 #include <sys/stat.h>
 
 namespace edge {
@@ -296,12 +298,16 @@ bayer1x::Result run_pipeline(const char *dst, const std::vector<const char *> &p
     }
     out.finish();
     auto wall = ms(start);
+#ifdef _WIN32
+    const long rss_kib = 0;
+#else
     struct rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
 #ifdef __APPLE__
     const long rss_kib = usage.ru_maxrss / 1024;
 #else
     const long rss_kib = usage.ru_maxrss;
+#endif
 #endif
     if (!quiet) {
         std::fprintf(stderr,

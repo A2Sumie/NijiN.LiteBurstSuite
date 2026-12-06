@@ -96,6 +96,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "heraw_tele_roi.hpp"
 #include "heraw_autoframe.hpp"
 #include "native_field.hpp"
+#include "heraw_fast_preview.hpp"
 #include <future>
 #if !defined(__APPLE__)
 #include "heraw_gpu_vulkan.hpp"
@@ -5931,6 +5932,8 @@ struct PipelineConfig {
     }
     std::string m5a_mode = "auto";            // auto | sampling | off
     std::string m5b_mode = "auto";            // auto | flux | fft | off
+    std::string engine_mode = "auto";         // auto | hq | standard | fast-preview
+    std::string engine_requested_orig;        // preserves original requested engine across fast-preview fallback
     float clean_sens = 1.0f, vnd_thresh = 0.65f, strobe_fade = 0.0f;
     float transient_sigma = 3.5f, parallax_amp = 1.0f;
     float refocus_pos = 0.5f, bokeh_strength = 12.0f, tile_min_conf = 0.75f;
@@ -6315,6 +6318,11 @@ static void print_cli_help(const char* prog) {
         "                               astro : Handheld Astro / Starry Landscape (anti-star-eater, star color, sky/ground)\n"
         "  --wizard                   Launch interactive 5D Scene Diagnosis & Smart Prescription Wizard before fusion\n"
         "  --anchor-frame <sel>       Pose frame anchoring moving subjects: auto (sharpest, default) | first | middle | <1..N>\n"
+        "  --engine <mode>            Fusion engine selection:\n"
+        "                               auto         : HQ on Bayer photo bursts (N>=3, 1x/1.5x/2x), X-Trans 6x6 on X-Trans, standard otherwise (default)\n"
+        "                               hq           : Bayer cross-shutter native field + manifold (X-Trans cleanly routes to X-Trans 6x6)\n"
+        "                               standard     : classic fixed Preview3 Bayer pipeline without native_field overhead\n"
+        "                               fast-preview : standalone bayer1x (1x/1.5x/2x) for equal-exposure Bayer DNG/NEF; auto-falls back cleanly\n"
         "  --backend <mode>           Compute acceleration backend: auto (default, GPU->CPU) | gpu | cpu\n"
         "  --denoise-strength <0..2.5> Luminance VST-FFT4 SURE strength (0 = bypass spatial denoise)\n"
         "  --chroma-denoise <0..2.5>  Luminance-guided Huber pyramid chroma denoise strength\n"
@@ -12759,8 +12767,23 @@ static int execute_sr_group(
     const bool want_hq_manifold = reconstruct_any && !cfg.relay_raw && !is_xtrans && !is_astro &&
         !bracket_exposures && auto_photo_anchored && !use_synthetic_aperture &&
         cfg.chroma_denoise > 0.0f && n_unique_companions >= 7 && H1 >= 24 && W1 >= 24;
+    const bool want_hq_native_field = reconstruct_any && !cfg.relay_raw && !is_xtrans && !is_astro &&
+        !bracket_exposures && auto_photo_anchored && !use_synthetic_aperture && N >= 3 &&
+        (cfg.engine_mode == "auto" || cfg.engine_mode == "hq");
+    const std::string engine_requested_lbl = cfg.engine_requested_orig.empty() ? cfg.engine_mode : cfg.engine_requested_orig;
+    const std::string resolved_engine_used = is_xtrans
+        ? std::string("xtrans")
+        : (want_hq_native_field ? std::string("hq") : std::string("standard"));
+    if (is_xtrans && cfg.engine_mode == "hq") {
+        log_err("[Engine] requested=hq on X-Trans -> resolved=xtrans (HQ cross-shutter field is Bayer-only; routing to dedicated X-Trans 6x6 pipeline).\n");
+    } else {
+        log_err("[Engine] requested=%s resolved=%s (%s, %s, N=%d).\n",
+            engine_requested_lbl.c_str(), resolved_engine_used.c_str(),
+            is_xtrans ? "X-Trans 6x6" : "Bayer 2x2",
+            (cfg.rgb_scale_mode == 15) ? "1.5x" : (need_2x ? "2x" : "1x"), N);
+    }
     const bool need_sources_post_s45 = native_refine_enabled || flat_band_enabled || want_flux_m5b || want_flux_m5b_6b ||
-        want_hq_manifold ||
+        want_hq_manifold || want_hq_native_field ||
         !cfg.dataset_dir.empty() || cfg.eval_self || use_synthetic_aperture ||
         want_1x_joint || need_stage4c || (!need_2x && reconstruct_any && !cfg.relay_raw && N >= 2) ||
         (reconstruct_any && (want_m5a_pass ||
@@ -12778,9 +12801,10 @@ static int execute_sr_group(
     int active_H = need_2x ? H2 : H1;
     int active_W = need_2x ? W2 : W1;
     const int stream_pref = (cfg.streaming_mode == "on") ? 1 : ((cfg.streaming_mode == "off") ? -1 : 0);
-    const uint64_t hq_extra_bpx = want_hq_manifold ? 380ULL : 0ULL;
+    const uint64_t hq_extra_bpx = want_hq_manifold ? 380ULL : (want_hq_native_field ? 220ULL : 0ULL);
+    const bool hq_mem_guard = (hq_extra_bpx > 0ULL);
     double eff_plan_budget_gb = cfg.mem_budget_gb;
-    if (stream_pref == 0 && want_hq_manifold && !cfg.mem_budget_explicit) {
+    if (stream_pref == 0 && hq_mem_guard && !cfg.mem_budget_explicit) {
         const uint64_t host_ram_b = heraw_stream::detect_host_physical_ram_bytes();
         if (host_ram_b > 0ULL) {
             eff_plan_budget_gb = std::clamp(
@@ -12789,9 +12813,9 @@ static int execute_sr_group(
     }
     const auto splan = heraw_stream::plan_streaming_execution(
         N, H1, W1, need_2x ? 2 : 1, stream_pref, eff_plan_budget_gb, hq_extra_bpx);
-    const double fit_budget_gb = (want_hq_manifold && !cfg.mem_budget_explicit)
+    const double fit_budget_gb = (hq_mem_guard && !cfg.mem_budget_explicit)
         ? eff_plan_budget_gb
-        : (want_hq_manifold ? cfg.mem_budget_gb : std::max(4.0, cfg.mem_budget_gb));
+        : (hq_mem_guard ? cfg.mem_budget_gb : std::max(4.0, cfg.mem_budget_gb));
     const bool auto_fits_single_pass = (stream_pref == 0 && fit_budget_gb >= 4.0 && N <= 12 &&
                                         (double)splan.est_full_stack_bytes <= fit_budget_gb * 1073741824.0);
     const bool use_stripe_2pass = reconstruct_any && !auto_fits_single_pass && splan.use_streaming && splan.use_stripe;
@@ -14235,10 +14259,8 @@ static int execute_sr_group(
             mark_detail("gls");
             claim_fab();return_capture_share();
 
-            if(!field_task.valid() && !ready_field && !use_stripe_2pass && want_hq_manifold && !is_xtrans && !need_2x && log_whole_band &&
-               reconstruct_any && !cfg.relay_raw && !is_astro && !bracket_exposures && auto_photo_anchored &&
-               !use_synthetic_aperture && N>=3 && !band_frames.empty() && n_threads>=4 &&
-               size_t(sub_H1)*W1>=1048576){
+            if(!field_task.valid() && !ready_field && !use_stripe_2pass && want_hq_manifold && want_hq_native_field && !is_xtrans && !need_2x && log_whole_band &&
+               !band_frames.empty() && n_threads>=4 && size_t(sub_H1)*W1>=1048576){
                 const int fit_threads=std::min(3,std::max(2,(n_threads+fab_slots)/3));fit_slots=fit_threads;recompute_threads();
                 field_task=std::async(std::launch::async,[&,fit_threads,qclass=hqp::WorkerClass{}]{ qclass.set();
                     auto qtime=std::chrono::steady_clock::now();native_field::FittedField field;
@@ -14390,8 +14412,7 @@ static int execute_sr_group(
                     core_y0_1x, 0, core_y1_1x, W1, n_threads);
             }
             mark_detail("colocated");
-            if (reconstruct_any && !cfg.relay_raw && !is_xtrans && !is_astro && !bracket_exposures &&
-                auto_photo_anchored && !use_synthetic_aperture && N >= 3 && !band_frames.empty()) {
+            if (want_hq_native_field && !band_frames.empty()) {
                 uint8_t local_cfa[6][6];
                 for (int y = 0; y < 6; ++y) for (int x = 0; x < 6; ++x)
                     local_cfa[y][x] = cfa6x6[(sy0 + y) % 6][x];
@@ -17648,6 +17669,8 @@ static int execute_sr_group(
             scorecard.c7_landmark_ev = (double)c7_evidence.landmark_ev;
             scorecard.hdr_white = (double)hdr_white;
             scorecard.photometry_domain = photometry_domain_used;
+            scorecard.engine_requested = engine_requested_lbl;
+            scorecard.engine_used = resolved_engine_used;
             const int min_req_sc = (scorecard.out_scale == 2) ? ((cfg.motion_profile == "dxo-superraw") ? 4 : 5) : 3;
             heraw_eval::finalize_scorecard_verdict_and_gates(
                 scorecard, reconstruct_any, resident_unique_exposures, min_req_sc);
@@ -18856,6 +18879,8 @@ static int execute_sr_group(
         scorecard.c7_landmark_ev = (double)c7_evidence.landmark_ev;
         scorecard.hdr_white = (double)hdr_white;
         scorecard.photometry_domain = photometry_domain_used;
+        scorecard.engine_requested = engine_requested_lbl;
+        scorecard.engine_used = resolved_engine_used;
         if (!reconstruct_any) {
             scorecard.repeatability_kind = "dataset_only";
             scorecard.n_frames = N;
@@ -20071,6 +20096,14 @@ static int run_cli_impl(int argc, char** argv) {
             else if (v == "middle" || v == "mid") cfg.anchor_mode = -2;
             else if (std::atoi(v.c_str()) >= 1) cfg.anchor_mode = std::atoi(v.c_str());
             else { log_err("Error: unknown --anchor-frame '%s' (expected: auto | first | middle | <1..N>)\n", v.c_str()); return 2; }
+        } else if (a == "--engine" && i + 1 < cli_args.size()) {
+            std::string v = next_s();
+            if (v == "auto" || v == "hq" || v == "standard" || v == "fast-preview") {
+                cfg.engine_mode = v;
+            } else {
+                log_err("Error: unknown --engine '%s' (expected: auto | hq | standard | fast-preview)\n", v.c_str());
+                return 2;
+            }
         } else if (a == "--backend" && i + 1 < cli_args.size()) {
             std::string v = next_s();
             if (v == "auto") cfg.backend = heraw_gpu::BackendPref::AUTO;
@@ -21069,6 +21102,330 @@ static int run_cli_impl(int argc, char** argv) {
         for (const auto& h : cl) paths.push_back(h.path);
 
         PipelineConfig cluster_cfg = cfg;
+        if (cluster_cfg.engine_mode == "fast-preview") {
+            const bool cl_is_xtrans = !cl.empty() && cl[0].is_xtrans;
+            std::string fp_reject;
+            if (cl.empty()) fp_reject = "empty burst";
+            else if (cl_is_xtrans) fp_reject = "X-Trans 6x6 sensor (bayer1x is Bayer-only)";
+            else if (cluster_cfg.has_crop_box) fp_reject = "--crop-box not supported by fast-preview";
+            else if (cluster_cfg.tele_mode > 0) fp_reject = "--tele not supported by fast-preview";
+            else if (cluster_cfg.auto_frame_mode != heraw_autoframe::AutoFrameMode::Off) fp_reject = "--auto-frame not supported by fast-preview";
+            else if (!out_raw_path.empty() || !cluster_cfg.out_raw_1x_path.empty() || emit_raw_in_dir) fp_reject = "RAW/DNG export requires standard/hq pipeline";
+            else if (!out_field_path.empty() || emit_field_in_dir) fp_reject = "field map export requires standard/hq pipeline";
+            else if (!cluster_cfg.dataset_dir.empty() || !cluster_cfg.bus_export_path.empty() ||
+                     cluster_cfg.export_refocus || cluster_cfg.export_parallax_html || cluster_cfg.optics_only) fp_reject = "suite/dataset export requires standard/hq pipeline";
+            else if (cluster_cfg.motion_mode != "standard") fp_reject = "non-standard --motion-mode";
+            else if (cluster_cfg.preset == PipelinePreset::ASTRO) fp_reject = "--preset astro";
+            else if (cluster_cfg.rgb_scale_mode == 3 || !cluster_cfg.out_rgb_1x_path.empty() || emit_rgb_1x_in_dir) fp_reject = "dual 1x+2x RGB output";
+            else {
+                for (const auto& p : paths) {
+                    if (!heraw_fast_preview::is_bayer1x_supported_path(p)) {
+                        fp_reject = "input format is not DNG/NEF (" + heraw_plan::basename_of(p) + ")";
+                        break;
+                    }
+                }
+            }
+            if (fp_reject.empty() && cl.size() >= 2 && cl[0].shutter > 0.0f && cl[0].iso > 0.0f) {
+                const double ap0 = (cl[0].aperture > 0.1f) ? (double)cl[0].aperture : 1.0;
+                const double ev0 = std::log2(((double)cl[0].shutter * (double)cl[0].iso) / (ap0 * ap0));
+                for (size_t fi = 1; fi < cl.size(); ++fi) {
+                    if (cl[fi].shutter > 0.0f && cl[fi].iso > 0.0f) {
+                        const double api = (cl[fi].aperture > 0.1f) ? (double)cl[fi].aperture : ap0;
+                        const double evi = std::log2(((double)cl[fi].shutter * (double)cl[fi].iso) / (api * api));
+                        if (std::fabs(evi - ev0) > 0.25) {
+                            fp_reject = "mixed-exposure AEB burst";
+                            break;
+                        }
+                    }
+                }
+            }
+
+            bool fp_done = false;
+            if (fp_reject.empty()) {
+                std::string fast_out_rgb = out_rgb_path;
+                if (fast_out_rgb.empty() && !out_dir_path.empty()) {
+                    std::string stem = (ci < pick_cluster_stems.size() && !pick_cluster_stems[ci].empty())
+                        ? pick_cluster_stems[ci] : heraw_plan::stem_of(paths[0]);
+                    if (ci >= pick_cluster_stems.size() && clusters.size() > 1) {
+                        char sb[24]; std::snprintf(sb, sizeof(sb), "_grp%02d", global_groups_done + 1);
+                        stem += sb;
+                    }
+                    stem += "_nijinLBS";
+                    char sep = (out_dir_path.find('\\') != std::string::npos) ? '\\' : '/';
+                    std::string base = out_dir_path;
+                    if (!base.empty() && base.back() != '/' && base.back() != '\\') base.push_back(sep);
+                    const char* ext = rgb_format_ext(cluster_cfg.rgb_format);
+                    fast_out_rgb = base + stem + (cluster_cfg.rgb_scale_mode == 15 ? "_1p5x" : (cluster_cfg.rgb_scale_mode == 1 ? "_1x" : "")) + ext;
+                } else if (clusters.size() > 1 && !fast_out_rgb.empty()) {
+                    fast_out_rgb = add_group_suffix(fast_out_rgb, global_groups_done + 1, (int)clusters.size());
+                }
+                if (fast_out_rgb.empty()) {
+                    fp_reject = "no RGB output path";
+                } else {
+                    ensure_parent_dir_utf8(fast_out_rgb);
+                    const heraw_io::RgbFormat eff_fmt = cluster_cfg.explicit_rgb_fmt
+                        ? cluster_cfg.rgb_format
+                        : infer_rgb_format_from_path(fast_out_rgb, cluster_cfg.rgb_format);
+                    const bool want_direct_linear_tiff = (cluster_cfg.preset == PipelinePreset::SCI) &&
+                        (eff_fmt == heraw_io::RgbFormat::TIFF_RAW || eff_fmt == heraw_io::RgbFormat::TIFF_DEFLATE ||
+                         eff_fmt == heraw_io::RgbFormat::TIFF_LZW || eff_fmt == heraw_io::RgbFormat::TIFF_HQ);
+                    const std::string fuse_target = want_direct_linear_tiff ? fast_out_rgb : (fast_out_rgb + ".b1x_tmp.tif");
+                    bayer1x::Result bres;
+                    std::string berr;
+                    const bool fuse_ok = heraw_fast_preview::run_bayer1x_fuse(
+                        fuse_target, paths, cluster_cfg.rgb_scale_mode, std::max(1, cluster_cfg.n_threads), true, bres, berr);
+                    if (!fuse_ok) {
+                        if (!want_direct_linear_tiff) remove_utf8(fuse_target);
+                        fp_reject = berr.empty() ? "bayer1x rejected input" : berr;
+                    } else if (want_direct_linear_tiff) {
+                        fp_done = true;
+                        log_err("[Engine] requested=fast-preview resolved=fast-preview (direct linear TIFF, %dx%d, N=%d, %.3fs).\n",
+                            bres.width, bres.height, bres.frames, bres.wall_ms * 1e-3);
+                    } else {
+                        int rw = 0, rh = 0;
+                        std::vector<uint16_t> lin_u16;
+                        std::string rerr;
+                        if (!heraw_fast_preview::read_bayer1x_linear_tiff_u16(fuse_target, rw, rh, lin_u16, rerr)) {
+                            remove_utf8(fuse_target);
+                            fp_reject = rerr;
+                        } else {
+                            remove_utf8(fuse_target);
+                            // Header-only LibRaw open (<3ms, zero unpack) for exact WB, CCM, flip, and EXIF.
+                            float wb_m[3] = {1.0f, 1.0f, 1.0f};
+                            double cxyz[3][3] = {{0}}, rcam[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+                            int cflip = 0;
+                            {
+                                std::unique_ptr<LibRaw> lr(new LibRaw());
+#ifdef _WIN32
+                                std::wstring wpath = utf8_to_wide(paths[0]);
+                                const int lrc = lr->open_file(wpath.c_str());
+#else
+                                const int lrc = lr->open_file(paths[0].c_str());
+#endif
+                                if (lrc == LIBRAW_SUCCESS) {
+                                    const auto& col = lr->imgdata.color;
+                                    float mr = col.cam_mul[0], mg = col.cam_mul[1], mb = col.cam_mul[2];
+                                    if (mg <= 1e-5f || mr <= 1e-5f || mb <= 1e-5f) {
+                                        mr = col.pre_mul[0]; mg = col.pre_mul[1]; mb = col.pre_mul[2];
+                                    }
+                                    if (mg > 1e-5f && mr > 1e-5f && mb > 1e-5f) {
+                                        wb_m[0] = mr / mg; wb_m[1] = 1.0f; wb_m[2] = mb / mg;
+                                    }
+                                    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+                                        cxyz[r][c] = col.cam_xyz[r][c];
+                                        rcam[r][c] = col.rgb_cam[r][c];
+                                    }
+                                    cflip = lr->imgdata.sizes.flip;
+                                }
+                            }
+                            const auto src_ex = heraw_io::extract_source_exif(paths[0]);
+                            if (src_ex.orientation >= 2 && src_ex.orientation <= 8) {
+                                cflip = heraw_wvdc::exif_orientation_to_libraw_flip(src_ex.orientation);
+                            }
+                            double c2out[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+                            bool has_cxyz = false;
+                            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+                                if (std::fabs(cxyz[r][c]) > 1e-5) has_cxyz = true;
+                            const bool is_adobe = (cluster_cfg.color_space == heraw_io::ColorSpaceMode::ADOBE_RGB);
+                            if (has_cxyz) {
+                                static constexpr double srgb2xyz[3][3] = {
+                                    {0.4124564, 0.3575761, 0.1804375},
+                                    {0.2126729, 0.7151522, 0.0721750},
+                                    {0.0193339, 0.1191920, 0.9503041}
+                                };
+                                static constexpr double adobe2xyz[3][3] = {
+                                    {0.5767309, 0.1855540, 0.1881852},
+                                    {0.2973769, 0.6273491, 0.0752741},
+                                    {0.0270343, 0.0706872, 0.9911085}
+                                };
+                                const auto& t2x = is_adobe ? adobe2xyz : srgb2xyz;
+                                double r2c[3][3] = {{0}};
+                                for (int r = 0; r < 3; ++r) {
+                                    double rsum = 0.0;
+                                    for (int c = 0; c < 3; ++c) {
+                                        for (int k = 0; k < 3; ++k) r2c[r][c] += cxyz[r][k] * t2x[k][c];
+                                        rsum += r2c[r][c];
+                                    }
+                                    if (std::fabs(rsum) > 1e-8) for (int c = 0; c < 3; ++c) r2c[r][c] /= rsum;
+                                }
+                                invert_3x3(r2c, c2out);
+                            } else {
+                                for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) c2out[r][c] = rcam[r][c];
+                            }
+                            float exp_g = std::pow(2.0f, cluster_cfg.ev_offset);
+                            if (cluster_cfg.auto_exposure) {
+                                std::vector<float> lums;
+                                const size_t npix = (size_t)rh * (size_t)rw;
+                                const size_t stride = std::max<size_t>(1u, npix / 16384u);
+                                lums.reserve(16384u);
+                                for (size_t idx = 0; idx < npix; idx += stride) {
+                                    const float r = (float)lin_u16[idx * 3 + 0] * (1.0f / 65535.0f) * wb_m[0];
+                                    const float g = (float)lin_u16[idx * 3 + 1] * (1.0f / 65535.0f) * wb_m[1];
+                                    const float b = (float)lin_u16[idx * 3 + 2] * (1.0f / 65535.0f) * wb_m[2];
+                                    const float y = std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * b);
+                                    if (y > 1e-4f) lums.push_back(y);
+                                }
+                                if (lums.size() >= 64u) {
+                                    const float p50 = quick_percentile(lums, 0.50f);
+                                    const float p99 = quick_percentile(lums, 0.99f);
+                                    const float g_med = 0.16f / std::max(0.005f, p50);
+                                    const float g_hi = 0.96f / std::max(0.05f, p99);
+                                    exp_g *= clamp_f(std::min(g_med, g_hi), 0.5f, 4.0f);
+                                }
+                            }
+                            const float sc0 = (1.0f / 65535.0f) * exp_g;
+                            const float n00 = (float)c2out[0][0] * wb_m[0] * sc0, n01 = (float)c2out[0][1] * wb_m[1] * sc0, n02 = (float)c2out[0][2] * wb_m[2] * sc0;
+                            const float n10 = (float)c2out[1][0] * wb_m[0] * sc0, n11 = (float)c2out[1][1] * wb_m[1] * sc0, n12 = (float)c2out[1][2] * wb_m[2] * sc0;
+                            const float n20 = (float)c2out[2][0] * wb_m[0] * sc0, n21 = (float)c2out[2][1] * wb_m[1] * sc0, n22 = (float)c2out[2][2] * wb_m[2] * sc0;
+                            const int out_H = flip_swaps_axes(cflip) ? rw : rh;
+                            const int out_W = flip_swaps_axes(cflip) ? rh : rw;
+                            const bool do_hl = cluster_cfg.highlight_rolloff;
+                            auto fp_oetf = [is_adobe](float v) noexcept -> uint16_t {
+                                if (v <= 0.0f) return 0u;
+                                if (v >= 1.0f) return 65535u;
+                                const float e = is_adobe
+                                    ? std::pow(v, 256.0f / 563.0f)
+                                    : ((v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f));
+                                return static_cast<uint16_t>(std::lround(clamp_f(e * 65535.0f, 0.0f, 65535.0f)));
+                            };
+                            UninitBuf<uint16_t> out_u16((size_t)out_H * (size_t)out_W * 3u);
+                            parallel_for_rows(rh, std::max(1, cluster_cfg.n_threads), [&](int r0, int r1, int) {
+                                for (int r = r0; r < r1; ++r) {
+                                    const uint16_t* srow = lin_u16.data() + (size_t)r * (size_t)rw * 3u;
+                                    for (int c = 0; c < rw; ++c) {
+                                        const float sr = (float)srow[c * 3 + 0];
+                                        const float sg = (float)srow[c * 3 + 1];
+                                        const float sb = (float)srow[c * 3 + 2];
+                                        float lr = std::max(0.0f, n00 * sr + n01 * sg + n02 * sb);
+                                        float lg = std::max(0.0f, n10 * sr + n11 * sg + n12 * sb);
+                                        float lb = std::max(0.0f, n20 * sr + n21 * sg + n22 * sb);
+                                        if (do_hl) {
+                                            const float pk = std::max(lr, std::max(lg, lb));
+                                            if (pk > 0.78f) {
+                                                const float comp = 0.78f + 0.22f * std::tanh((pk - 0.78f) * (1.0f / 0.22f));
+                                                const float sc = comp / pk;
+                                                lr *= sc; lg *= sc; lb *= sc;
+                                            }
+                                        }
+                                        size_t didx;
+                                        if (cflip == 0) {
+                                            didx = ((size_t)r * (size_t)out_W + (size_t)c) * 3u;
+                                        } else {
+                                            int dr = r, dc = c;
+                                            sensor_to_upright_coords(cflip, r, c, rh, rw, dr, dc);
+                                            didx = ((size_t)dr * (size_t)out_W + (size_t)dc) * 3u;
+                                        }
+                                        out_u16[didx + 0] = fp_oetf(lr);
+                                        out_u16[didx + 1] = fp_oetf(lg);
+                                        out_u16[didx + 2] = fp_oetf(lb);
+                                    }
+                                }
+                            });
+                            lin_u16.clear(); lin_u16.shrink_to_fit();
+                            heraw_io::ExifBundle rot_ex = src_ex;
+                            rot_ex.orientation = 1;
+                            const uint32_t snum = (cluster_cfg.rgb_scale_mode == 15) ? 3u : (cluster_cfg.rgb_scale_mode == 1 ? 1u : 2u);
+                            const uint32_t sden = (cluster_cfg.rgb_scale_mode == 15) ? 2u : 1u;
+                            const heraw_io::ExifBundle rgb_ex = heraw_io::scaled_exif_for_pitch(rot_ex, snum, sden);
+                            const std::string stamp = cluster_cfg.no_tool_exif ? std::string() : (std::string("nijinLBS v") + NIJIN_VERSION + " [fast-preview]");
+                            const int nt_w = std::max(1, cluster_cfg.n_threads);
+                            std::vector<heraw_io::NamedAlphaPlane> no_alphas;
+                            std::function<void(int, int, uint16_t*)> no_gen;
+                            bool wrote_ok = false;
+                            switch (eff_fmt) {
+                                case heraw_io::RgbFormat::PNG16:
+                                    wrote_ok = heraw_io::write_png16_rgb(fast_out_rgb, out_u16.data(), out_H, out_W,
+                                        cluster_cfg.color_space, rgb_ex, stamp, nt_w, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::PNG8:
+                                    wrote_ok = heraw_io::write_png8_rgb(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        cluster_cfg.dither, cluster_cfg.color_space, rgb_ex, stamp, nt_w, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::JPG_444:
+                                    wrote_ok = heraw_io::write_jpeg_444_rgb(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        cluster_cfg.jpg_quality, cluster_cfg.dither, cluster_cfg.color_space, rgb_ex, stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::JXL_VIS:
+                                case heraw_io::RgbFormat::JXL_LOSSLESS:
+                                    wrote_ok = heraw_io::write_jxl_rgb_stream(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        eff_fmt == heraw_io::RgbFormat::JXL_LOSSLESS, cluster_cfg.jxl_distance, cluster_cfg.color_space, rgb_ex, stamp, nt_w, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::JP2_VIS:
+                                case heraw_io::RgbFormat::JP2_LOSSLESS:
+                                    wrote_ok = heraw_io::write_jp2_rgb_tiled(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        eff_fmt == heraw_io::RgbFormat::JP2_LOSSLESS, cluster_cfg.jp2_rate, cluster_cfg.color_space, rgb_ex, stamp, nt_w, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::PSD:
+                                    wrote_ok = heraw_io::write_psd_rgb_stream(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        cluster_cfg.color_space, rgb_ex, stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::WEBP:
+                                    wrote_ok = heraw_io::write_webp_rgb(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        cluster_cfg.dither, cluster_cfg.color_space, rgb_ex, stamp, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::TIFF_LZW:
+                                    wrote_ok = heraw_io::write_tiff_lzw_or_8_rgb(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        true, false, cluster_cfg.color_space, rgb_ex, stamp, nt_w, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::TIFF_8:
+                                    wrote_ok = heraw_io::write_tiff_lzw_or_8_rgb(fast_out_rgb, out_u16.data(), no_gen, out_H, out_W,
+                                        false, cluster_cfg.dither, cluster_cfg.color_space, rgb_ex, stamp, nt_w, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                case heraw_io::RgbFormat::TIFF_RAW:
+                                    wrote_ok = heraw_io::write_tiff16_rgb_with_alphas(fast_out_rgb, out_u16.data(), no_alphas, out_H, out_W,
+                                        false, cluster_cfg.color_space, rgb_ex, stamp, nt_w, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                                default:
+                                    wrote_ok = heraw_io::write_tiff16_rgb_with_alphas(fast_out_rgb, out_u16.data(), no_alphas, out_H, out_W,
+                                        true, cluster_cfg.color_space, rgb_ex, stamp, nt_w, par_wrap, fopen_utf8_wb, remove_utf8, atomic_replace_utf8);
+                                    break;
+                            }
+                            if (!wrote_ok) {
+                                log_err("Error writing fast-preview RGB output to %s\n", fast_out_rgb.c_str());
+                                return 1;
+                            }
+                            fp_done = true;
+                            log_err("[Engine] requested=fast-preview resolved=fast-preview (%s, %dx%d, N=%d, bayer1x=%.3fs, total=%.3fs).\n",
+                                (cluster_cfg.rgb_scale_mode == 15) ? "1.5x" : (cluster_cfg.rgb_scale_mode == 1 ? "1x" : "2x"),
+                                out_W, out_H, bres.frames, bres.wall_ms * 1e-3, elapsed_s(t_u0));
+                        }
+                    }
+                    if (fp_done) {
+                        const std::string fp_mjson = !cluster_cfg.metrics_json_path.empty()
+                            ? ((clusters.size() > 1) ? add_group_suffix(cluster_cfg.metrics_json_path, global_groups_done + 1, 2) : cluster_cfg.metrics_json_path)
+                            : (heraw_fs::replace_ext_utf8(fast_out_rgb) + "_metrics.json");
+                        heraw_eval::BurstSuitabilityScorecard fsc;
+                        fsc.valid = true;
+                        fsc.verdict = "FAST_PREVIEW";
+                        fsc.bottleneck = "none";
+                        fsc.measurement_status = "fast_preview_bayer1x";
+                        fsc.repeatability_kind = "bayer1x_fast_preview";
+                        fsc.engine_requested = "fast-preview";
+                        fsc.engine_used = "fast-preview";
+                        fsc.n_frames = bres.frames;
+                        fsc.unpacked_frames = bres.frames;
+                        fsc.unique_exposures = bres.frames;
+                        fsc.n_even = (bres.frames + 1) / 2;
+                        fsc.n_odd = bres.frames / 2;
+                        fsc.out_scale = (cluster_cfg.rgb_scale_mode == 1) ? 1 : 2;
+                        fsc.out_scale_exact = (cluster_cfg.rgb_scale_mode == 15) ? 1.5 : (double)fsc.out_scale;
+                        fsc.mp_canvas_nominal = 1e-6 * (double)bres.width * (double)bres.height;
+                        fsc.mp_1x = fsc.mp_canvas_nominal / (fsc.out_scale_exact * fsc.out_scale_exact);
+                        ensure_parent_dir_utf8(fp_mjson);
+                        (void)heraw_eval::write_suitability_metrics_json(fp_mjson, fsc);
+                        ++global_groups_done;
+                        continue;
+                    }
+                }
+            }
+            if (!fp_done) {
+                log_err("[Engine] fast-preview fallback -> %s (%s).\n",
+                    cl_is_xtrans ? "xtrans" : "standard",
+                    fp_reject.empty() ? "unsupported input" : fp_reject.c_str());
+                cluster_cfg.engine_requested_orig = "fast-preview";
+                cluster_cfg.engine_mode = "standard";
+            }
+        }
         std::vector<UnpackedFrame> uframes;
         bool cluster_bad = false;
         const bool try_roi_first = (cluster_cfg.has_crop_box || cluster_cfg.tele_mode > 0 ||

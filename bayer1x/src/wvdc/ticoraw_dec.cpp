@@ -26,7 +26,11 @@
 #include <vector>
 
 namespace nijinwvdc {
+#ifdef BAYER1X_PACKET_ONLY
+inline namespace bayer1x_packet_kernels {
+#else
 inline namespace indexed_kernels {
+#endif
 
 using detail::rd_be64_fast;
 using detail::clz64_nz;
@@ -2361,6 +2365,7 @@ NIJIN_NOINLINE NIJIN_TARGET_AVX2 void run_rct_nlt_strip_avx2(
 
 } // namespace
 
+#ifndef BAYER1X_PACKET_ONLY
 bool probe_ticoraw_header(const uint8_t* data, size_t len, TicoRawInfo& info, std::string& err) {
     ParsedR0Header hdr;
     if (!parse_r0_header(data, len, hdr, err)) {
@@ -2784,6 +2789,7 @@ bool decode_ticoraw_bayer(
         data, len, num_threads, bayer_out.data(), probed.width, probed.height,
         info_out, err, nullptr, nullptr);
 }
+#endif // !BAYER1X_PACKET_ONLY
 
 } // namespace nijinwvdc
 
