@@ -2,28 +2,33 @@
 
 **[English](#nijinliteburstsuite-nijinlbs--raw-imaging-suite-v300) · [简体中文](#nijinliteburstsuite-nijinlbs--raw-imaging-suite-v300-1)**
 
-`NijiN.LiteBurstSuite` provides cross-platform Metal / Vulkan / CPU multi-frame RAW processing and native desktop GUIs. Built-in first-party **`nijinWVDC`** (`.NEV`, `.jxs`, Nikon HE/HE\*, Sony ARW6), static `LibRaw 0.23-HE*`, `SVT-JPEG-XS`, and `zlib` are bundled, with optional external dynamic library loading via `--libraw` and `--decoder`.
+`NijiN.LiteBurstSuite` provides cross-platform Metal / Vulkan / CPU multi-frame RAW processing and native desktop GUIs. Built-in first-party **`nijinWVDC v0.4.0`** (`.NEV`, `.jxs`, Nikon HE/HE\*, Sony A7R VI 4-tile ARW6), static `LibRaw 0.23-HE*`, `SVT-JPEG-XS`, `bayer1x`, and `zlib` are bundled, with optional external dynamic library loading via `--libraw` and `--decoder`.
 
 ## Suite Options & Examples
 
 ```sh
-# Fujifilm X-Trans: 3-component lossless LinearRaw DNG + TIFF named physical channels
+# Unified HQ 1.5x (3:2) Kaiser-Sinc SR + 3-channel 1.5x Linear DNG (laptop-friendly 4 GiB stripe streaming)
+./nijinLBS --engine auto --mem-budget-gb 4 --rgb-scale 1.5x --raw-scale 1.5x \
+  --out-raw output/sr15x.dng --out-rgb output/sr15x.tif burst/
+
+# Sub-second Fast Preview (1x / 1.5x / 2x, <0.44 GiB RAM)
+./nijinLBS --engine fast-preview --rgb-scale 1x --out-rgb-1x output/fast1x.tif burst/
+
+# Native-pixel 1.5x Digital Teleconverter with zero-weight auto-framing (+ EXIF DigitalZoomRatio)
+./nijinLBS --tele 1.5x --auto-frame auto --out-rgb output/tele15x.tif burst/
+./nijinLBS --probe-af burst/DSC_0001.NEF
+./nijinLBS --probe-autoframe burst/DSC_0001.NEF
+
+# Dedicated Fujifilm X-Trans 6x6: 3-component lossless LinearRaw DNG + TIFF named physical channels
 ./nijinLBS --out-dir output --emit-raw --emit-rgb --emit-field \
   --raw-format dng-linear --field-mode tiff-alpha --fields motion,phase,focus,sigma burst/
 
 # Pedestrian-free Clean Plate (>=5 frames) / Handheld Virtual ND (>=6 frames via --motion-mode virtual-nd)
 ./nijinLBS --motion-mode clean-plate --clean-sens 1 --out-dir output burst/
 
-# Transient highlight layer + equal-stride Action Strobe
-./nijinLBS --motion-mode strobe --strobe-step 2 --strobe-fade 0.5 \
-  --emit-transient --transient-sigma 3.5 --out-dir output burst/
-
 # Native 1× General-User RAW DNG + 16-bit True-Sampled RGB (>=3 frames) + diagnostic log file
 ./nijinLBS --raw-scale 1x --rgb-scale 1x --rgb-format tiff-hq --log-file output/diag.log \
   --out-raw-1x output/master1x.dng --out-rgb-1x output/true1x.tif burst/
-
-# Self-evaluation metrology (`--eval-self` JSON + stderr telemetry)
-./nijinLBS --backend cpu --rgb-scale 2x --eval-self output/eval.json --out-rgb output/sr2x.tif burst/
 
 # Linear RAW 8× optical metrology & Top-K original RAW triage
 ./nijinLBS --optics-only --optics-report output/lens burst/
@@ -32,9 +37,13 @@
 
 | Option | Values / Purpose |
 |---|---|
-| `--decoder` | `auto` (default: routes `.NEV`, `.jxs`, Nikon HE/HE\*, Sony ARW6 via `nijinWVDC`), `wvdc`, `libraw` |
+| `--engine` | `auto` (default: **HQ** on Bayer `photo` bursts `N>=3` for `1x`/`1.5x`/`2x`, dedicated **X-Trans 6×6** on X-Trans, `standard` otherwise), `hq`, `standard`, `fast-preview` (built-in `bayer1x` `1x`/`1.5x`/`2x` for equal-exposure Bayer DNG/NEF; falls back cleanly if unsupported) |
+| `--decoder` | `auto` (default: routes `.NEV`, `.jxs`, Nikon HE/HE\*, Sony ARW6 including A7R VI via `nijinWVDC v0.4.0`), `wvdc`, `libraw` |
 | `--nev-frames` | Nikon `.NEV` frame range selector: `0-7` (default), `2,5-9`, or `all` |
-| `--rgb-scale` / `--raw-scale` | `2x` (default, gate `≥5` frames), `1x` (general-user native `1×` multi-frame RAW DNG + 16-bit true-sampled RGB + P-G KLT noise refinement, gate `≥3` frames), `both` (emit `2×` and `1×` in one pass) |
+| `--rgb-scale` / `--raw-scale` | `2x` (default, gate `≥5` frames), `1.5x` (fused 20-tap Kaiser-Sinc `3:2` RGB / 3-ch Linear DNG), `1x` (native `1×` multi-frame RAW DNG + 16-bit true-sampled RGB, gate `≥3` frames), `both` (emit `2×` and `1×` in one pass) |
+| `--tele` / `--tele-center` | Native-pixel digital teleconverter: `--tele off\|1.5x\|2x` reconstructs cropped ROI at `1.5×`/`2×` back to exact native sensor resolution `W1×H1` and writes EXIF `DigitalZoomRatio`; `--tele-center <nx,ny>` sets normalized upright center in `[0,1]×[0,1]` (default `0.5,0.5`) |
+| `--auto-frame` / `--auto-frame-plugin` | Zero-weight auto-framing for `--tele`: `off\|af\|auto` (Tier 1 macOS `Vision.framework` / Tier 2 optional sidecar `.dylib`/`.dll`/`.so` via `--auto-frame-plugin` / Tier 0 optical + EXIF AF fallback) |
+| `--probe-af` / `--probe-autoframe` | Zero-RAW-decode JSON probes: `--probe-af <raw>` prints multi-vendor EXIF/MakerNote 2D AF-point & DoF; `--probe-autoframe <raw>` runs embedded-preview + AF + auto-framing probe and exits |
 | `--out-raw-1x` / `--out-rgb-1x` / `--emit-rgb-1x` | Explicit `1×` RAW DNG / `1×` RGB output paths (or `--out-dir` + `--emit-raw` / `--emit-rgb-1x` auto `*_nijinLBS_1x.dng` / `*_nijinLBS_1x.<ext>` emission) |
 | `--rgb-format` | `tiff-deflate` (default 16-bit lossless), `tiff-hq` (visually-lossless 16-bit shot-noise adaptive quantization TIFF, `~0.48×` lossless size), `tiff-lzw`, `tiff-8`, `tiff-raw`, `psd` (16-bit PSD, auto-upgrading `>30,000 px` or `>2 GB` to `.psb`), `jxl` (`--jxl-distance`), `jxl-lossless`, `jp2` (`--jp2-rate`), `jp2-lossless`, `png`, `png-8`, `jpg` (`4:4:4`, `--jpg-quality`), `webp` (`VP8L` lossless), `exr`, `jxs`, `jxs-lossless` |
 | `--lens-profile` | `auto` (default: matches `~/.config/nijin/lenses/`, `<exe_dir>/lenses/*.nlens`, or `./lenses/*.nlens` by EXIF Lens/Body), `off`, or explicit `<path.nlens>` |
@@ -160,7 +169,7 @@ Extracts original-endian `IFD0`, `ExifIFD` (`34665`), and `GPSInfo` (`34853`) fr
 
 ### 4.2 Field Maps & Cross-Platform GPU Acceleration
 - **Physical Field Maps**: Default `--field-mode split` exports `*_field_motion.png` (`*_field_sky.png` in Astro), `*_field_phase.png`, and `*_field_focus.png`; extendable up to 11+ fields in `split`, `rgb`, or `tiff-alpha` modes.
-- **Zero-Dependency GPUs (`--backend auto|gpu|metal|vulkan|cpu`)**: Windows/Linux **Vulkan 1.0** embeds 49 SPIR-V shaders (using driver `vulkan-1.dll` / `libvulkan.so.1`); macOS **Metal** uses native MSL kernels over `MTLResourceStorageModeShared` zero-copy buffers. Explicit `--backend metal`, `--backend vulkan`, or `--backend gpu` fails closed (exit `2` on unsupported OS or exit `1` if the requested GPU backend is unavailable) rather than silently falling back to CPU, whereas `--backend auto` falls back cleanly to CPU `NEON`/`AVX2`.
+- **Zero-Dependency GPUs (`--backend auto|gpu|metal|vulkan|cpu`)**: Windows/Linux **Vulkan 1.0** embeds **51 SPIR-V shaders** (including dedicated Bayer and Fujifilm X-Trans `6×6` kernels and $C^2$ bilateral Cubic B-spline `1×→2×` chroma upsampling, using driver `vulkan-1.dll` / `libvulkan.so.1`); macOS **Metal** uses native MSL kernels over `MTLResourceStorageModeShared` zero-copy buffers. Explicit `--backend metal`, `--backend vulkan`, or `--backend gpu` fails closed (exit `2` on unsupported OS or exit `1` if the requested GPU backend is unavailable) rather than silently falling back to CPU, whereas `--backend auto` falls back cleanly to CPU `NEON`/`AVX2`.
 
 ---
 
@@ -205,7 +214,8 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | **Outputs & Color** | `--out-raw <file.dng>` | - | Single-burst RAW DNG output path |
 | | `--out-rgb <file>` | - | Single-burst 2× RGB path (`.png`/`.exr`/`.jxs`/`.tif`) |
 | | `--out-rgb-1x <file>` | - | Single-burst native 1× 16-bit RGB path |
-| | `--rgb-scale <2x\|1x\|both>` | `2x` | Output resolution scale (`2x` `>=5` frames, `1x` `>=3` frames, or `both`) |
+| | `--raw-scale <2x\|1.5x\|1x\|both>` | `2x` | RAW DNG resolution (`2x`, `1.5x` 3-ch Linear DNG, `1x`, or `both`) |
+| | `--rgb-scale <2x\|1.5x\|1x\|both>` | `2x` | Output RGB resolution scale (`2x` `>=5` frames, `1.5x` fused Kaiser-Sinc, `1x` `>=3` frames, or `both`) |
 | | `--out-field <prefix\|file>` | - | Single-burst physical field output prefix/file |
 | | `--out-dir <dir>` | - | Multi-burst output folder (`<stem>_nijinLBS.<ext>`, 1× `_1x.<ext>`) |
 | | `--emit-raw` / `--emit-rgb` / `--emit-rgb-1x` / `--emit-field` | - | Enable outputs inside `--out-dir` mode |
@@ -219,6 +229,7 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | | `--jxs-bpp <float>` | `10.0` | Target bits-per-pixel for lossy JPEG XS (`3.0..28.0`) |
 | | `--color-space <cs>` | `srgb` | `srgb` or `adobergb` (auto-embeds ICC v2.4) |
 | **Presets & Compute** | `--preset <name>` | `photo` | `photo`, `sci`, `arc`, `astro` |
+| | `--engine <mode>` | `auto` | `auto` (HQ on Bayer `photo` `N>=3`, dedicated X-Trans `6×6` on X-Trans, `standard` otherwise), `hq`, `standard`, `fast-preview` |
 | | `--wizard` | `off` | Terminal 5D scene diagnosis & interactive preset wizard |
 | | `--anchor-frame <sel>` | `auto` | `auto`, `first`, `middle`, or `1..N` |
 | | `--backend <mode>` | `auto` | `auto` (GPU preferred, automatic CPU fallback), `gpu`, `metal` (macOS only, fail-closed), `vulkan` (Windows/Linux only, fail-closed), `cpu` (NEON/AVX2) |
@@ -245,7 +256,10 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | | `--decode-jxs <in> <out>` | - | Decode `.jxs`/`.jxc` back to 16-bit `.png` or `.tif` |
 | | `--threads <N>` | Auto topology | Worker thread count |
 | | `--rgb-format exr` / `--exr-precision` / `--exr-parts` | `half` / `beauty,...` | Multi-Part ZIP OpenEXR 2.0 (`half\|float`; `beauty,fg,bg,scatter,depth,bound_only`) preserving negative linear shadow noise |
-| | `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | - / `full` | Upright `1×` display ROI crop (`2×` DNG & `1×/2×` RGB sliced to exact requested core with DNG `ActiveArea` / `DefaultCropSize`); `--crop-photometry full` uses full-frame landmarks/photometry (`local` uses ROI-only) |
+| | `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | - / `full` | Upright `1×` display ROI crop (`2×` DNG & `1×/1.5×/2×` RGB sliced to exact requested core with DNG `ActiveArea` / `DefaultCropSize`); `--crop-photometry full` uses full-frame landmarks/photometry (`local` uses ROI-only) |
+| | `--tele <off\|1.5x\|2x>` / `--tele-center <nx,ny>` | `off` / `0.5,0.5` | Native-pixel digital teleconverter: crops ROI and reconstructs `1.5×`/`2×` to exact `W1×H1` + writes EXIF `DigitalZoomRatio` |
+| | `--auto-frame <off\|af\|auto>` / `--auto-frame-plugin <path>` | `off` / - | Zero-weight auto-framing for `--tele` (macOS Vision / optional plugin / optical+AF fallback) |
+| | `--probe-af <raw>` / `--probe-autoframe <raw>` | - | Zero-RAW-decode JSON probe for EXIF 2D AF-point/DoF or embedded-preview auto-framing |
 | | `--from-picks <auto\|dop\|xmp>` | - | Harvest burst groups around rated/picked hero sidecars (`.dop` / XMP `Rating>=1`), isolated by camera body serial (`CameraSerialNumber` / `BodySerialNumber`) |
 | | `--rgb-1x-tier <tier>` | `sinc` | `1×` True-RGB continuous solver (`fast\|sinc\|joint`) |
 | | `--streaming` / `--mem-budget-gb <G>` | `auto` / `4` | Zero-temp-disk two-pass Stage 4/5 stripe working-set target (`auto\|on\|off`; warns without aborting when whole-frame canvas + `zstore` exceed `<G>` GiB) |
@@ -263,38 +277,59 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 
 ---
 
-## 6. Native Card-Based Desktop GUI
+## 6. Native Card-Based Desktop GUI & Standalone `bayer1x` CLI
 
-Launch **`NijiN.LiteBurstSuite.app`** on macOS or **`nijinLBS_gui.exe`** on Windows (hot-switchable `zh-CN` / `en-US` and external `.lng` packs, `⌘L` / `Ctrl+L` log export, automatic persistent preferences scoped for CLI/LibRaw paths):
+Launch **`NijiN.LiteBurstSuite.app`** on macOS or **`nijinLBS_gui.exe`** on Windows (hot-switchable `zh-CN` / `en-US` and external `.lng` packs, Engine selector, `1.5×` & Teleconverter/Auto-Framing Sheet, one-click Fast Preview, live delivery file plan, `⌘L` / `Ctrl+L` log export, automatic persistent preferences scoped for CLI/LibRaw paths):
 - **macOS Gatekeeper clearance**: If blocked on first launch from a browser download, run `xattr -rd com.apple.quarantine /Applications/NijiN.LiteBurstSuite.app` (or click **Open Anyway** in **System Settings → Privacy & Security**).
 - **Custom Engine / LibRaw paths**: Auto-discovers bundled `nijinLBS` binary first, with optional override for external shared `LibRaw`.
+
+### Standalone `bayer1x` Ultra-Fast CLI (`bayer1x/`)
+
+For ultra-fast, zero-external-dependency camera-linear Bayer fusion on laptops, workstations, or low-RAM ARM64 devices (`< 0.44 GiB` RAM), build and run [`bayer1x/`](bayer1x/README.md) directly:
+
+```sh
+make -C bayer1x
+# Direct Nikon HE/HE* NEF burst -> camera-linear RGB16 TIFF (1x, 1.5x, or 2x)
+./bayer1x/build/bayer-z8-direct --nef --scale 1x   -j 8 -o fused_1x.tif  burst/*.NEF
+./bayer1x/build/bayer-z8-direct --nef --scale 1.5x -j 8 -o fused_15x.tif burst/*.NEF
+./bayer1x/build/bayer-z8-direct --nef --scale 2x   -j 8 -o fused_2x.tif  burst/*.NEF
+# Pre-decoded uncompressed Bayer DNG burst
+./bayer1x/build/bayer1x-fast --scale 2x -j 8 -o fused_2x.tif burst/*.dng
+```
+
+See [`bayer1x/README.md`](bayer1x/README.md) for the embeddable C++20 static libraries (`libbayer1x.a` / `libbayer1x-nef.a`) and ARM64 cross-compilation targets.
 
 ---
 
 # `NijiN.LiteBurstSuite` (`nijinLBS`) — RAW Imaging Suite (`v3.0.0`)
 
-`NijiN.LiteBurstSuite` 提供跨平台 Metal/Vulkan/CPU 多帧 RAW 处理及原生桌面 GUI。内置第一方 **`nijinWVDC`**（`.NEV`、`.jxs`、Nikon HE/HE\*、Sony ARW6）、静态 `LibRaw 0.23-HE*`、`SVT-JPEG-XS` 与 `zlib`，支持 `--libraw` 与 `--decoder` 切换外部动态库。
+`NijiN.LiteBurstSuite` 提供跨平台 Metal/Vulkan/CPU 多帧 RAW 处理及原生桌面 GUI。内置第一方 **`nijinWVDC v0.4.0`**（`.NEV`、`.jxs`、Nikon HE/HE\*、Sony A7R VI 4 瓦片 ARW6）、静态 `LibRaw 0.23-HE*`、`SVT-JPEG-XS`、`bayer1x` 与 `zlib`，支持 `--libraw` 与 `--decoder` 切换外部动态库。
 
 ## Suite 参数与示例
 
 ```sh
-# Fuji X-Trans，三通道无损 LinearRaw + TIFF 内嵌物理通道
+# 统一高画质 HQ 1.5x (3:2) Kaiser-Sinc 超分 + 三通道 1.5x 线性 DNG（4 GiB 流式内存）
+./nijinLBS --engine auto --mem-budget-gb 4 --rgb-scale 1.5x --raw-scale 1.5x \
+  --out-raw output/sr15x.dng --out-rgb output/sr15x.tif burst/
+
+# 亚秒级极速预览 Fast Preview（1x / 1.5x / 2x，峰值内存 < 0.44 GiB）
+./nijinLBS --engine fast-preview --rgb-scale 1x --out-rgb-1x output/fast1x.tif burst/
+
+# 原生像素 1.5x 数码增距 + 零权重自动构图（写入 EXIF DigitalZoomRatio）
+./nijinLBS --tele 1.5x --auto-frame auto --out-rgb output/tele15x.tif burst/
+./nijinLBS --probe-af burst/DSC_0001.NEF
+./nijinLBS --probe-autoframe burst/DSC_0001.NEF
+
+# 独立富士 X-Trans 6x6：三通道无损 LinearRaw + TIFF 内嵌物理通道
 ./nijinLBS --out-dir output --emit-raw --emit-rgb --emit-field \
   --raw-format dng-linear --field-mode tiff-alpha --fields motion,phase,focus,sigma burst/
 
 # 五帧以上空镜；六帧以上虚拟慢门使用 --motion-mode virtual-nd
 ./nijinLBS --motion-mode clean-plate --clean-sens 1 --out-dir output burst/
 
-# 瞬态高光层和等间隔分身
-./nijinLBS --motion-mode strobe --strobe-step 2 --strobe-fade 0.5 \
-  --emit-transient --transient-sigma 3.5 --out-dir output burst/
-
 # 原生 1× 16-bit 真采样 RGB 强化 + 视觉无损高级压缩 TIFF (HQ) + 会话诊断日志
 ./nijinLBS --rgb-scale 1x --rgb-format tiff-hq --log-file output/diag.log \
   --out-rgb-1x output/true1x.tif burst/
-
-# 自评估计量开关（`--eval-self` JSON + stderr 统计）
-./nijinLBS --backend cpu --rgb-scale 2x --eval-self output/eval.json --out-rgb output/sr2x.tif burst/
 
 # 光学测量及原片快筛
 ./nijinLBS --optics-only --optics-report output/lens burst/
@@ -303,9 +338,13 @@ Launch **`NijiN.LiteBurstSuite.app`** on macOS or **`nijinLBS_gui.exe`** on Wind
 
 | 参数 | 值 / 用途 |
 |---|---|
-| `--decoder` | `auto`（默认：`.NEV`/`.jxs`/Nikon HE/HE\*/Sony ARW6 走 `nijinWVDC`）、`wvdc`、`libraw` |
+| `--engine` | `auto`（默认：Bayer `photo` `N>=3` 走高画质 **HQ**，富士走独立 **X-Trans 6×6**，其余走 `standard`）、`hq`、`standard`、`fast-preview`（内置 `bayer1x` `1x`/`1.5x`/`2x` 极速引擎，不支持场景自动回退） |
+| `--decoder` | `auto`（默认：`.NEV`/`.jxs`/Nikon HE/HE\*/Sony ARW6 含 A7R VI 走 `nijinWVDC v0.4.0`）、`wvdc`、`libraw` |
 | `--nev-frames` | Nikon `.NEV` 视频 RAW 容器帧选择：`0-7`（默认）、`2,5-9` 或 `all` |
-| `--rgb-scale` | `2x`（默认，门槛 `≥5` 张）、`1x`（原生 1× 16-bit 真采样色彩与噪声模型强化，门槛 `≥3` 张）、`both`（单次重建同步输出 2× 与 1×） |
+| `--rgb-scale` / `--raw-scale` | `2x`（默认，门槛 `≥5` 张）、`1.5x`（融合 20 抽头 Kaiser-Sinc `3:2` RGB / 三通道线性 DNG）、`1x`（原生 `1×` 16-bit 真采样，门槛 `≥3` 张）、`both`（同步双出 `2×` 与 `1×`） |
+| `--tele` / `--tele-center` | 原生像素数码增距：`--tele off\|1.5x\|2x` 仅重建裁切视野并输出原生像素分辨率 `W1×H1`，写入 EXIF `DigitalZoomRatio`；`--tele-center <nx,ny>` 指定归一化中心（默认 `0.5,0.5`） |
+| `--auto-frame` / `--auto-frame-plugin` | 配合 `--tele` 的零权重自动构图：`off\|af\|auto`（macOS 调用 `Vision.framework`，支持 `--auto-frame-plugin` 外部插件，跨平台自带光学+AF 回退） |
+| `--probe-af` / `--probe-autoframe` | 零 RAW 解码 JSON 探测：`--probe-af <raw>` 输出跨厂商 EXIF 二维对焦点与景深；`--probe-autoframe <raw>` 输出内嵌预览 + AF + 自动构图框 |
 | `--out-rgb-1x` / `--emit-rgb-1x` | 单组指定 1× RGB 输出路径 / 批量目录模式下导出 `_1x.<ext>` |
 | `--rgb-format` | `tiff-deflate`（默认 16-bit 无损）、`tiff-hq`（16-bit 视觉无损自适应步长量化 TIFF，`~0.48×`）、`tiff-lzw`、`tiff-8`、`tiff-raw`、`psd`（16-bit PSD，超 `30,000 px` 或 `2 GB` 自动升级 `.psb`）、`jxl`（`--jxl-distance`）、`jxl-lossless`、`jp2`（`--jp2-rate`）、`jp2-lossless`、`png`、`png-8`、`jpg`（`4:4:4`，`--jpg-quality`）、`webp`（`VP8L` 无损）、`exr`、`jxs`、`jxs-lossless` |
 | `--lens-profile` | `auto`（默认：按 EXIF 机身/镜头匹配 `~/.config/nijin/lenses/`、`<程序目录>/lenses/*.nlens` 或 `./lenses/*.nlens`）、`off` 或指定 `<path.nlens>` |
@@ -445,7 +484,7 @@ Launch **`NijiN.LiteBurstSuite.app`** on macOS or **`nijinLBS_gui.exe`** on Wind
 4. **五维智能向导（`--wizard` / GUI「智能向导」）**：毫秒级识别「手持星野 / 纯星空 / AEB 包围曝光 / 三脚架稳态 / 局部动体 / 高感弱光」，给出超分潜力分、皇冠最锐帧、首帧快门微震提示与整套推荐参数处方，支持任选第 `1..N` 张作为姿态定格帧。
 
 ### 4.3 零依赖跨平台 GPU 计算加速（`--backend auto|gpu|metal|vulkan|cpu`）
-- **Windows / Linux（`Vulkan`）**：内嵌 49 个预编译 Vulkan 1.0 `SPIR-V` 计算着色器，运行时动态加载显卡驱动自带 `vulkan-1.dll` / `libvulkan.so.1`（NVIDIA / AMD / Intel 独显与核显通用，零外部 SDK/DLL 依赖），完整覆盖 Unified V3（`1×` 与 `2×`）全部 `C13` / Stage 4-5 / `M5-A` / `M5-B` 数学算子与传统兼容算子。
+- **Windows / Linux（`Vulkan`）**：内嵌 **51 个预编译 Vulkan 1.0 `SPIR-V` 计算着色器**（含独立 Bayer 与富士 X-Trans `6×6` 内核及 $C^2$ 双边三次 B 样条 `1×→2×` 色度上采样），运行时动态加载显卡驱动自带 `vulkan-1.dll` / `libvulkan.so.1`（NVIDIA / AMD / Intel 独显与核显通用，零外部 SDK/DLL 依赖），完整覆盖 Unified V3（`1×`、`1.5×` 与 `2×`）全部数学算子。
 - **macOS（`Metal`）**：原生调用 Metal 计算核与 Apple Silicon `MTLResourceStorageModeShared` 统一内存零拷贝缓冲，原生加速 `1×` 与 `2×` Unified V3（18 组跨后端基准 `CPU vs Metal` 实测 `18/18 PASS`，最低 `102.74 dB`、均值 `120.31 dB`）。
 - **显式后端失败即停（Fail-Closed）与自动回退**：显式指定 `--backend metal`（仅 macOS）、`--backend vulkan`（仅 Windows/Linux）或 `--backend gpu` 时，若平台不匹配（退出码 `2`）或请求硬件不可用（退出码 `1`）将直接报错退出，绝不静默降级至 CPU；默认 `--backend auto` 则优先使用可用独显/Metal GPU，并在 APU / Xe2 以下核显或无 GPU 环境自动切换至纯 CPU `NEON` / `AVX2` 管线。
 
@@ -500,7 +539,8 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | **输出与色彩** | `--out-raw <file.dng>` | - | 单组输出 2× RGGB DNG 文件路径 |
 | | `--out-rgb <file>` | - | 单组输出 2× RGB 文件路径（自动按后缀识别 `.png`/`.exr`/`.jxs`/`.tif`） |
 | | `--out-rgb-1x <file>` | - | 单组输出原生 1× 16-bit RGB 文件路径 |
-| | `--rgb-scale <2x\|1x\|both>` | `2x` | RGB 输出倍率：`2x`（超分，门槛 `>=5` 张）、`1x`（真采样 16-bit 强化，门槛 `>=3` 张）、`both`（单次合成同步双出） |
+| | `--raw-scale <2x\|1.5x\|1x\|both>` | `2x` | RAW DNG 输出倍率：`2x`、`1.5x`（三通道线性 DNG）、`1x` 或 `both` |
+| | `--rgb-scale <2x\|1.5x\|1x\|both>` | `2x` | RGB 输出倍率：`2x`（超分，门槛 `>=5` 张）、`1.5x`（融合 Kaiser-Sinc `3:2`）、`1x`（真采样 16-bit 强化，门槛 `>=3` 张）、`both`（单次合成同步双出） |
 | | `--out-field <prefix\|file>` | - | 单组输出 2× 16-bit 物理场图路径/前缀（默认分离输出 `_motion`/`_sky`、`_phase`、`_focus` 三张灰度 PNG） |
 | | `--out-dir <dir>` | - | 批量/多组输出目录（自动命名为 `<首帧名>_nijinLBS.<ext>`，1× 为 `_1x.<ext>`） |
 | | `--emit-raw` / `--emit-rgb` / `--emit-rgb-1x` / `--emit-field` | - | 配合 `--out-dir` 按需开启 RGGB DNG、2× RGB、1× RGB 与 16-bit 物理场图输出 |
@@ -514,6 +554,7 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | | `--jxs-bpp <float>` | `10.0` | `jxs` 高级有损压缩模式的目标每像素比特数（范围 `3.0..28.0`） |
 | | `--color-space <cs>` | `srgb` | `srgb` 或 `adobergb`（自动计算广色域矩阵并内嵌 ICC v2.4 配置文件） |
 | **预设、定格与后端** | `--preset <name>` | `photo` | `photo`（Photo 照片）、`sci`（Sci 科学）、`arc`（Arc 归档）、`astro`（Astro 星空 / 手持星野） |
+| | `--engine <mode>` | `auto` | `auto`（Bayer `photo` `N>=3` 默认高画质 HQ、富士走独立 X-Trans `6×6`、其余走 `standard`）、`hq`、`standard`、`fast-preview` |
 | | `--wizard` | `off` | 启动终端五维场景诊断与智能参数处方向导（支持一键采纳或任选定格帧） |
 | | `--anchor-frame <sel>` | `auto` | 运动主体/天际线定格帧：`auto`（自动最锐帧）、`first`（首帧）、`middle`（中间帧）或 `1..N` 序号 |
 | | `--backend <mode>` | `auto` | `auto`（GPU 优先，无 GPU 自动退回 CPU）、`gpu`、`metal`（仅 macOS，失败即停）、`vulkan`（仅 Windows/Linux，失败即停）、`cpu`（纯 CPU SIMD） |
@@ -544,7 +585,10 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 | | `--decode-jxs <in> <out>` | - | 独立工具模式：将 `.jxs`/`.jxc` 解码为 16-bit `.png` 或 `.tif` |
 | | `--threads <N>` | 自动拓扑 | 并行 CPU 工作线程数 |
 | | `--rgb-format exr` / `--exr-precision` / `--exr-parts` | `half` / `beauty,...` | 基于 `zlib` 的多部件分块 OpenEXR 2.0（`half\|float`；`beauty,fg,bg,scatter,depth,bound_only`），保留线性负噪声 |
-| | `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | - / `full` | 摆正显示方向 `1×` 半开区间裁剪（`2×` DNG 与 `1×/2×` RGB 均输出精确目标尺寸并写入 DNG `ActiveArea` / `DefaultCropSize`）；`--crop-photometry full` 采用全幅测光地标互标定（`local` 仅用裁剪框内像素） |
+| | `--crop-box <x,y,w,h>` / `--crop-photometry <full\|local>` | - / `full` | 摆正显示方向 `1×` 半开区间裁剪（`2×` DNG 与 `1×/1.5×/2×` RGB 均输出精确目标尺寸并写入 DNG `ActiveArea` / `DefaultCropSize`）；`--crop-photometry full` 采用全幅测光地标互标定（`local` 仅用裁剪框内像素） |
+| | `--tele <off\|1.5x\|2x>` / `--tele-center <nx,ny>` | `off` / `0.5,0.5` | 原生像素数码增距：裁切视野并超分至原生像素分辨率 `W1×H1`，同时写入 EXIF `DigitalZoomRatio` |
+| | `--auto-frame <off\|af\|auto>` / `--auto-frame-plugin <path>` | `off` / - | 配合 `--tele` 的零权重自动构图（macOS Vision / 可选外置插件 / 光学+AF 回退） |
+| | `--probe-af <raw>` / `--probe-autoframe <raw>` | - | 零 RAW 解码 JSON 探测：输出 EXIF 二维对焦点/景深或内嵌预览自动构图结果 |
 | | `--from-picks <auto\|dop\|xmp>` | - | 基于 `.dop` 或 XMP 星级选片自动反查同机身（优先读取 `CameraSerialNumber` / `BodySerialNumber` 机身序号，目录作无序号后备）相邻连拍帧 |
 | | `--rgb-1x-tier <tier>` | `sinc` | `1×` 真彩连续求解档（`fast\|sinc\|joint`） |
 | | `--streaming` / `--mem-budget-gb <G>` | `auto` / `4` | 零临时磁盘双遍条带工作集目标（`auto\|on\|off`；常驻底线高于 `<G>` GiB 时打印 `[MemBudget]` 提示并不中断输出） |
@@ -562,9 +606,25 @@ nijinLBS --decode-jxs input_sr2x.jxs decoded_16bit.png
 
 ---
 
-## 6. 配套原生卡片式 GUI 说明
+## 6. 配套原生卡片式 GUI 与独立 `bayer1x` 命令行工具
 
-macOS 端通过 `.dmg` 拖入 **`NijiN.LiteBurstSuite.app`** 运行（支持 `Cmd+Q` 退出、`Cmd+W` 关窗、`Cmd+L` 导出日志、Dock 拖放与中英文 `.lng` 热切换），Windows 端双击 `nijinLBS_gui.exe`：
+macOS 端通过 `.dmg` 拖入 **`NijiN.LiteBurstSuite.app`** 运行（支持引擎选择、`1.5×` 与数码增距/自动构图面板、不污染偏好的一键极速预览、实时交付清单、`Cmd+Q` 退出、`Cmd+W` 关窗、`Cmd+L` 导出日志、Dock 拖放与中英文 `.lng` 热切换），Windows 端双击 `nijinLBS_gui.exe`：
 - **macOS 首次下载解冻（Gatekeeper 隔离属性移除）**：若首次启动提示“已损坏”或“无法验证开发者”，在终端执行 `xattr -rd com.apple.quarantine /Applications/NijiN.LiteBurstSuite.app`（或在「系统设置 → 隐私与安全性」底部点「仍要打开」）即可永久放行。
-- **格式与选项自动记忆**：自动持久化保存格式、缩放倍率、语言、EXIF 印记开关、CPU/GPU 拓扑策略及微调旋钮，下次打开自动恢复。
-- **引擎与解码器路径自定义**：自动发现同包内嵌 `nijinLBS` / `nijinLBS.exe` 与内置 **`nijinWVDC + LibRaw 0.23.0-Snapshot202611`**（支持 `.NEV`、`.jxs`、Nikon HE/HE\* 与 Sony ARW6），也可按需指定外部动态库覆盖。
+- **格式与选项自动记忆**：自动持久化保存引擎、格式、缩放倍率、语言、EXIF 印记开关、CPU/GPU 拓扑策略及微调旋钮，下次打开自动恢复。
+- **引擎与解码器路径自定义**：自动发现同包内嵌 `nijinLBS` / `nijinLBS.exe` 与内置 **`nijinWVDC v0.4.0 + LibRaw 0.23.0-Snapshot202611`**（支持 `.NEV`、`.jxs`、Nikon HE/HE\* 与 Sony A7R VI ARW6），也可按需指定外部动态库覆盖。
+
+### 独立 `bayer1x` 极速命令行与静态库（`bayer1x/`）
+
+若需在轻薄本、工作站或低内存 ARM64 嵌入式设备上以极低内存（`< 0.44 GiB`）运行零外部依赖相机线性 Bayer 融合，可直接编译并调用 [`bayer1x/`](bayer1x/README.md)：
+
+```sh
+make -C bayer1x
+# 直读 Nikon HE/HE* NEF 连拍 -> 相机线性 16-bit RGB TIFF（1x / 1.5x / 2x）
+./bayer1x/build/bayer-z8-direct --nef --scale 1x   -j 8 -o fused_1x.tif  burst/*.NEF
+./bayer1x/build/bayer-z8-direct --nef --scale 1.5x -j 8 -o fused_15x.tif burst/*.NEF
+./bayer1x/build/bayer-z8-direct --nef --scale 2x   -j 8 -o fused_2x.tif  burst/*.NEF
+# 未压缩拜耳 DNG 连拍直出
+./bayer1x/build/bayer1x-fast --scale 2x -j 8 -o fused_2x.tif burst/*.dng
+```
+
+可嵌入 C++20 静态库（`libbayer1x.a` / `libbayer1x-nef.a`）及 ARM64 交叉编译目标详见 [`bayer1x/README.md`](bayer1x/README.md)。
