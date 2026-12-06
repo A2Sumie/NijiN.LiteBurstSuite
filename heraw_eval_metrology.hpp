@@ -2285,6 +2285,7 @@ struct BurstSuitabilityScorecard {
     int n_even = 0;
     int n_odd = 0;
     int out_scale = 1;
+    double out_scale_exact = 0.0; // >0 overrides integer out_scale for rational scales (e.g. 1.5)
     int patches_used = 0;
     double n_eff_p15 = 0.0;
     double n_eff_median = 0.0;
@@ -2351,7 +2352,8 @@ inline BurstSuitabilityScorecard evaluate_streaming_suitability_scorecard(
     double sensor_pitch_um = 0.0,
     double fnum_aperture = 0.0,
     double loo_chi2 = -1.0,
-    int unpacked_frames = 0
+    int unpacked_frames = 0,
+    double out_scale_override = 0.0
 ) {
     BurstSuitabilityScorecard sc;
     sc.n_frames = acc.n_even_frames + acc.n_odd_frames;
@@ -2364,8 +2366,9 @@ inline BurstSuitabilityScorecard evaluate_streaming_suitability_scorecard(
         sc.n_odd = 0;
     }
     sc.out_scale = acc.out_scale;
+    sc.out_scale_exact = (out_scale_override > 0.0) ? out_scale_override : (double)acc.out_scale;
     sc.mp_1x = ((double)acc.H1 * (double)acc.W1) * 1e-6;
-    sc.mp_canvas_nominal = sc.mp_1x * (double)(sc.out_scale * sc.out_scale);
+    sc.mp_canvas_nominal = sc.mp_1x * sc.out_scale_exact * sc.out_scale_exact;
     sc.loo_chi2_measured = (sc.unpacked_frames >= 2 && loo_chi2 > 0.0 && std::isfinite(loo_chi2));
     sc.loo_chi2_all = sc.loo_chi2_measured ? loo_chi2 : 0.0;
 
@@ -2453,10 +2456,11 @@ inline BurstSuitabilityScorecard evaluate_streaming_suitability_scorecard(
             }
             const EsfrMtfReport es = measure_esfr_mtf50(edge_l.data(), 64, 64);
             if (es.valid) {
-                sc.esfr_mtf50_cy_1x = es.mtf50_cy_px * (double)acc.out_scale;
+                sc.esfr_mtf50_cy_1x = es.mtf50_cy_px * sc.out_scale_exact;
                 sc.esfr_overshoot_pct = es.overshoot_pct;
             }
-            sc.residual_fringe_1x_px = measure_rgb_edge_fringe_1x_px(edge_rgb.data(), 64, 64, acc.out_scale);
+            sc.residual_fringe_1x_px = measure_rgb_edge_fringe_1x_px(edge_rgb.data(), 64, 64, acc.out_scale)
+                * ((double)acc.out_scale / std::max(0.5, sc.out_scale_exact));
         }
     }
 
@@ -2809,7 +2813,8 @@ inline void finalize_scorecard_verdict_and_gates(
     int min_req_frames
 ) {
     sc.unique_exposures = std::max(1, unique_exposures);
-    sc.mp_canvas_nominal = sc.mp_1x * (double)(sc.out_scale * sc.out_scale);
+    const double eff_sc = (sc.out_scale_exact > 0.0) ? sc.out_scale_exact : (double)sc.out_scale;
+    sc.mp_canvas_nominal = sc.mp_1x * eff_sc * eff_sc;
     if (!reconstruct_any || sc.unique_exposures <= 1 || sc.patches_used < 2) {
         sc.valid = true;
         sc.measurement_status = !reconstruct_any
@@ -2926,9 +2931,16 @@ inline bool write_suitability_metrics_json(const std::string& utf8_path, const B
        << "  \"unpacked_frames\": " << sc.unpacked_frames << ",\n"
        << "  \"unique_exposures\": " << (sc.unique_exposures > 0 ? sc.unique_exposures : sc.n_frames) << ",\n"
        << "  \"n_even\": " << sc.n_even << ",\n"
-       << "  \"n_odd\": " << sc.n_odd << ",\n"
-       << "  \"out_scale\": " << sc.out_scale << ",\n"
-       << "  \"patches_used\": " << sc.patches_used << ",\n"
+       << "  \"n_odd\": " << sc.n_odd << ",\n";
+    if (sc.out_scale_exact > 0.0 && std::fabs(sc.out_scale_exact - std::round(sc.out_scale_exact)) > 1e-4) {
+        std::ostringstream scs;
+        scs.precision(3);
+        scs << sc.out_scale_exact;
+        ss << "  \"out_scale\": " << scs.str() << ",\n";
+    } else {
+        ss << "  \"out_scale\": " << sc.out_scale << ",\n";
+    }
+    ss << "  \"patches_used\": " << sc.patches_used << ",\n"
        << "  \"n_eff_p15\": " << sc.n_eff_p15 << ",\n"
        << "  \"n_eff_median\": " << sc.n_eff_median << ",\n"
        << "  \"snr_gain_db\": " << sc.snr_gain_db << ",\n"

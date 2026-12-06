@@ -13,6 +13,8 @@
 #include "heraw_brand_assets.hpp"
 #include "heraw_gui_i18n.hpp"
 #include "heraw_version.hpp"
+#define HERAW_PREVIEW_NO_LIBJPEG
+#include "heraw_preview_jpeg.hpp"
 
 namespace {
 
@@ -2003,6 +2005,141 @@ static NSUserDefaults* nijinPrefs(void) {
     return ud;
 }
 
+@interface NijiFramingOverlayView : NSView
+@property (strong) NSImage* previewImage;
+@property (assign) BOOL hasAf;
+@property (assign) double afX, afY, afW, afH;
+@property (assign) BOOL hasSubj;
+@property (assign) double subjX, subjY, subjW, subjH;
+@property (assign) double cropX, cropY, cropW, cropH;
+@property (assign) BOOL dragging;
+@property (assign) NSPoint dragOffsetNorm;
+@property (copy) void (^onCropChanged)(double cx, double cy);
+@end
+
+@implementation NijiFramingOverlayView
+- (BOOL)isFlipped { return YES; }
+
+- (NSRect)imageDisplayRect {
+    NSRect b = NSInsetRect(self.bounds, 10.0, 10.0);
+    if (!self.previewImage || self.previewImage.size.width <= 0 || self.previewImage.size.height <= 0) {
+        return b;
+    }
+    NSSize isz = self.previewImage.size;
+    double sx = b.size.width / isz.width;
+    double sy = b.size.height / isz.height;
+    double s = std::min(sx, sy);
+    double w = isz.width * s;
+    double h = isz.height * s;
+    return NSMakeRect(b.origin.x + 0.5 * (b.size.width - w), b.origin.y + 0.5 * (b.size.height - h), w, h);
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [[NSColor colorWithCalibratedWhite:0.10 alpha:1.0] setFill];
+    NSRectFill(self.bounds);
+    NSRect ir = [self imageDisplayRect];
+    if (self.previewImage) {
+        [self.previewImage drawInRect:ir fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
+    }
+    NSRect cr = NSMakeRect(ir.origin.x + self.cropX * ir.size.width,
+                           ir.origin.y + self.cropY * ir.size.height,
+                           self.cropW * ir.size.width,
+                           self.cropH * ir.size.height);
+    [[NSColor colorWithCalibratedWhite:0.0 alpha:0.46] setFill];
+    NSRectFillUsingOperation(NSMakeRect(ir.origin.x, ir.origin.y, ir.size.width, std::max(0.0, (double)(cr.origin.y - ir.origin.y))), NSCompositingOperationSourceOver);
+    NSRectFillUsingOperation(NSMakeRect(ir.origin.x, NSMaxY(cr), ir.size.width, std::max(0.0, (double)(NSMaxY(ir) - NSMaxY(cr)))), NSCompositingOperationSourceOver);
+    NSRectFillUsingOperation(NSMakeRect(ir.origin.x, cr.origin.y, std::max(0.0, (double)(cr.origin.x - ir.origin.x)), cr.size.height), NSCompositingOperationSourceOver);
+    NSRectFillUsingOperation(NSMakeRect(NSMaxX(cr), cr.origin.y, std::max(0.0, (double)(NSMaxX(ir) - NSMaxX(cr))), cr.size.height), NSCompositingOperationSourceOver);
+
+    if (self.hasSubj && self.subjW > 0.01 && self.subjH > 0.01) {
+        NSRect sr = NSMakeRect(ir.origin.x + self.subjX * ir.size.width,
+                               ir.origin.y + self.subjY * ir.size.height,
+                               self.subjW * ir.size.width,
+                               self.subjH * ir.size.height);
+        NSBezierPath* sp = [NSBezierPath bezierPathWithRect:sr];
+        CGFloat dash[2] = {5.0, 3.0};
+        [sp setLineDash:dash count:2 phase:0.0];
+        [sp setLineWidth:1.6];
+        [[NSColor colorWithCalibratedRed:0.15 green:0.85 blue:0.95 alpha:0.92] setStroke];
+        [sp stroke];
+    }
+    if (self.hasAf) {
+        CGFloat ax = ir.origin.x + self.afX * ir.size.width;
+        CGFloat ay = ir.origin.y + self.afY * ir.size.height;
+        [[NSColor colorWithCalibratedRed:0.98 green:0.68 blue:0.12 alpha:0.95] setStroke];
+        if (self.afW > 0.005 && self.afH > 0.005) {
+            NSRect ar = NSMakeRect(ax - 0.5 * self.afW * ir.size.width,
+                                   ay - 0.5 * self.afH * ir.size.height,
+                                   self.afW * ir.size.width,
+                                   self.afH * ir.size.height);
+            NSBezierPath* ap = [NSBezierPath bezierPathWithRect:ar];
+            [ap setLineWidth:1.8];
+            [ap stroke];
+        }
+        NSBezierPath* ch = [NSBezierPath bezierPath];
+        [ch moveToPoint:NSMakePoint(ax - 8.0, ay)];
+        [ch lineToPoint:NSMakePoint(ax + 8.0, ay)];
+        [ch moveToPoint:NSMakePoint(ax, ay - 8.0)];
+        [ch lineToPoint:NSMakePoint(ax, ay + 8.0)];
+        [ch setLineWidth:1.8];
+        [ch stroke];
+    }
+    NSBezierPath* bp = [NSBezierPath bezierPathWithRect:cr];
+    [bp setLineWidth:2.0];
+    [[NSColor colorWithCalibratedWhite:1.0 alpha:0.95] setStroke];
+    [bp stroke];
+    NSBezierPath* g3 = [NSBezierPath bezierPath];
+    for (int k = 1; k <= 2; ++k) {
+        CGFloat gx = cr.origin.x + (cr.size.width * k) / 3.0;
+        CGFloat gy = cr.origin.y + (cr.size.height * k) / 3.0;
+        [g3 moveToPoint:NSMakePoint(gx, cr.origin.y)];
+        [g3 lineToPoint:NSMakePoint(gx, NSMaxY(cr))];
+        [g3 moveToPoint:NSMakePoint(cr.origin.x, gy)];
+        [g3 lineToPoint:NSMakePoint(NSMaxX(cr), gy)];
+    }
+    [g3 setLineWidth:0.8];
+    [[NSColor colorWithCalibratedWhite:1.0 alpha:0.35] setStroke];
+    [g3 stroke];
+}
+
+- (void)updateCropFromPoint:(NSPoint)pt initial:(BOOL)initial {
+    NSRect ir = [self imageDisplayRect];
+    if (ir.size.width < 10.0 || ir.size.height < 10.0) return;
+    double nx = (pt.x - ir.origin.x) / ir.size.width;
+    double ny = (pt.y - ir.origin.y) / ir.size.height;
+    if (initial) {
+        self.dragOffsetNorm = NSMakePoint(nx - (self.cropX + 0.5 * self.cropW), ny - (self.cropY + 0.5 * self.cropH));
+        if (std::fabs(self.dragOffsetNorm.x) > 0.5 * self.cropW || std::fabs(self.dragOffsetNorm.y) > 0.5 * self.cropH) {
+            self.dragOffsetNorm = NSZeroPoint;
+        }
+    }
+    double cx = std::clamp(nx - self.dragOffsetNorm.x, 0.5 * self.cropW, 1.0 - 0.5 * self.cropW);
+    double cy = std::clamp(ny - self.dragOffsetNorm.y, 0.5 * self.cropH, 1.0 - 0.5 * self.cropH);
+    self.cropX = cx - 0.5 * self.cropW;
+    self.cropY = cy - 0.5 * self.cropH;
+    [self setNeedsDisplay:YES];
+    if (self.onCropChanged) self.onCropChanged(cx, cy);
+}
+
+- (void)mouseDown:(NSEvent*)ev {
+    NSPoint pt = [self convertPoint:ev.locationInWindow fromView:nil];
+    self.dragging = YES;
+    [self updateCropFromPoint:pt initial:YES];
+}
+
+- (void)mouseDragged:(NSEvent*)ev {
+    if (!self.dragging) return;
+    NSPoint pt = [self convertPoint:ev.locationInWindow fromView:nil];
+    [self updateCropFromPoint:pt initial:NO];
+}
+
+- (void)mouseUp:(NSEvent*)ev {
+    (void)ev;
+    self.dragging = NO;
+}
+@end
+
 // ============================================================================
 // Main Controller (AppDelegate)
 // ============================================================================
@@ -2100,6 +2237,12 @@ static NSUserDefaults* nijinPrefs(void) {
 
 @property (strong) NSButton* chkEmitRgb;
 @property (strong) NSSegmentedControl* segRgbScale;
+@property (strong) NSPopUpButton* popTeleMode;
+@property (strong) NSPopUpButton* popAutoFrame;
+@property (strong) NSButton* btnFramePreview;
+@property (assign) BOOL teleCenterCustom;
+@property (assign) double teleCenterX;
+@property (assign) double teleCenterY;
 @property (strong) NSPopUpButton* popRgbFmt;
 @property (strong) NSTextField* lblBppCap;
 @property (strong) NSTextField* edtJxsBpp;
@@ -2586,7 +2729,15 @@ static void selectCodeInPop(NSPopUpButton* pop, NSArray<NSString*>* codes, NSStr
 }
 
 static NSArray<NSString*>* rgbScaleCodes(void) {
-    return @[@"2x", @"1x", @"both"];
+    return @[@"2x", @"1x", @"both", @"1.5x"];
+}
+
+static NSArray<NSString*>* teleModeCodes(void) {
+    return @[@"off", @"1.5x", @"2x"];
+}
+
+static NSArray<NSString*>* autoFrameModeCodes(void) {
+    return @[@"off", @"af", @"auto"];
 }
 
 static NSArray<NSString*>* fieldModeCodes(void) {
@@ -2626,6 +2777,140 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     [self.popLensProfile removeAllItems];
     [self.popLensProfile addItemsWithTitles:[self lensProfilePopupTitles]];
     if (sel >= 0 && sel < self.popLensProfile.numberOfItems) [self.popLensProfile selectItemAtIndex:sel];
+}
+
+- (void)onOpenFramingSheet:(id)sender {
+    (void)sender;
+    BurstGroupModel* grp = [self selectedBurstGroup] ?: self.burstGroups.firstObject;
+    NSString* rawPath = nil;
+    if (grp && grp.frames.count > 0) {
+        for (FrameDiagItem* fi in grp.frames) {
+            if (fi.isCrown && fi.fullPath.length > 0) { rawPath = fi.fullPath; break; }
+        }
+        if (!rawPath) rawPath = grp.frames.firstObject.fullPath;
+    } else if (self.rawInputPaths.count > 0) {
+        rawPath = self.rawInputPaths.firstObject;
+    }
+    if (rawPath.length == 0) {
+        NSBeep();
+        return;
+    }
+
+    // 1) Zero-RAW-decode embedded preview JPEG extraction (<5 ms)
+    std::vector<uint8_t> jpegBytes;
+    int orient = 1;
+    std::string jsrc;
+    NSImage* img = nil;
+    if (heraw_preview::extract_embedded_jpeg_bytes([rawPath UTF8String], jpegBytes, orient, jsrc) && !jpegBytes.empty()) {
+        NSData* data = [NSData dataWithBytes:jpegBytes.data() length:jpegBytes.size()];
+        img = [[NSImage alloc] initWithData:data];
+    }
+
+    // 2) Probe EXIF AF + Tier 1 macOS Vision / Tier 0 subject box via bundled CLI (--probe-autoframe)
+    NSString* curTele = selectedCodeInPop(self.popTeleMode, teleModeCodes(), @"off");
+    NSString* probeTele = [curTele isEqualToString:@"2x"] ? @"2x" : @"1.5x";
+    BOOL hasAf = NO, hasSubj = NO;
+    double afX = 0.5, afY = 0.5, afW = 0.0, afH = 0.0;
+    double subjX = 0.25, subjY = 0.25, subjW = 0.5, subjH = 0.5;
+    double recCx = self.teleCenterCustom ? self.teleCenterX : 0.5;
+    double recCy = self.teleCenterCustom ? self.teleCenterY : 0.5;
+    NSString* backendInfo = @"preview";
+
+    NSString* cli = [self autoDetectCliPath:YES];
+    if (cli.length > 0) {
+        NSTask* pt = [[NSTask alloc] init];
+        pt.executableURL = [NSURL fileURLWithPath:cli];
+        pt.arguments = @[@"--probe-autoframe", rawPath, @"--tele", probeTele, @"--auto-frame", @"auto"];
+        NSPipe* op = [NSPipe pipe];
+        pt.standardOutput = op;
+        pt.standardError = [NSPipe pipe];
+        @try {
+            if ([pt launchAndReturnError:nil]) {
+                NSData* outData = [[op fileHandleForReading] readDataToEndOfFile];
+                [pt waitUntilExit];
+                if (outData.length > 2) {
+                    NSDictionary* j = [NSJSONSerialization JSONObjectWithData:outData options:0 error:nil];
+                    if ([j isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary* jAf = j[@"af_2d"];
+                        if ([jAf isKindOfClass:[NSDictionary class]] && [jAf[@"valid"] boolValue]) {
+                            hasAf = YES;
+                            afX = [jAf[@"upright_x"] doubleValue];
+                            afY = [jAf[@"upright_y"] doubleValue];
+                            afW = [jAf[@"upright_w"] doubleValue];
+                            afH = [jAf[@"upright_h"] doubleValue];
+                        }
+                        NSDictionary* jSub = j[@"subject_box"];
+                        if ([jSub isKindOfClass:[NSDictionary class]] && [jSub[@"valid"] boolValue]) {
+                            hasSubj = YES;
+                            subjX = [jSub[@"x"] doubleValue];
+                            subjY = [jSub[@"y"] doubleValue];
+                            subjW = [jSub[@"w"] doubleValue];
+                            subjH = [jSub[@"h"] doubleValue];
+                        }
+                        NSDictionary* jTc = j[@"tele_center"];
+                        if (!self.teleCenterCustom && [jTc isKindOfClass:[NSDictionary class]]) {
+                            recCx = [jTc[@"x"] doubleValue];
+                            recCy = [jTc[@"y"] doubleValue];
+                        }
+                        if ([j[@"backend"] isKindOfClass:[NSString class]]) {
+                            backendInfo = [NSString stringWithFormat:@"%@ (%.0fms)", j[@"backend"], [j[@"detect_ms"] doubleValue]];
+                        }
+                    }
+                }
+            }
+        } @catch (NSException*) {}
+    }
+
+    // 3) Present lightweight interactive framing dialog
+    NSPanel* panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 660, 500)
+                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    panel.title = [NSString stringWithFormat:@"Composition & Tele Framing — %@", [rawPath lastPathComponent]];
+    NSView* cv = panel.contentView;
+    double winFrac = [probeTele isEqualToString:@"2x"] ? 0.5 : (2.0 / 3.0);
+    __block double curCx = std::clamp(recCx, 0.5 * winFrac, 1.0 - 0.5 * winFrac);
+    __block double curCy = std::clamp(recCy, 0.5 * winFrac, 1.0 - 0.5 * winFrac);
+
+    NijiFramingOverlayView* ov = [[NijiFramingOverlayView alloc] initWithFrame:NSMakeRect(12, 54, 636, 434)];
+    ov.previewImage = img;
+    ov.hasAf = hasAf; ov.afX = afX; ov.afY = afY; ov.afW = afW; ov.afH = afH;
+    ov.hasSubj = hasSubj; ov.subjX = subjX; ov.subjY = subjY; ov.subjW = subjW; ov.subjH = subjH;
+    ov.cropW = winFrac; ov.cropH = winFrac;
+    ov.cropX = curCx - 0.5 * winFrac;
+    ov.cropY = curCy - 0.5 * winFrac;
+    [cv addSubview:ov];
+
+    NSTextField* lblInfo = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ | %@ center=(%.3f, %.3f) — Drag box to reframe",
+        backendInfo, probeTele, curCx, curCy]];
+    lblInfo.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+    lblInfo.frame = NSMakeRect(14, 18, 420, 20);
+    [cv addSubview:lblInfo];
+
+    ov.onCropChanged = ^(double cx, double cy) {
+        curCx = cx; curCy = cy;
+        lblInfo.stringValue = [NSString stringWithFormat:@"%@ | %@ center=(%.3f, %.3f)", backendInfo, probeTele, cx, cy];
+    };
+
+    NSButton* btnCancel = [NSButton buttonWithTitle:@"Cancel" target:NSApp action:@selector(abortModal)];
+    btnCancel.frame = NSMakeRect(466, 12, 84, 30);
+    [cv addSubview:btnCancel];
+    NSButton* btnApply = [NSButton buttonWithTitle:@"Apply" target:NSApp action:@selector(stopModal)];
+    btnApply.keyEquivalent = @"\r";
+    btnApply.frame = NSMakeRect(558, 12, 90, 30);
+    [cv addSubview:btnApply];
+
+    NSModalResponse resp = [NSApp runModalForWindow:panel];
+    [panel orderOut:nil];
+    if (resp == NSModalResponseStop) {
+        self.teleCenterCustom = YES;
+        self.teleCenterX = curCx;
+        self.teleCenterY = curCy;
+        if (self.popTeleMode && self.popTeleMode.indexOfSelectedItem == 0) {
+            [self.popTeleMode selectItemAtIndex:1]; // default to 1.5x when applying custom tele framing
+        }
+        [self syncAllUiState];
+    }
 }
 
 - (void)onBrowseLensProfile:(id)sender {
@@ -7664,10 +7949,30 @@ static NSArray<NSString*>* olpfModeCodes(void) {
         (self.chkExportRefocus && self.chkExportRefocus.state == NSControlStateValueOn) ||
         (self.chkExportParallax && self.chkExportParallax.state == NSControlStateValueOn);
     if (effRgb || wantCanvasConsumer || ![scCode isEqualToString:@"2x"]) {
-        [a addObjectsFromArray:@[@"--rgb-scale", scCode]];
+        NSString* teleCode = selectedCodeInPop(self.popTeleMode, teleModeCodes(), @"off");
+        if ([teleCode isEqualToString:@"off"]) {
+            [a addObjectsFromArray:@[@"--rgb-scale", scCode]];
+        }
     }
     if (wantRaw && ![scCode isEqualToString:@"2x"]) {
-        [a addObjectsFromArray:@[@"--raw-scale", scCode]];
+        NSString* teleCode = selectedCodeInPop(self.popTeleMode, teleModeCodes(), @"off");
+        if ([teleCode isEqualToString:@"off"]) {
+            [a addObjectsFromArray:@[@"--raw-scale", scCode]];
+        }
+    }
+    {
+        NSString* teleCode = selectedCodeInPop(self.popTeleMode, teleModeCodes(), @"off");
+        NSString* afCode = selectedCodeInPop(self.popAutoFrame, autoFrameModeCodes(), @"off");
+        if (![teleCode isEqualToString:@"off"]) {
+            [a addObjectsFromArray:@[@"--tele", teleCode]];
+            if (self.teleCenterCustom) {
+                [a addObjectsFromArray:@[@"--tele-center",
+                    [NSString stringWithFormat:@"%.4f,%.4f", self.teleCenterX, self.teleCenterY]]];
+            }
+        }
+        if (![afCode isEqualToString:@"off"]) {
+            [a addObjectsFromArray:@[@"--auto-frame", afCode]];
+        }
     }
     if (self.edtJxsBpp.stringValue.length > 0) {
         [a addObjectsFromArray:@[@"--jxs-bpp", self.edtJxsBpp.stringValue]];
@@ -8263,7 +8568,11 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     ];
     NSString* curRgbCode = [self selectedRgbFormatCode];
     BOOL isExrFmt = [curRgbCode isEqualToString:@"exr"];
-    CGFloat rcptTop = isExrFmt ? (c3Y + 275.0) : (c3Y + 246.0);
+    CGFloat frameRowY = isExrFmt ? (c3Y + 271.0) : (c3Y + 244.0);
+    if (self.popTeleMode)     self.popTeleMode.frame     = NSMakeRect(14, frameRowY, 98, 24);
+    if (self.popAutoFrame)    self.popAutoFrame.frame    = NSMakeRect(116, frameRowY, 108, 24);
+    if (self.btnFramePreview) self.btnFramePreview.frame = NSMakeRect(228, frameRowY, rdW - 242, 24);
+    CGFloat rcptTop = frameRowY + 30.0;
     self.rightDockView.dividerLines = @[
         [NSValue valueWithRect:NSMakeRect(14, 102, rdW - 28, 1)],
         [NSValue valueWithRect:NSMakeRect(14, c3Y + 90, rdW - 28, 1)],
@@ -8878,9 +9187,25 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     setSegLabels(self.segRgbScale, @[
         heraw_i18n::tr_ns("t1.scale_2x"),
         heraw_i18n::tr_ns("t1.scale_1x"),
-        heraw_i18n::tr_ns("t1.scale_both")
+        heraw_i18n::tr_ns("t1.scale_both"),
+        heraw_i18n::tr_ns("t1.scale_15x")
     ]);
     self.segRgbScale.toolTip = heraw_i18n::tr_ns("t1.scale_tip");
+    if (self.popTeleMode) {
+        setPopupTitles(self.popTeleMode, @[
+            heraw_i18n::tr_ns("t1.tele_off"),
+            heraw_i18n::tr_ns("t1.tele_15x"),
+            heraw_i18n::tr_ns("t1.tele_2x")
+        ]);
+    }
+    if (self.popAutoFrame) {
+        setPopupTitles(self.popAutoFrame, @[
+            heraw_i18n::tr_ns("t1.af_off"),
+            heraw_i18n::tr_ns("t1.af_point"),
+            heraw_i18n::tr_ns("t1.af_auto")
+        ]);
+    }
+    if (self.btnFramePreview) self.btnFramePreview.title = heraw_i18n::tr_ns("t1.compose_btn");
     setPopupTitles(self.popRgbFmt, rgbFormatTitles());
     setPopupTitles(self.popExrPrec, @[
         heraw_i18n::tr_ns("t1.exr_half"),
@@ -9625,11 +9950,28 @@ static NSArray<NSString*>* olpfModeCodes(void) {
     self.segRgbScale  = [NijiSegmentedControl segmentedControlWithLabels:@[
         heraw_i18n::tr_ns("t1.scale_2x"),
         heraw_i18n::tr_ns("t1.scale_1x"),
-        heraw_i18n::tr_ns("t1.scale_both")
+        heraw_i18n::tr_ns("t1.scale_both"),
+        heraw_i18n::tr_ns("t1.scale_15x")
     ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onGenericOptionChanged:)];
     self.segRgbScale.selectedSegment = 0;
     self.segRgbScale.toolTip = heraw_i18n::tr_ns("t1.scale_tip");
     [self.rightDockView addSubview:self.segRgbScale];
+
+    self.teleCenterCustom = NO;
+    self.teleCenterX = 0.5;
+    self.teleCenterY = 0.5;
+    self.popTeleMode = makePop(self.rightDockView, @[
+        heraw_i18n::tr_ns("t1.tele_off"),
+        heraw_i18n::tr_ns("t1.tele_15x"),
+        heraw_i18n::tr_ns("t1.tele_2x")
+    ], 0);
+    self.popAutoFrame = makePop(self.rightDockView, @[
+        heraw_i18n::tr_ns("t1.af_off"),
+        heraw_i18n::tr_ns("t1.af_point"),
+        heraw_i18n::tr_ns("t1.af_auto")
+    ], 0);
+    self.btnFramePreview = makeButton(self.rightDockView, heraw_i18n::tr_ns("t1.compose_btn"), @selector(onOpenFramingSheet:));
+    self.btnFramePreview.font = [NSFont systemFontOfSize:11.0];
 
     self.popRgbFmt = makePop(self.rightDockView, rgbFormatTitles(), 0);
 
