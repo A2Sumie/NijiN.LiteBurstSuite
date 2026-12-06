@@ -425,6 +425,29 @@ inline size_t apply(float* rgb,const Plan& p){
             z[j]*=step[j];}}}
     return size_t(h)*w;
 }
+// Spectral phase correction directly on pre-recenter 2x grid (native point coords ((x+1)/2, (y+1)/2)),
+// enabling fused pre-recenter 4:3 decimation without a separate recenter pass.
+inline size_t apply_pre_recenter_2x(float* rgb2,const Plan& p,int origin_y1=0,int band_h1=-1){
+    using namespace detail;
+    if(!rgb2||p.aliases.empty())return 0;
+    const int h1=(band_h1>0)?band_h1:p.h;
+    const int h=2*h1,w=2*p.w,na=int(p.aliases.size());
+    if(h<16||w<16||origin_y1<0||origin_y1+h1>p.h)return 0;
+    const int oy2=2*origin_y1;
+    const auto s=sites(h,w,401911,8500);const int nc=1+2*na;
+    std::array<Normal,3> fit_out;for(const auto& t:s){double x=(t.x+1.0)*.5,y=(oy2+t.y+1.0)*.5;Vec a=basis(p.aliases,x,y);
+        for(int ch=0;ch<3;++ch)fit_out[ch].add(a,rgb2[3*t.j+ch],nc);}
+    std::vector<std::array<Complex,3>> delta(static_cast<size_t>(na));for(int ch=0;ch<3;++ch){Vec b{};if(!fit_out[ch].finish(nc,b))return 0;
+        for(int j=0;j<na;++j){Complex wanted=(p.certified()||p.directional())?(j==p.selected?p.target:Complex{}):
+            (j==p.preview_index?p.preview:Complex{});
+            delta[j][ch]=wanted-Complex(b[1+2*j],-b[2+2*j]);}}
+    for(int y=0;y<h;++y){const double gy=(oy2+y+1.0)*.5;std::array<Complex,4> z{},step{};for(int j=0;j<na;++j){
+        z[j]=wave(tau*(p.aliases[j][0]*.5+p.aliases[j][1]*gy));step[j]=wave(tau*p.aliases[j][0]*.5);}
+        float* row=rgb2+size_t(y)*w*3;for(int x=0;x<w;++x){for(int j=0;j<na;++j){
+            for(int ch=0;ch<3;++ch)row[3*x+ch]+=float((z[j]*delta[j][ch]).real());
+            z[j]*=step[j];}}}
+    return size_t(h)*w;
+}
 inline Result refine(float* rgb2,int h,int w,const uint8_t (&cfa)[6][6],const Burst& raw,const Burst& fy,const Burst& fx){
     Result r;if(!rgb2)return r;r.plan=prepare(h,w,cfa,raw,fy,fx);r.centered_pixels=recenter(rgb2,h,w);r.spectral_pixels=apply(rgb2,r.plan);return r;
 }

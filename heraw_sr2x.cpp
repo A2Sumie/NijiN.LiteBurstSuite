@@ -89,6 +89,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "heraw_eval_metrology.hpp"
 #include "heraw_stage4c_subspace.hpp"
 #include "heraw_motion_surface_ref.hpp"
+#include "heraw_scale_4to3.hpp"
 #if !defined(__APPLE__)
 #include "heraw_gpu_vulkan.hpp"
 #endif
@@ -5914,8 +5915,8 @@ struct PipelineConfig {
     heraw_io::RgbFormat rgb_format = heraw_io::RgbFormat::TIFF_DEFLATE;
     heraw_io::FieldExportMode field_mode = heraw_io::FieldExportMode::SPLIT_GRAY;
     heraw_io::ColorSpaceMode color_space = heraw_io::ColorSpaceMode::SRGB;
-    int rgb_scale_mode = 2; // 2 = 2x SR RGB, 1 = 1x True-Sampled RGB, 3 = Both (1x + 2x)
-    int raw_scale_mode = 2; // 2 = 2x SR DNG, 1 = 1x Linear/RGGB DNG, 3 = Both (1x + 2x)
+    int rgb_scale_mode = 2; // 2 = 2x SR RGB, 1 = 1x True-Sampled RGB, 3 = Both (1x + 2x), 15 = 1.5x Rational 3:2
+    int raw_scale_mode = 2; // 2 = 2x SR DNG, 1 = 1x Linear/RGGB DNG, 3 = Both (1x + 2x), 15 = 1.5x Linear DNG only
     bool explicit_rgb_scale = false;
     bool explicit_raw_scale = false;
     bool explicit_rgb_fmt = false;
@@ -6243,12 +6244,12 @@ static void print_cli_help(const char* prog) {
         "  --max-frames <K>           Hard cap keeping K sharpest frames per group (0 = unlimited)\n"
         "  --burst-gap-s <sec>        Max EXIF timestamp gap within one candidate burst in batch scan (default: 3.5)\n\n"
         "On-Demand Output Format, Field Map & Color Space Options:\n"
-        "  --out-raw <file.dng>       Output RGGB/Linear RAW DNG path (2x by default or 1x with --raw-scale 1x)\n"
+        "  --out-raw <file.dng>       Output RGGB/Linear RAW DNG path (2x by default or 1x/1.5x with --raw-scale)\n"
         "  --out-raw-1x <file.dng>    Output 1x RGGB/Linear RAW DNG path explicitly\n"
-        "  --raw-scale <2x|1x|both>   RAW DNG synthesis resolution: 2x (default) | 1x | both (1x + 2x)\n"
-        "  --out-rgb <file>           Output RGB path (.tif, .png, .exr, .jxs; 2x by default or 1x with --rgb-scale 1x)\n"
+        "  --raw-scale <2x|1.5x|1x|both> RAW DNG synthesis resolution: 2x (default) | 1.5x (Linear/FP16 DNG only) | 1x | both (1x + 2x)\n"
+        "  --out-rgb <file>           Output RGB path (.tif, .png, .exr, .jxs; 2x by default or 1x/1.5x with --rgb-scale)\n"
         "  --out-rgb-1x <file>        Output 1x True-Sampled 16-bit RGB path explicitly\n"
-        "  --rgb-scale <2x|1x|both>   RGB synthesis resolution: 2x (default) | 1x (True-Sampled 16-bit RGB) | both (1x + 2x)\n"
+        "  --rgb-scale <2x|1.5x|1x|both> RGB synthesis resolution: 2x (default) | 1.5x (Fused 4:3 Kaiser-Sinc) | 1x | both (1x + 2x)\n"
         "  --rgb-grid <preset|area|point>  2x spatial coordinates: child area centres (photo/astro), or even samples on sensor centres (sci/arc)\n"
         "  --noise-row-rho <0..1>      Optional calibrated same-physical-row noise correlation used in raw tap variance\n"
         "  --out-field <prefix|file>  Output 16-bit Physical Field Map(s) (default: 3 separate grayscale PNGs)\n"
@@ -12816,8 +12817,17 @@ static int execute_sr_group(
         (reconstruct_any && (want_m5a_pass ||
          cfg.codec_constraint != "off" || cfg.sat_model == "probit"));
 
-    const int active_H = need_2x ? H2 : H1;
-    const int active_W = need_2x ? W2 : W1;
+    const bool want_15x_rgb = (cfg.rgb_scale_mode == 15);
+    const bool want_15x_raw = (cfg.raw_scale_mode == 15);
+    const bool want_15x_any = need_2x && (want_15x_rgb || want_15x_raw);
+    const bool output_15x_only = want_15x_any &&
+        !(!out_raw_path.empty() && !want_15x_raw) &&
+        !(!out_rgb_path.empty() && !want_15x_rgb) &&
+        cfg.dataset_dir.empty();
+    const int H15 = heraw_scale43::scale_dim_15x(H1);
+    const int W15 = heraw_scale43::scale_dim_15x(W1);
+    int active_H = need_2x ? H2 : H1;
+    int active_W = need_2x ? W2 : W1;
     const int stream_pref = (cfg.streaming_mode == "on") ? 1 : ((cfg.streaming_mode == "off") ? -1 : 0);
     const auto splan = heraw_stream::plan_streaming_execution(N, H1, W1, need_2x ? 2 : 1, stream_pref, cfg.mem_budget_gb);
     const bool auto_fits_single_pass = (stream_pref == 0 && cfg.mem_budget_gb >= 4.0 && N <= 12 &&
@@ -12825,7 +12835,11 @@ static int execute_sr_group(
     const bool use_stripe_2pass = reconstruct_any && !auto_fits_single_pass && splan.use_streaming && splan.use_stripe;
 
     UninitBuf<float> rgb_2x;
+    UninitBuf<float> rgb_15x;
     UninitBuf<float> rgb_1x;
+    bool have_rgb_15x = false;
+    bool have_rgb_1x_ready = false;
+    bool did_15x_fused = false;
     float* active_rgb = nullptr;
     if (reconstruct_any && !use_stripe_2pass) {
         if (need_2x) rgb_2x.resize((size_t)H2 * (size_t)W2 * 3);
@@ -14286,6 +14300,8 @@ static int execute_sr_group(
 
         if (use_stripe_2pass) {
             const int out_s = need_2x ? 2 : 1;
+            const bool stripe_direct_15x = output_15x_only && !cfg.relay_raw &&
+                (!has_main_m5b_budget || cfg.m5b_mode == "off" || want_flux_m5b);
             float max_flow_1x = 0.0f;
             for (int n = 1; n < N; ++n) {
                 for (size_t i = 0; i < flows_fy[n].size(); i += 8) {
@@ -14301,7 +14317,9 @@ static int execute_sr_group(
             const int stripe_align = (cfg.chroma_pyr_levels >= 5 || is_xtrans) ? 192 : 96;
             const int base_halo_1x = need_2x ? 320 : 148;
             const int halo = std::min(H1, ((base_halo_1x + (int)std::ceil(max_flow_1x) + optics_halo_1x + (int)std::ceil(max_ois) + (stripe_align - 1)) / stripe_align) * stripe_align);
-            const uint64_t active_rgb_bytes = (uint64_t)active_H * (uint64_t)active_W * 3ULL * sizeof(float);
+            const uint64_t active_rgb_bytes = stripe_direct_15x
+                ? ((uint64_t)H15 * (uint64_t)W15 * 3ULL * sizeof(float))
+                : ((uint64_t)active_H * (uint64_t)active_W * 3ULL * sizeof(float));
             int min_step_1x = 128;
             if (H1 >= 1024 && active_rgb_bytes >= stel.budget_bytes) {
                 min_step_1x = std::min(H1 / 2, ((std::max(256, 4 * halo) + 255) / 256) * 256);
@@ -14364,9 +14382,18 @@ static int execute_sr_group(
                 zstore_bytes = raw_frames_bytes;
             }
 
-            if (need_2x) rgb_2x.resize((size_t)H2 * (size_t)W2 * 3);
-            else rgb_1x.resize((size_t)H1 * (size_t)W1 * 3);
-            active_rgb = need_2x ? rgb_2x.data() : rgb_1x.data();
+            if (stripe_direct_15x) {
+                rgb_15x.resize((size_t)H15 * (size_t)W15 * 3);
+                active_rgb = rgb_15x.data();
+                bound_only_rgb_mask.assign((size_t)H15 * (size_t)W15, 0u);
+                if (need_1x) rgb_1x.resize((size_t)H1 * (size_t)W1 * 3);
+            } else if (need_2x) {
+                rgb_2x.resize((size_t)H2 * (size_t)W2 * 3);
+                active_rgb = rgb_2x.data();
+            } else {
+                rgb_1x.resize((size_t)H1 * (size_t)W1 * 3);
+                active_rgb = rgb_1x.data();
+            }
             const uint64_t resident_floor_b = active_rgb_bytes + zstore_bytes + min_stripe_work_b;
             if (resident_floor_b > stel.budget_bytes) {
                 log_err("[MemBudget] Note: --mem-budget-gb=%.3g targets the Stage 4/5 streaming stripe working set; "
@@ -14388,8 +14415,10 @@ static int execute_sr_group(
             for (int y0 = 0; y0 < H1; y0 += stripe_step) {
                 if (y0 > 0) {
                     const int c_off = (cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_core_y0_1x : 0;
-                    const int b_out = (y0 - c_off) * out_s;
-                    const int max_out_h = ((cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_h_1x : H1) * out_s;
+                    const int b_out = stripe_direct_15x ? heraw_scale43::scale_dim_15x(y0 - c_off) : ((y0 - c_off) * out_s);
+                    const int max_out_h = stripe_direct_15x
+                        ? heraw_scale43::scale_dim_15x((cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_h_1x : H1)
+                        : (((cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_h_1x : H1) * out_s);
                     if (b_out > 0 && b_out < max_out_h) stripe_boundaries_out_y.push_back(b_out);
                 }
                 const int y1 = std::min(H1, y0 + stripe_step);
@@ -14548,16 +14577,46 @@ static int execute_sr_group(
                                 (size_t)(core_y1_1x - core_y0_1x) * (size_t)W1,
                                 photo_completion_mask.data() + (size_t)y0 * (size_t)W1);
                 }
-                std::copy_n(stripe_bmask.data() + (size_t)stitch_y0 * active_W,
-                            (size_t)stitch_rows * (size_t)active_W,
-                            bound_only_rgb_mask.data() + (size_t)(y0 * out_s) * active_W);
-                std::copy_n(stripe_rgb.data() + (size_t)stitch_y0 * active_W * 3,
-                            (size_t)stitch_rows * (size_t)active_W * 3,
-                            active_rgb + (size_t)(y0 * out_s) * active_W * 3);
+                if (stripe_direct_15x) {
+                    if (cfg.child_area_centers() && !observed_phase.aliases.empty() &&
+                        (observed_phase.certified() || observed_phase.directional())) {
+                        nj_phase::apply_pre_recenter_2x(stripe_rgb.data(), observed_phase, sy0, sub_H1);
+                    }
+                    if (need_1x && rgb_1x.data()) {
+                        heraw_scale43::decimate_2to1_pre_recenter_band(
+                            stripe_rgb.data(), sub_aH, W2, core_y0_1x, core_y1_1x,
+                            rgb_1x.data() + (size_t)y0 * (size_t)W1 * 3u, W1);
+                    }
+                    const int m0 = heraw_scale43::scale_dim_15x(y0);
+                    const int m1 = heraw_scale43::scale_dim_15x(y1);
+                    heraw_scale43::decimate_4to3_pre_recenter_band(
+                        stripe_rgb.data(), sub_aH, W2, sy0 * 2, H2, m0, m1,
+                        rgb_15x.data() + (size_t)m0 * (size_t)W15 * 3u, W15, n_threads, true);
+                    heraw_scale43::reduce_mask_4to3_or_band(
+                        stripe_bmask.data(), sub_aH, W2, sy0 * 2, H2, m0, m1,
+                        bound_only_rgb_mask.data() + (size_t)m0 * (size_t)W15, W15);
+                } else {
+                    std::copy_n(stripe_bmask.data() + (size_t)stitch_y0 * active_W,
+                                (size_t)stitch_rows * (size_t)active_W,
+                                bound_only_rgb_mask.data() + (size_t)(y0 * out_s) * active_W);
+                    std::copy_n(stripe_rgb.data() + (size_t)stitch_y0 * active_W * 3,
+                                (size_t)stitch_rows * (size_t)active_W * 3,
+                                active_rgb + (size_t)(y0 * out_s) * active_W * 3);
+                }
 
                 uint64_t cur_work = (uint64_t)(stripe_rgb.size() + stripe_fcomp.size()) * sizeof(float) +
                     (uint64_t)N * ((uint64_t)sub_H1 * W1 + (uint64_t)sub_Hh * Wh * 3ULL) * sizeof(float);
                 max_stripe_work_bytes = std::max(max_stripe_work_bytes, cur_work);
+            }
+            if (stripe_direct_15x) {
+                have_rgb_15x = true;
+                did_15x_fused = true;
+                have_rgb_1x_ready = need_1x;
+                active_rgb = rgb_15x.data();
+                active_H = H15;
+                active_W = W15;
+                log_err("[Scale-1.5x] Fused pre-recenter 4:3 Kaiser-Sinc streamed directly to %dx%d (saved %.1f%% canvas RAM).\n",
+                    W15, H15, 43.75);
             }
 
             const bool need_full_frames_after_stripe = !cfg.dataset_dir.empty() || cfg.eval_self || use_synthetic_aperture || need_post_rigid_censored || want_flux_m5b_6b;
@@ -15629,10 +15688,37 @@ static int execute_sr_group(
     }
     cost_mark("spatial-psf");
     bool did_2x_recenter = false;
-    if (!cfg.relay_raw && need_2x && cfg.child_area_centers() && reconstruct_any && active_rgb) {
+    if (!cfg.relay_raw && want_15x_any && !have_rgb_15x && reconstruct_any && rgb_2x.data()) {
+        if (cfg.child_area_centers() && !observed_phase.aliases.empty() &&
+            (observed_phase.certified() || observed_phase.directional())) {
+            nj_phase::apply_pre_recenter_2x(rgb_2x.data(), observed_phase);
+        }
+        rgb_15x.resize((size_t)H15 * (size_t)W15 * 3);
+        heraw_scale43::decimate_4to3_pre_recenter_band(
+            rgb_2x.data(), H2, W2, 0, H2, 0, H15, rgb_15x.data(), W15, n_threads, true);
+        have_rgb_15x = true;
+        did_15x_fused = true;
+        if (output_15x_only) {
+            if (bound_only_rgb_mask.size() == (size_t)H2 * (size_t)W2) {
+                std::vector<uint8_t> bm15((size_t)H15 * (size_t)W15, 0u);
+                heraw_scale43::reduce_mask_4to3_or_band(
+                    bound_only_rgb_mask.data(), H2, W2, 0, H2, 0, H15, bm15.data(), W15);
+                bound_only_rgb_mask.swap(bm15);
+            }
+            active_rgb = rgb_15x.data();
+            active_H = H15;
+            active_W = W15;
+            if (!need_1x) {
+                rgb_2x.release();
+                release_free_heap_pages();
+            }
+        }
+        log_err("[Scale-1.5x] Fused pre-recenter 4:3 Kaiser-Sinc decimated %dx%d -> %dx%d.\n", W2, H2, W15, H15);
+    }
+    if (!cfg.relay_raw && need_2x && !output_15x_only && cfg.child_area_centers() && reconstruct_any && rgb_2x.data()) {
         did_2x_recenter = true;
-        const size_t centered=nj_phase::recenter(active_rgb,H1,W1);
-        const size_t band=nj_phase::apply(active_rgb,observed_phase);
+        const size_t centered=nj_phase::recenter(rgb_2x.data(),H1,W1);
+        const size_t band=nj_phase::apply(rgb_2x.data(),observed_phase);
         const auto &pp=observed_phase;
         const auto freq=pp.selected>=0?pp.aliases[size_t(pp.selected)]:nj_phase::XY{0,0};
         log_err("[NJ-Phase] status=%d center=%zu band=%zu f=(%.9f,%.9f) score=%.7f runner=%.7f cv=%.7f residual=%.8f votes=%d,%d,%d,%d\n",
@@ -16925,6 +17011,7 @@ static int execute_sr_group(
     };
 
     auto populate_rgb_1x_from_2x = [&](bool consume_joint_delta) {
+        if (have_rgb_1x_ready && rgb_1x.data()) return;
         rgb_1x.resize((size_t)H1 * (size_t)W1 * 3);
         if (cfg.rgb_1x_tier == "fast") {
             parallel_for_rows(H1, n_threads, [&](int r0, int r1, int) {
@@ -17043,22 +17130,34 @@ static int execute_sr_group(
         }
     };
 
-    // 6a) On-demand Export: 2x & 1x RGGB Linear RAW DNG 1.4 (BEFORE Section 6b Post-RAW Display RGB Finishing)
+    // 6a) On-demand Export: 2x, 1.5x (Linear/FP16 only) & 1x RAW DNG 1.4 (BEFORE Section 6b Post-RAW Display RGB Finishing)
     cost_mark("export-preparation");
     if (!out_raw_path.empty()) {
+        const bool emit_raw_15x = (cfg.raw_scale_mode == 15);
+        if (emit_raw_15x && cfg.raw_mode != heraw_io::RawDngMode::DNG_FP16 && cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR) {
+            log_err("Error: --raw-scale 1.5x requires 3-channel Linear DNG (--raw-format dng-linear or dng-fp16); 2x2 RGGB mosaic re-mosaicing on a 3x3 supercell is physically invalid.\n");
+            return 2;
+        }
         // E12: Only FP16 encodes signed float around 0 pedestal; DNG_HQ integer retains 2048 pedestal for negative noise floor.
         const uint16_t dng_ped =
             (cfg.raw_mode == heraw_io::RawDngMode::DNG_FP16) ? 0u : 2048u;
         const float dng_ped_f = (float)dng_ped;
         const float dng_span_f = 65535.0f - dng_ped_f;
-        const int dng_y0 = (cfg.has_crop_box && crop_req_h_1x > 0) ? (crop_req_core_y0_1x * 2) : 0;
-        const int dng_x0 = (cfg.has_crop_box && crop_req_w_1x > 0) ? (crop_req_core_x0_1x * 2) : 0;
-        const int dng_H2 = (cfg.has_crop_box && crop_req_h_1x > 0) ? (crop_req_h_1x * 2) : H2;
-        const int dng_W2 = (cfg.has_crop_box && crop_req_w_1x > 0) ? (crop_req_w_1x * 2) : W2;
+        const int src_dng_H = emit_raw_15x ? H15 : H2;
+        const int src_dng_W = emit_raw_15x ? W15 : W2;
+        const int dng_y0 = (cfg.has_crop_box && crop_req_h_1x > 0)
+            ? (emit_raw_15x ? heraw_scale43::scale_dim_15x(crop_req_core_y0_1x) : (crop_req_core_y0_1x * 2)) : 0;
+        const int dng_x0 = (cfg.has_crop_box && crop_req_w_1x > 0)
+            ? (emit_raw_15x ? heraw_scale43::scale_dim_15x(crop_req_core_x0_1x) : (crop_req_core_x0_1x * 2)) : 0;
+        const int dng_H2 = (cfg.has_crop_box && crop_req_h_1x > 0)
+            ? (emit_raw_15x ? heraw_scale43::scale_dim_15x(crop_req_h_1x) : (crop_req_h_1x * 2)) : src_dng_H;
+        const int dng_W2 = (cfg.has_crop_box && crop_req_w_1x > 0)
+            ? (emit_raw_15x ? heraw_scale43::scale_dim_15x(crop_req_w_1x) : (crop_req_w_1x * 2)) : src_dng_W;
         UninitBuf<uint16_t> rggb_u16;
         UninitBuf<float> dng_rgb_crop;
-        const float* dng_rgb_ptr = rgb_2x.data();
-        if (cfg.raw_mode != heraw_io::RawDngMode::DNG_FP16 && cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR) {
+        const float* src_dng_base = emit_raw_15x ? rgb_15x.data() : rgb_2x.data();
+        const float* dng_rgb_ptr = src_dng_base;
+        if (!emit_raw_15x && cfg.raw_mode != heraw_io::RawDngMode::DNG_FP16 && cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR) {
             const float raw_dith = (cfg.raw_mode == heraw_io::RawDngMode::DNG_HQ) ? 0.0f : dither_amp;
             rggb_u16.resize((size_t)dng_H2 * (size_t)dng_W2);
             parallel_for_rows(dng_H2, n_threads, [&](int r0, int r1, int) {
@@ -17066,7 +17165,7 @@ static int execute_sr_group(
                     const int ch_even = (r & 1) ? 1 : 0;
                     const int ch_odd  = (r & 1) ? 2 : 1;
                     uint16_t* __restrict drow = rggb_u16.data() + (size_t)r * dng_W2;
-                    const float* __restrict srow = rgb_2x.data() + ((size_t)(dng_y0 + r) * (size_t)W2 + (size_t)dng_x0) * 3u;
+                    const float* __restrict srow = src_dng_base + ((size_t)(dng_y0 + r) * (size_t)src_dng_W + (size_t)dng_x0) * 3u;
                     if (raw_dith == 0.0f) {
                         for (int c = 0; c + 1 < dng_W2; c += 2) {
                             drow[c]     = quant_u16(dng_ped_f + srow[c * 3 + ch_even] * dng_span_f);
@@ -17075,27 +17174,31 @@ static int execute_sr_group(
                         if (dng_W2 & 1) drow[dng_W2 - 1] = quant_u16(dng_ped_f + srow[(dng_W2 - 1) * 3 + ch_even] * dng_span_f);
                     } else {
                         for (int c = 0; c < dng_W2; ++c) {
-                            size_t idx = (size_t)(dng_y0 + r) * (size_t)W2 + (size_t)(dng_x0 + c);
+                            size_t idx = (size_t)(dng_y0 + r) * (size_t)src_dng_W + (size_t)(dng_x0 + c);
                             int ch = (c & 1) ? ch_odd : ch_even;
                             drow[c] = quant_u16(dng_ped_f + srow[c * 3 + ch] * dng_span_f + raw_dith * tpdf_dither(idx * 4ULL + 1ULL));
                         }
                     }
                 }
             });
-        } else if (rgb_2x.data() && (dng_y0 != 0 || dng_x0 != 0 || dng_H2 != H2 || dng_W2 != W2)) {
+        } else if (src_dng_base && (dng_y0 != 0 || dng_x0 != 0 || dng_H2 != src_dng_H || dng_W2 != src_dng_W)) {
             dng_rgb_crop.resize((size_t)dng_H2 * (size_t)dng_W2 * 3u);
             for (int r = 0; r < dng_H2; ++r) {
                 std::memcpy(
                     dng_rgb_crop.data() + (size_t)r * (size_t)dng_W2 * 3u,
-                    rgb_2x.data() + ((size_t)(dng_y0 + r) * (size_t)W2 + (size_t)dng_x0) * 3u,
+                    src_dng_base + ((size_t)(dng_y0 + r) * (size_t)src_dng_W + (size_t)dng_x0) * 3u,
                     (size_t)dng_W2 * 3u * sizeof(float));
             }
             dng_rgb_ptr = dng_rgb_crop.data();
         }
         cost_mark("raw-quantize");
-        const heraw_io::ExifBundle dng_exif = heraw_io::scaled_exif_for_pitch(src_exif, 2u);
+        const heraw_io::ExifBundle dng_exif = emit_raw_15x
+            ? heraw_io::scaled_exif_for_pitch(src_exif, 3u, 2u)
+            : heraw_io::scaled_exif_for_pitch(src_exif, 2u, 1u);
+        const double dng_sig = emit_raw_15x ? (0.72 * sig_eff_sq) : sig_eff_sq;
+        const double dng_g = emit_raw_15x ? (0.72 * g_eff) : g_eff;
         if (!heraw_io::write_dng14_rggb_ex(
-                out_raw_path, rggb_u16.data(), dng_rgb_ptr, dng_H2, dng_W2, cfg.raw_mode, sig_eff_sq, g_eff,
+                out_raw_path, rggb_u16.data(), dng_rgb_ptr, dng_H2, dng_W2, cfg.raw_mode, dng_sig, dng_g,
                 cam_make, cam_model, cam_wb, cam_xyz, cam_flip, baseline_ev,
                 dng_exif, sw_stamp, n_threads, flip_to_exif_orientation, par_wrap,
                 fopen_utf8_wb, remove_utf8, atomic_replace_utf8, dng_ped)) {
@@ -17285,7 +17388,27 @@ static int execute_sr_group(
         rl_ws.release();
         cost_mark("rgb-rl");
 
-        if (cfg.relay_raw && !did_2x_recenter && need_2x && cfg.child_area_centers() && reconstruct_any && active_rgb) {
+        if (cfg.relay_raw && want_15x_rgb && !have_rgb_15x && reconstruct_any && rgb_2x.data()) {
+            if (cfg.child_area_centers() && !observed_phase.aliases.empty() &&
+                (observed_phase.certified() || observed_phase.directional())) {
+                nj_phase::apply_pre_recenter_2x(rgb_2x.data(), observed_phase);
+            }
+            rgb_15x.resize((size_t)H15 * (size_t)W15 * 3);
+            heraw_scale43::decimate_4to3_pre_recenter_band(
+                rgb_2x.data(), H2, W2, 0, H2, 0, H15, rgb_15x.data(), W15, n_threads, true);
+            have_rgb_15x = true;
+            did_15x_fused = true;
+            if (bound_only_rgb_mask.size() == (size_t)H2 * (size_t)W2) {
+                std::vector<uint8_t> bm15((size_t)H15 * (size_t)W15, 0u);
+                heraw_scale43::reduce_mask_4to3_or_band(
+                    bound_only_rgb_mask.data(), H2, W2, 0, H2, 0, H15, bm15.data(), W15);
+                bound_only_rgb_mask.swap(bm15);
+            }
+            active_rgb = rgb_15x.data();
+            active_H = H15;
+            active_W = W15;
+        }
+        if (cfg.relay_raw && !did_2x_recenter && !did_15x_fused && need_2x && cfg.child_area_centers() && reconstruct_any && active_rgb) {
             did_2x_recenter = true;
             const size_t centered = nj_phase::recenter(active_rgb, H1, W1);
             const size_t band = nj_phase::apply(active_rgb, observed_phase);
@@ -17304,16 +17427,21 @@ static int execute_sr_group(
 
         // Track 5 (A14): Evaluate Burst Suitability & Split-Half FRC Scorecard BEFORE creative Section 6b mutators
         if (reconstruct_any && active_rgb) {
+            const bool active_is_15x = (have_rgb_15x && active_rgb == rgb_15x.data());
             const int sc_out_s = need_2x ? 2 : 1;
             const bool sc_slice_crop = (cfg.has_crop_box && crop_req_h_1x > 0 && crop_req_w_1x > 0);
-            const int sc_H = sc_slice_crop ? (crop_req_h_1x * sc_out_s) : active_H;
-            const int sc_W = sc_slice_crop ? (crop_req_w_1x * sc_out_s) : active_W;
+            const int sc_H = sc_slice_crop
+                ? (active_is_15x ? heraw_scale43::scale_dim_15x(crop_req_h_1x) : (crop_req_h_1x * sc_out_s))
+                : active_H;
+            const int sc_W = sc_slice_crop
+                ? (active_is_15x ? heraw_scale43::scale_dim_15x(crop_req_w_1x) : (crop_req_w_1x * sc_out_s))
+                : active_W;
             std::vector<float> sc_crop_buf;
             const float* sc_rgb = active_rgb;
             if (sc_slice_crop && (sc_H != active_H || sc_W != active_W || crop_req_core_y0_1x != 0 || crop_req_core_x0_1x != 0)) {
                 sc_crop_buf.resize((size_t)sc_H * (size_t)sc_W * 3u);
-                const int sy_c = crop_req_core_y0_1x * sc_out_s;
-                const int sx_c = crop_req_core_x0_1x * sc_out_s;
+                const int sy_c = active_is_15x ? heraw_scale43::scale_dim_15x(crop_req_core_y0_1x) : (crop_req_core_y0_1x * sc_out_s);
+                const int sx_c = active_is_15x ? heraw_scale43::scale_dim_15x(crop_req_core_x0_1x) : (crop_req_core_x0_1x * sc_out_s);
                 for (int r = 0; r < sc_H; ++r) {
                     std::memcpy(
                         sc_crop_buf.data() + (size_t)r * (size_t)sc_W * 3u,
@@ -17331,7 +17459,8 @@ static int execute_sr_group(
                 cam_pixel_pitch_um > 0.2f ? (double)cam_pixel_pitch_um : 0.0,
                 lens_aperture > 0.5f ? (double)lens_aperture : 0.0,
                 tracked_loo_chi2,
-                N);
+                N,
+                active_is_15x ? 1.5 : 0.0);
             scorecard.child_area_samples = cfg.child_area_centers();
             scorecard.noise_row_rho = cfg.noise_row_rho;
             scorecard.raw_carrier_geometry = int(observed_phase.status);
@@ -17769,7 +17898,7 @@ static int execute_sr_group(
             return lut_p[idx] + frac * (lut_p[idx + 1] - lut_p[idx]);
         };
 
-        auto render_and_write_rgb = [&](const float* src_buf, int cH, int cW, uint32_t output_scale, const std::string& dst_path,
+        auto render_and_write_rgb = [&](const float* src_buf, int cH, int cW, uint32_t scale_num, uint32_t scale_den, const std::string& dst_path,
                                         double c_sig_sq, double c_g_eff, float c_resid_noise,
                                         bool emit_parallax_here, const std::string& stamp_sfx) -> bool {
             const float m00 = (float)cam2out_d[0][0], m01 = (float)cam2out_d[0][1], m02 = (float)cam2out_d[0][2];
@@ -17958,7 +18087,7 @@ static int execute_sr_group(
                     render_rows_u16(rb0, rb1, dst, rb0);
                   })
                 : std::function<void(int, int, uint16_t*)>();
-            const heraw_io::ExifBundle rgb_exif = heraw_io::scaled_exif_for_pitch(rot_exif, output_scale);
+            const heraw_io::ExifBundle rgb_exif = heraw_io::scaled_exif_for_pitch(rot_exif, scale_num, scale_den);
             ensure_parent_dir_utf8(dst_path);
             if (!dst_path.empty()) switch (eff_fmt) {
                 case heraw_io::RgbFormat::PNG16:
@@ -18377,13 +18506,23 @@ static int execute_sr_group(
             if (need_2x && rgb_2x.data()) {
                 slice_rgb_canvas(rgb_2x, H2, W2, crop_req_core_y0_1x * 2, crop_req_core_x0_1x * 2, crop_req_h_1x * 2, crop_req_w_1x * 2);
             }
+            if (have_rgb_15x && rgb_15x.data()) {
+                slice_rgb_canvas(rgb_15x, H15, W15,
+                    heraw_scale43::scale_dim_15x(crop_req_core_y0_1x),
+                    heraw_scale43::scale_dim_15x(crop_req_core_x0_1x),
+                    heraw_scale43::scale_dim_15x(crop_req_h_1x),
+                    heraw_scale43::scale_dim_15x(crop_req_w_1x));
+            }
             if (need_1x && rgb_1x.data()) {
                 slice_rgb_canvas(rgb_1x, H1, W1, crop_req_core_y0_1x, crop_req_core_x0_1x, crop_req_h_1x, crop_req_w_1x);
             }
+            const bool active_is_15x_s = (have_rgb_15x && active_rgb == rgb_15x.data());
             if (!scatter_delta.empty() && scatter_delta.size() == (size_t)active_H * (size_t)active_W * 3u) {
                 const int sc = need_2x ? 2 : 1;
-                const int sub_h = crop_req_h_1x * sc, sub_w = crop_req_w_1x * sc;
-                const int y0 = crop_req_core_y0_1x * sc, x0 = crop_req_core_x0_1x * sc;
+                const int sub_h = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_h_1x) : (crop_req_h_1x * sc);
+                const int sub_w = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_w_1x) : (crop_req_w_1x * sc);
+                const int y0 = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_core_y0_1x) : (crop_req_core_y0_1x * sc);
+                const int x0 = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_core_x0_1x) : (crop_req_core_x0_1x * sc);
                 std::vector<float> sd_sub((size_t)sub_h * (size_t)sub_w * 3u);
                 for (int r = 0; r < sub_h; ++r) {
                     std::memcpy(
@@ -18395,8 +18534,10 @@ static int execute_sr_group(
             }
             if (!bound_only_rgb_mask.empty() && bound_only_rgb_mask.size() == (size_t)active_H * (size_t)active_W) {
                 const int sc = need_2x ? 2 : 1;
-                const int sub_h = crop_req_h_1x * sc, sub_w = crop_req_w_1x * sc;
-                const int y0 = crop_req_core_y0_1x * sc, x0 = crop_req_core_x0_1x * sc;
+                const int sub_h = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_h_1x) : (crop_req_h_1x * sc);
+                const int sub_w = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_w_1x) : (crop_req_w_1x * sc);
+                const int y0 = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_core_y0_1x) : (crop_req_core_y0_1x * sc);
+                const int x0 = active_is_15x_s ? heraw_scale43::scale_dim_15x(crop_req_core_x0_1x) : (crop_req_core_x0_1x * sc);
                 std::vector<uint8_t> bm_sub((size_t)sub_h * (size_t)sub_w, 0u);
                 for (int r = 0; r < sub_h; ++r) {
                     std::memcpy(
@@ -18409,33 +18550,44 @@ static int execute_sr_group(
         }
         const int out_cH2 = (cfg.has_crop_box && crop_req_h_1x > 0) ? (crop_req_h_1x * 2) : H2;
         const int out_cW2 = (cfg.has_crop_box && crop_req_w_1x > 0) ? (crop_req_w_1x * 2) : W2;
+        const int out_cH15 = (cfg.has_crop_box && crop_req_h_1x > 0) ? heraw_scale43::scale_dim_15x(crop_req_h_1x) : H15;
+        const int out_cW15 = (cfg.has_crop_box && crop_req_w_1x > 0) ? heraw_scale43::scale_dim_15x(crop_req_w_1x) : W15;
         const int out_cH1 = (cfg.has_crop_box && crop_req_h_1x > 0) ? crop_req_h_1x : H1;
         const int out_cW1 = (cfg.has_crop_box && crop_req_w_1x > 0) ? crop_req_w_1x : W1;
 
         bool parallax_emitted = false;
         if (need_2x && (!out_rgb_path.empty() || (do_parallax_html && !need_1x))) {
-            if (!render_and_write_rgb(rgb_2x.data(), out_cH2, out_cW2, 2u, out_rgb_path, sig_eff_sq, g_eff, resid_noise_2x, true, "")) {
-                return 1;
+            if (want_15x_rgb && have_rgb_15x && rgb_15x.data()) {
+                if (!render_and_write_rgb(rgb_15x.data(), out_cH15, out_cW15, 3u, 2u, out_rgb_path,
+                                          0.72 * sig_eff_sq, 0.72 * g_eff, 0.85f * resid_noise_2x, true, "[1.5x]")) {
+                    return 1;
+                }
+            } else {
+                if (!render_and_write_rgb(rgb_2x.data(), out_cH2, out_cW2, 2u, 1u, out_rgb_path,
+                                          sig_eff_sq, g_eff, resid_noise_2x, true, "")) {
+                    return 1;
+                }
             }
             parallax_emitted = true;
         }
         rgb_2x.release();
+        rgb_15x.release();
         release_free_heap_pages();
 
         if (need_1x && (!out_rgb_1x_path.empty() || (do_parallax_html && !parallax_emitted))) {
             const double sig_1x_sq = need_2x ? (0.45 * sig_eff_sq) : sig_eff_sq;
             const double g_1x = need_2x ? (0.45 * g_eff) : g_eff;
             const float rnoise_1x = need_2x ? (0.67f * resid_noise_2x) : resid_noise_2x;
-            if (!render_and_write_rgb(rgb_1x.data(), out_cH1, out_cW1, 1u, out_rgb_1x_path, sig_1x_sq, g_1x, rnoise_1x, !parallax_emitted, "[1x TrueRGB]")) {
+            if (!render_and_write_rgb(rgb_1x.data(), out_cH1, out_cW1, 1u, 1u, out_rgb_1x_path, sig_1x_sq, g_1x, rnoise_1x, !parallax_emitted, "[1x TrueRGB]")) {
                 return 1;
             }
         }
         rgb_1x.release();
         release_free_heap_pages();
     } else if (reconstruct_any || !cfg.metrics_json_path.empty()) {
-        const float* sc_rgb = need_2x ? rgb_2x.data() : rgb_1x.data();
-        const int sc_H = need_2x ? H2 : H1;
-        const int sc_W = need_2x ? W2 : W1;
+        const float* sc_rgb = (have_rgb_15x && rgb_15x.data()) ? rgb_15x.data() : (need_2x ? rgb_2x.data() : rgb_1x.data());
+        const int sc_H = (have_rgb_15x && rgb_15x.data()) ? H15 : (need_2x ? H2 : H1);
+        const int sc_W = (have_rgb_15x && rgb_15x.data()) ? W15 : (need_2x ? W2 : W1);
         auto scorecard = heraw_eval::evaluate_streaming_suitability_scorecard(
             split_frc,
             nullptr, nullptr,
@@ -18445,7 +18597,8 @@ static int execute_sr_group(
             cam_pixel_pitch_um > 0.2f ? (double)cam_pixel_pitch_um : 0.0,
             lens_aperture > 0.5f ? (double)lens_aperture : 0.0,
             tracked_loo_chi2,
-            N);
+            N,
+            (have_rgb_15x && rgb_15x.data()) ? 1.5 : 0.0);
         scorecard.child_area_samples = cfg.child_area_centers();
         scorecard.noise_row_rho = cfg.noise_row_rho;
         scorecard.raw_carrier_geometry = int(observed_phase.status);
@@ -19192,9 +19345,10 @@ static int run_cli_impl(int argc, char** argv) {
             cfg.explicit_raw_scale = true;
             std::string v = next_s();
             if (v == "2x" || v == "2") cfg.raw_scale_mode = 2;
+            else if (v == "1.5x" || v == "1.5" || v == "3/2") cfg.raw_scale_mode = 15;
             else if (v == "1x" || v == "1") cfg.raw_scale_mode = 1;
             else if (v == "both" || v == "1x+2x" || v == "2x+1x") cfg.raw_scale_mode = 3;
-            else { log_err("Error: unknown --raw-scale '%s' (expected: 2x | 1x | both)\n", v.c_str()); return 2; }
+            else { log_err("Error: unknown --raw-scale '%s' (expected: 2x | 1.5x | 1x | both)\n", v.c_str()); return 2; }
         }
         else if (a == "--out-rgb" && i + 1 < cli_args.size()) out_rgb_path = next_s();
         else if (a == "--out-rgb-1x" && i + 1 < cli_args.size()) cfg.out_rgb_1x_path = next_s();
@@ -19215,9 +19369,10 @@ static int run_cli_impl(int argc, char** argv) {
             cfg.explicit_rgb_scale = true;
             std::string v = next_s();
             if (v == "2x" || v == "2") cfg.rgb_scale_mode = 2;
+            else if (v == "1.5x" || v == "1.5" || v == "3/2") cfg.rgb_scale_mode = 15;
             else if (v == "1x" || v == "1") cfg.rgb_scale_mode = 1;
             else if (v == "both" || v == "1x+2x" || v == "2x+1x") cfg.rgb_scale_mode = 3;
-            else { log_err("Error: unknown --rgb-scale '%s' (expected: 2x | 1x | both)\n", v.c_str()); return 2; }
+            else { log_err("Error: unknown --rgb-scale '%s' (expected: 2x | 1.5x | 1x | both)\n", v.c_str()); return 2; }
         }
         else if (a == "--scan-dir" && i + 1 < cli_args.size()) scan_dirs.push_back(next_s());
         else if (a == "--recursive") recursive_scan = true;
@@ -20057,6 +20212,12 @@ static int run_cli_impl(int argc, char** argv) {
         parallel_for_rows(tot, nt, std::forward<decltype(fn)>(fn), chk);
     };
 
+    if ((!out_raw_path.empty() || emit_raw_in_dir) && cfg.raw_scale_mode == 15 &&
+        cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR && cfg.raw_mode != heraw_io::RawDngMode::DNG_FP16) {
+        log_err("Error: --raw-scale 1.5x requires 3-channel Linear DNG (--raw-format dng-linear or dng-fp16); 2x2 RGGB mosaic re-mosaicing on a 3x3 supercell is physically invalid.\n");
+        return 2;
+    }
+
     const bool cli_want_raw_2x = (!out_raw_path.empty() || emit_raw_in_dir) && (cfg.raw_scale_mode != 1);
     const bool cli_want_raw_1x = !cfg.out_raw_1x_path.empty() ||
         ((!out_raw_path.empty() || emit_raw_in_dir) && (cfg.raw_scale_mode == 1 || cfg.raw_scale_mode == 3));
@@ -20758,12 +20919,14 @@ static int run_cli_impl(int argc, char** argv) {
                 group_cfg.suite_prefix_override = base + stem;
                 const char* ext = rgb_format_ext(cfg.rgb_format);
                 if (emit_raw_in_dir) {
-                    if (cfg.raw_scale_mode != 1 && g_raw.empty()) g_raw = base + stem + ".dng";
+                    if (cfg.raw_scale_mode != 1 && g_raw.empty())
+                        g_raw = base + stem + (cfg.raw_scale_mode == 15 ? "_1p5x.dng" : ".dng");
                     if ((cfg.raw_scale_mode == 1 || cfg.raw_scale_mode == 3) && g_raw_1x.empty())
                         g_raw_1x = base + stem + "_1x.dng";
                 }
                 if (emit_rgb_in_dir) {
-                    if (cfg.rgb_scale_mode != 1 && g_rgb.empty()) g_rgb = base + stem + ext;
+                    if (cfg.rgb_scale_mode != 1 && g_rgb.empty())
+                        g_rgb = base + stem + (cfg.rgb_scale_mode == 15 ? "_1p5x" : "") + ext;
                     if ((cfg.rgb_scale_mode == 1 || cfg.rgb_scale_mode == 3) && g_rgb_1x.empty())
                         g_rgb_1x = base + stem + "_1x" + ext;
                 }
