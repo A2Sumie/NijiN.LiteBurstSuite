@@ -65,7 +65,7 @@ LINUX_WVDC_LIB := build/wvdc_linux/libnijinWVDC.a
 LINUX_ZLIB := $(SVT_DIR)/zlib-linux64/libzs.a
 LINUX_LDFLAGS := -static-libstdc++ -static-libgcc -Wl,-s -Wl,-z,noexecstack -ldl -lm -lpthread
 
-HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_scale_4to3.hpp heraw_types.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
+HDRS := nj_1x_debayer.hpp nj_native_colour.hpp nj_noise_band.hpp nj_phase_refine.hpp nj_rigid.hpp heraw_photo_flux_sharp.hpp heraw_scale_4to3.hpp heraw_tele_roi.hpp heraw_types.hpp heraw_fs_utf8.hpp heraw_version.hpp heraw_cpu_cache.hpp heraw_exif_io.hpp heraw_codecs_extra.hpp heraw_nlens.hpp heraw_eval_metrology.hpp heraw_focus_meta.hpp heraw_burst_planner.hpp heraw_libraw_dyn.hpp \
 	heraw_wvdc_router.hpp heraw_wavelet_noise.hpp heraw_stage4c_subspace.hpp heraw_preview2_modules.hpp \
 	heraw_hq_manifold.hpp heraw_motion_surface_ref.hpp \
 	heraw_gpu_backend.hpp heraw_gpu_vulkan.hpp heraw_gpu_spirv.hpp heraw_cpu_stage45.hpp $(wildcard heraw_suite_*.hpp)
@@ -138,7 +138,12 @@ $(LINUX_WVDC_LIB): $(patsubst $(WVDC_DIR)/src/%.cpp,build/wvdc_linux/%.o,$(WVDC_
 nijinLBS_linux: heraw_sr2x.cpp $(HDRS) $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_ZLIB) $(LINUX_CODEC_LIBS)
 	$(LINUX_CXX) $(LINUX_CXXFLAGS) heraw_sr2x.cpp $(LINUX_LIBRAW) $(LINUX_SVT_LIB) $(LINUX_WVDC_LIB) $(LINUX_CODEC_LIBS) $(LINUX_ZLIB) $(LINUX_LDFLAGS) -o nijinLBS_linux
 
-.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-af2d test-scale-4to3 preview2-module-cli dmg windows-zip linux-tar clean
+.PHONY: all observer asan test-vulkan-lifetime test-gc2s-fold-colour test-af2d test-scale-4to3 test-tele-roi preview2-module-cli dmg windows-zip linux-tar clean
+
+test-tele-roi: tests/test_tele_roi.cpp heraw_tele_roi.hpp
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror $(PMAP_FLAGS) -I. $< -lm -lpthread -o build/test_tele_roi
+	./build/test_tele_roi
 
 test-scale-4to3: tests/test_scale_4to3.cpp heraw_scale_4to3.hpp
 	@mkdir -p build

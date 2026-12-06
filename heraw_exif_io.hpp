@@ -1092,6 +1092,12 @@ static inline ExifBundle scaled_exif_for_pitch(
     return out;
 }
 
+// Stamp EXIF Tag 41988 (0xA404) DigitalZoomRatio as an exact TIFF RATIONAL (e.g. 3/2 or 2/1).
+static inline void set_digital_zoom_ratio(ExifBundle& ex, uint32_t num, uint32_t den) {
+    if (num == 0u || den == 0u) return;
+    upsert_tag(ex.exif_keep, make_rational_tag(41988u, num, den));
+}
+
 static uint32_t append_serialized_ifd(std::vector<uint8_t>& blob, std::vector<RawTagItem> items) {
     std::sort(items.begin(), items.end(), [](const RawTagItem& a, const RawTagItem& b) { return a.tag < b.tag; });
     items.erase(std::unique(items.begin(), items.end(), [](const RawTagItem& a, const RawTagItem& b) { return a.tag == b.tag; }), items.end());
