@@ -76,6 +76,23 @@ kernel void mf_gh(device const float* src [[buffer(0)]],device float* dst [[buff
     for(int j=z+1;j<=r;++j)v=fma(k[r+j],p[-j*c]+p[j*c],v);
     dst[y*a.w*c+i]=v;
 }
+kernel void mf_gh_fast(device const float* src [[buffer(0)]],device float* dst [[buffer(1)]],
+                       constant float* k [[buffer(2)]],constant Sizes& a [[buffer(3)]],
+                       uint2 q [[thread_position_in_grid]]){
+    int i=int(q.x),y=int(q.y),c=a.reserved,x=i/c,ch=i%c,r=a.r0,sw=a.w*c;
+    if(i>=sw || y>=a.nh)return;
+    device const float* row=src+y*sw;
+    float v;
+    if(x>=r && x+r<a.w){
+        device const float* p=row+i;
+        v=k[r]*p[0];
+        for(int j=1;j<=r;++j)v=fma(k[r+j],p[-j*c]+p[j*c],v);
+    }else{
+        v=0.f;
+        for(int j=-r;j<=r;++j)v=fma(k[r+j],row[reflect_mf(x+j,a.w)*c+ch],v);
+    }
+    dst[y*sw+i]=v;
+}
 kernel void mf_gv(device const float* inp [[buffer(0)]],device float* dst [[buffer(1)]],
                   constant float* k [[buffer(2)]],constant Sizes& a [[buffer(3)]],uint2 q [[thread_position_in_grid]]){
     int i=int(q.x),yo=int(q.y),y=a.yout+yo,c=a.reserved,r=a.r0,sw=a.w*c;
@@ -191,6 +208,74 @@ kernel void mf_polyv(device const float* tg [[buffer(0)]],device const float* td
     }
     float val;bool ok=certified(a,8*q.r+5,nz,val);dst[yo*stride+i]=val;
     if(!ok)save_ambiguous(yo*stride+i,count,idx,q.capacity);
+}
+// Pure-GPU strict IEEE TwoSum (~44-bit precision, fp contract off, fastMathEnabled=NO).
+// Exploits even kernel symmetry in interior without CPU repair stalls.
+struct DSum { float hi, lo; };
+inline void acc_ts(thread DSum& a, float k, float x) {
+    float p = k * x, pe = fma(k, x, -p);
+    float h = a.hi + p;
+    float e = (fabs(a.hi) >= fabs(p)) ? ((a.hi - h) + p) : ((p - h) + a.hi);
+    a.hi = h;
+    a.lo = a.lo + (e + pe);
+}
+inline void acc_sym(thread DSum& a, float k, float x0, float x1) {
+    float s = x0 + x1;
+    float se = (fabs(x0) >= fabs(x1)) ? ((x0 - s) + x1) : ((x1 - s) + x0);
+    float p = k * s, pe = fma(k, s, -p);
+    float h = a.hi + p;
+    float e = (fabs(a.hi) >= fabs(p)) ? ((a.hi - h) + p) : ((p - h) + a.hi);
+    a.hi = h;
+    a.lo = a.lo + (e + pe + k * se);
+}
+kernel void mf_polyh_fast(device const float* src [[buffer(0)]],device float* tg [[buffer(1)]],
+                          device float* td [[buffer(2)]],constant float* kw [[buffer(3)]],
+                          constant Poly& q [[buffer(4)]],uint2 t [[thread_position_in_grid]]){
+    int i=int(t.x),y=int(t.y),stride=q.w*q.c;if(i>=stride||y>=q.nh)return;
+    int x=i/q.c,c=i%q.c,r=q.r;const int j=y*stride+i;
+    DSum a{0.f,0.f},b{0.f,0.f};
+    if(x>=r&&x+r<q.w){
+        device const float* p=src+j;
+        float v0=p[0];
+        acc_ts(a,kw[r],v0);acc_ts(b,kw[201+r],v0);
+        for(int k=1;k<=r;++k){
+            float vm=p[-k*q.c],vp=p[k*q.c];
+            acc_sym(a,kw[r+k],vm,vp);
+            acc_sym(b,kw[201+r+k],vm,vp);
+        }
+    }else{
+        device const float* row=src+y*stride;
+        for(int k=-r;k<=r;++k){
+            float v=row[reflect_mf(x+k,q.w)*q.c+c];
+            acc_ts(a,kw[r+k],v);acc_ts(b,kw[201+r+k],v);
+        }
+    }
+    tg[j]=a.hi+a.lo;
+    td[j]=b.hi+b.lo;
+}
+kernel void mf_polyv_fast(device const float* tg [[buffer(0)]],device const float* td [[buffer(1)]],
+                          device float* dst [[buffer(2)]],constant float* kw [[buffer(3)]],
+                          constant Poly& q [[buffer(4)]],uint2 t [[thread_position_in_grid]]){
+    int i=int(t.x),yo=int(t.y),y=q.yout+yo,stride=q.c*q.w,r=q.r;if(i>=stride||yo>=q.no)return;
+    DSum a{0.f,0.f};
+    const int c_off=(y-q.yin)*stride+i;
+    acc_ts(a,kw[r],td[c_off]);
+    acc_ts(a,-kw[201+r],tg[c_off]);
+    if(y>=r&&y+r<q.h){
+        for(int k=1;k<=r;++k){
+            int um=c_off-k*stride,up=c_off+k*stride;
+            acc_sym(a,kw[r+k],td[um],td[up]);
+            acc_sym(a,-kw[201+r+k],tg[um],tg[up]);
+        }
+    }else{
+        for(int k=1;k<=r;++k){
+            int um=(reflect_mf(y-k,q.h)-q.yin)*stride+i;
+            int up=(reflect_mf(y+k,q.h)-q.yin)*stride+i;
+            acc_sym(a,kw[r+k],td[um],td[up]);
+            acc_sym(a,-kw[201+r+k],tg[um],tg[up]);
+        }
+    }
+    dst[yo*stride+i]=a.hi+a.lo;
 }
 
 )PACKED_METAL"

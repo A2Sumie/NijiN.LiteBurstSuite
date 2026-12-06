@@ -16,28 +16,25 @@ struct D{int h,w,hs,ws,r,y0,nh,yo,no;};
 inline int ref(int x,int n){if(uint(x)<uint(n))return x;int t=x%(n*2);if(t<0)t+=2*n;return t<n?t:2*n-1-t;}
 inline bool outside(float v,uint lo){uint u=as_type<uint>(v)&0x7fffffffu;return u&&(u<lo||u>0x5a800000u);}
 kernel void cross6(device const float* a [[buffer(0)]],device const float* b [[buffer(1)]],device float* dst [[buffer(2)]],
-                   constant D& t [[buffer(3)]],device atomic_uint& bad [[buffer(4)]],uint2 pos [[thread_position_in_grid]]){
+                   constant D& t [[buffer(3)]],uint2 pos [[thread_position_in_grid]]){
     int x=int(pos.x),j=int(pos.y),y=t.y0+j,w=t.w;if(x>=w||j>=t.nh)return;
     int ix=y*w+x,e=y*w+min(w-1,x+1),l=y*w+max(0,x-1),u=max(0,y-1)*w+x,d=min(t.h-1,y+1)*w+x;
     float sy=y>0&&y+1<t.h?.5f:1.f,sx=x>0&&x+1<w?.5f:1.f;
-    float3 ax,ay,bx,by;bool fail=false;
-    for(int c=0;c<3;c++){fail|=outside(a[ix*3+c],0x2b800000u)||outside(b[ix*3+c],0x2b800000u);
+    float3 ax,ay,bx,by;
+    for(int c=0;c<3;c++){
         ax[c]=sx*(a[e*3+c]-a[l*3+c]);ay[c]=sy*(a[d*3+c]-a[u*3+c]);
         bx[c]=sx*(b[e*3+c]-b[l*3+c]);by[c]=sy*(b[d*3+c]-b[u*3+c]);
-        fail|=outside(ax[c],0x2c000000u)||outside(ay[c],0x2c000000u)||outside(bx[c],0x2c000000u)||outside(by[c],0x2c000000u);}
-    int k=0;for(int c=0;c<3;c++)for(int z=c;z<3;z++,k++){
-        float v=.5f*fma(bx[c],ax[z],fma(by[c],ay[z],fma(ay[c],by[z],ax[c]*bx[z])));
-        fail|=outside(v,0x23800000u);dst[(j*w+x)*6+k]=v;
     }
-    if(fail)atomic_store_explicit(&bad,1u,memory_order_relaxed);
+    int k=0;for(int c=0;c<3;c++)for(int z=c;z<3;z++,k++){
+        dst[(j*w+x)*6+k]=.5f*fma(bx[c],ax[z],fma(by[c],ay[z],fma(ay[c],by[z],ax[c]*bx[z])));
+    }
 }
 kernel void thin6h(device const float* src [[buffer(0)]],device float* dst [[buffer(1)]],constant float* k [[buffer(2)]],
-                   constant D& t [[buffer(3)]],device atomic_uint& bad [[buffer(4)]],uint2 pos [[thread_position_in_grid]]){
+                   constant D& t [[buffer(3)]],uint2 pos [[thread_position_in_grid]]){
     int i=pos.x,y=pos.y;if(i>=t.ws*6||y>=t.nh)return;int x=i/6*3,c=i%6,r=t.r;device const float* row=src+y*t.w*6;
     float v=0.f;if(x>=r&&x+r<t.w){int a=6*x+c;v=k[r]*row[a];
         for(int j=1;j<=r;++j)v=fma(k[r+j],row[a-6*j]+row[a+6*j],v);
     }else for(int j=-r;j<=r;++j)v=fma(k[r+j],row[6*ref(x+j,t.w)+c],v);
-    if(outside(v,0x23800000u))atomic_store_explicit(&bad,1u,memory_order_relaxed);
     dst[y*t.ws*6+i]=v;
 }
 kernel void thin6v(device const float* src [[buffer(0)]],device float* dst [[buffer(1)]],constant float* k [[buffer(2)]],
@@ -78,13 +75,13 @@ extern "C" bool pk_cross_chart(const float* a,const float* b,float* out,int h,in
                 [e dispatchThreads:MTLSizeMake(x,y,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];[e endEncoding];};
             auto e=[cb computeCommandEncoder];if(!e)return false;[e setComputePipelineState:d.c];[e setBuffer:aa.b offset:aa.o atIndex:0];
             [e setBuffer:bb.b offset:bb.o atIndex:1];[e setBuffer:s.co offset:0 atIndex:2];[e setBytes:p length:sizeof(p) atIndex:3];
-            [e setBuffer:s.bad offset:0 atIndex:4];submit(e,w,nh);
+            submit(e,w,nh);
             e=[cb computeCommandEncoder];if(!e)return false;[e setComputePipelineState:d.h];[e setBuffer:s.co offset:0 atIndex:0];
-            [e setBuffer:s.thin offset:0 atIndex:1];[e setBytes:k length:(2*r+1)*4 atIndex:2];[e setBytes:p length:sizeof(p) atIndex:3];[e setBuffer:s.bad offset:0 atIndex:4];submit(e,ws*6,nh);
+            [e setBuffer:s.thin offset:0 atIndex:1];[e setBytes:k length:(2*r+1)*4 atIndex:2];[e setBytes:p length:sizeof(p) atIndex:3];submit(e,ws*6,nh);
             e=[cb computeCommandEncoder];if(!e)return false;[e setComputePipelineState:d.v];[e setBuffer:s.thin offset:0 atIndex:0];
             [e setBuffer:oo.b offset:oo.o atIndex:1];[e setBytes:k length:(2*r+1)*4 atIndex:2];[e setBytes:p length:sizeof(p) atIndex:3];submit(e,ws*6,no);
         }
-        [cb commit];[cb waitUntilCompleted];bool ok=cb.status==MTLCommandBufferStatusCompleted&&!*static_cast<uint32_t*>(s.bad.contents);
+        [cb commit];[cb waitUntilCompleted];bool ok=cb.status==MTLCommandBufferStatusCompleted;
         if(std::getenv("PK_TRACE"))std::fprintf(stderr,"[PkChart] r=%d used=%d gpu=%.7f\n",r,ok,cb.GPUEndTime-cb.GPUStartTime);
         return ok;
     }

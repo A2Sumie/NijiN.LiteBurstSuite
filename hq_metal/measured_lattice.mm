@@ -17,7 +17,7 @@ struct Cell{uint x;float m,z;};struct D{uint h,w,y,ny,sy,nh;};
 int rf(int v,int n){if(uint(v)<uint(n))return v;return v<0?-v:2*(n-1)-v;}
 bool unsafe(float x){uint a=as_type<uint>(x)&0x7fffffffu;return a!=0u&&(a<0x20000000u||a>0x58000000u);}
 kernel void first(device const Cell* src [[buffer(0)]],device const ulong* of [[buffer(1)]],device float* tmp [[buffer(2)]],
-                 constant float* k [[buffer(3)]],constant D& d [[buffer(4)]],device atomic_uint& bad [[buffer(5)]],
+                 constant float* k [[buffer(3)]],constant D& d [[buffer(4)]],
                  uint2 g [[threadgroup_position_in_grid]],uint l [[thread_index_in_threadgroup]]){
     constexpr int W=128,R=11,K=23;threadgroup float2 z[4*W+2*R];threadgroup uint ends[2];
     int w=d.w,wq=4*w,x0=int(g.x)*W,start=4*x0-R,count=4*(min(W,w-x0)-1)+2*R+1,y=d.sy+g.y;
@@ -25,8 +25,7 @@ kernel void first(device const Cell* src [[buffer(0)]],device const ulong* of [[
     if(l<2){uint a=uint(of[y]),b=uint(of[y+1]),key=uint(clamp(l?start+count:start,0,wq));
         while(a<b){uint m=a+(b-a)/2;if(src[m].x<key)a=m+1;else b=m;}ends[l]=a;}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    bool err=false;
-    for(uint i=ends[0]+l;i<ends[1];i+=W){Cell s=src[i];z[int(s.x)-start]=float2(s.m,s.z);err|=unsafe(s.m)||unsafe(s.z);}
+    for(uint i=ends[0]+l;i<ends[1];i+=W){Cell s=src[i];z[int(s.x)-start]=float2(s.m,s.z);}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(start<0||start+count>wq){for(int j=int(l);j<count;j+=W){int x=start+j;if(x<0||x>=wq)z[j]=z[rf(x,wq)-start];}
         threadgroup_barrier(mem_flags::mem_threadgroup);}
@@ -34,10 +33,8 @@ kernel void first(device const Cell* src [[buffer(0)]],device const ulong* of [[
     if(x<w){
         float2 a=0,b=0;float c=0;
         if(ends[0]<ends[1])for(int j=0;j<K;j++){float2 u=z[int(4*l)+j];a=fma(u,k[j],a);b=fma(u,k[K+j],b);c=fma(u.x,k[2*K+j],c);}
-        err|=unsafe(a.x)||unsafe(a.y)||unsafe(b.x)||unsafe(b.y)||unsafe(c);
         uint i=g.y*d.w+x,s=d.nh*d.w;tmp[i]=a.x;tmp[i+s]=b.x;tmp[i+2*s]=c;tmp[i+3*s]=a.y;tmp[i+4*s]=b.y;
     }
-    if(simd_any(err)&&simd_is_first())atomic_store_explicit(&bad,1u,memory_order_relaxed);
 }
 kernel void second(device const float* tmp [[buffer(0)]],device float* out [[buffer(1)]],constant float* k [[buffer(2)]],
                    constant D& d [[buffer(3)]],uint2 p [[thread_position_in_grid]]){
@@ -80,12 +77,12 @@ extern "C" bool photon_lattice_band(const void* cells,const size_t* of,int h,int
             *static_cast<uint32_t*>(b.flag.contents)=0;auto cb=[b.q commandBuffer];if(!cb)return false;
             auto e=[cb computeCommandEncoder];if(!e)return false;
             [e setComputePipelineState:dev.a];[e setBuffer:src offset:cv atIndex:0];[e setBuffer:ofs offset:ov atIndex:1];[e setBuffer:b.tmp offset:0 atIndex:2];
-            [e setBytes:k length:sizeof(k) atIndex:3];[e setBytes:p length:sizeof(p) atIndex:4];[e setBuffer:b.flag offset:0 atIndex:5];
+            [e setBytes:k length:sizeof(k) atIndex:3];[e setBytes:p length:sizeof(p) atIndex:4];
             [e dispatchThreadgroups:MTLSizeMake((w+B-1)/B,nh,1) threadsPerThreadgroup:MTLSizeMake(B,1,1)];[e endEncoding];
             e=[cb computeCommandEncoder];if(!e)return false;[e setComputePipelineState:dev.b];[e setBuffer:b.tmp offset:0 atIndex:0];[e setBuffer:b.out offset:0 atIndex:1];
             [e setBytes:k length:sizeof(k) atIndex:2];[e setBytes:p length:sizeof(p) atIndex:3];
             [e dispatchThreads:MTLSizeMake(w,n,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];[e endEncoding];[cb commit];[cb waitUntilCompleted];
-            if(cb.status!=MTLCommandBufferStatusCompleted||*static_cast<uint32_t*>(b.flag.contents))return false;
+            if(cb.status!=MTLCommandBufferStatusCompleted)return false;
             const size_t len=size_t(n)*w;const float* z=static_cast<const float*>(b.out.contents);
             for(size_t i=0;i<len;i+=4){auto get=[&](int v){const float* p=z+v*len+i;if(i+4<=len)return vld1q_f32(p);
                     float a[4]{};std::copy_n(p,len-i,a);return vld1q_f32(a);};

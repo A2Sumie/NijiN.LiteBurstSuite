@@ -20,8 +20,8 @@ constexpr const char* msrc=
 ;
 struct State {
     id<MTLDevice> dev=nil; id<MTLCommandQueue> queue=nil;
-    id<MTLComputePipelineState> ph=nil,pv=nil,gh=nil,gv=nil,hist=nil,reduce=nil,half=nil,score=nil,polyh=nil,polyv=nil; std::mutex mu;bool tried=false;
-    id<MTLBuffer> tmp=nil;size_t n_tmp=0;
+    id<MTLComputePipelineState> ph=nil,pv=nil,gh=nil,gh_fast=nil,gv=nil,hist=nil,reduce=nil,half=nil,score=nil,polyh=nil,polyv=nil,polyh_fast=nil,polyv_fast=nil; std::mutex mu;bool tried=false;
+    id<MTLBuffer> tmp=nil,poly_tg=nil,poly_td=nil;size_t n_tmp=0,n_poly=0;
     bool setup(){
         if(tried)return ph&&pv;tried=true;dev=MTLCreateSystemDefaultDevice();if(!dev)return false;
         queue=[dev newCommandQueue];MTLCompileOptions* opts=[[MTLCompileOptions alloc]init];opts.fastMathEnabled=NO;
@@ -34,6 +34,7 @@ struct State {
         ph=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_h"] error:&err];
         pv=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_v"] error:&err];
         gh=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_gh"] error:&err];
+        gh_fast=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_gh_fast"] error:&err];
         gv=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_gv"] error:&err];
         hist=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_hist"] error:&err];
         reduce=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_reduce"] error:&err];
@@ -41,6 +42,8 @@ struct State {
         score=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_score"] error:&err];
         polyh=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_polyh"] error:&err];
         polyv=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_polyv"] error:&err];
+        polyh_fast=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_polyh_fast"] error:&err];
+        polyv_fast=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mf_polyv_fast"] error:&err];
         if(!ph||!pv){std::fprintf(stderr,"[MfGpu] pipeline %s\n",err.localizedDescription.UTF8String);return false;}
         std::fprintf(stderr,"[MfGpu] device=%s maxBuffer=%llu strict-math; reference-ordered Q4 wavefields\n",
             dev.name.UTF8String,(unsigned long long)dev.maxBufferLength);return true;
@@ -79,37 +82,30 @@ extern "C" void niji_mf_mapping_end(void* handle){auto* m=(Mappings*)handle;mapp
 extern "C" bool niji_mf_gauss(const float* src,float* dest,int h,int w,int c,int r,const float* ker){
     if((c!=1&&c!=3)||h<=0||w<=2*r||r>100||r==0||size_t(h)*w<4096||std::getenv("MF_NO_GPU")||std::getenv("MF_NO_GAUSS"))return false;
     @autoreleasepool{
-        std::lock_guard<std::mutex> lock(state.mu);if(!state.setup()||!state.gh||!state.gv)return false;
+        std::lock_guard<std::mutex> lock(state.mu);if(!state.setup()||!state.gh_fast||!state.gv)return false;
         const size_t stride=size_t(w)*c;int chunk=std::min(h,std::max(128,int(size_t(96)*1024*1024/(stride*4))));
-        auto reflect=[w](int x){if(x<0)return -x-1;if(x>=w)return 2*w-1-x;return x;};
-        for(int yo=0;yo<h;yo+=chunk) @autoreleasepool{
+        const size_t max_mem=size_t(std::min(h,chunk+2*r))*stride*4;
+        if(max_mem>state.n_tmp){auto tmp=[state.dev newBufferWithLength:max_mem options:MTLResourceStorageModePrivate];if(!tmp)return false;state.tmp=tmp;state.n_tmp=max_mem;}
+        const size_t full_bytes=size_t(h)*stride*4;
+        auto sv=wrap((void*)src,full_bytes),dv=wrap(dest,full_bytes);
+        if(!sv.buf||!dv.buf)return false;
+        auto b=[state.queue commandBuffer];if(!b)return false;
+        for(int yo=0;yo<h;yo+=chunk){
             const int no=std::min(chunk,h-yo),yin=std::max(0,yo-r),end=std::min(h,yo+no+r),nh=end-yin;
-            const size_t mem=size_t(nh)*stride*4;
-            if(mem>state.n_tmp){auto tmp=[state.dev newBufferWithLength:mem options:MTLResourceStorageModePrivate];if(!tmp)return false;state.tmp=tmp;state.n_tmp=mem;}
             Sizes a{h,w,w,h,yin,nh,yo,no,r,0,0,c};
-            auto sv=wrap((void*)(src+size_t(yin)*stride),mem),dv=wrap(dest+size_t(yo)*stride,size_t(no)*stride*4);
-            auto edge=[state.dev newBufferWithLength:size_t(2*r)*nh*c*4 options:MTLResourceStorageModeShared];
-            if(!sv.buf||!dv.buf||!edge)return false;
-            float* ed=(float*)edge.contents;
-            auto block=[&](int lo,int hi){for(int yy=lo;yy<hi;++yy){const float* row=src+size_t(yy+yin)*stride;
-                for(int xx=0;xx<2*r;++xx){const int x=xx<r?xx:w-2*r+xx;
-                    double v[3]{};
-                    for(int j=-r;j<=r;++j){const double k=ker[j+r];const int ax=reflect(x+j);
-                        for(int ch=0;ch<c;++ch)v[ch]+=k*double(row[size_t(ax)*c+ch]);}
-                    for(int ch=0;ch<c;++ch)ed[(size_t(yy)*2*r+xx)*c+ch]=float(v[ch]);}
-            }};
-            int nt=std::min(10,std::max(1,nh/32));std::vector<std::thread> th;
-            for(int t=1;t<nt;++t)th.emplace_back(block,nh*t/nt,nh*(t+1)/nt);block(0,nh/nt);for(auto& t:th)t.join();
-            auto b=[state.queue commandBuffer];auto e=[b computeCommandEncoder];
-            [e setComputePipelineState:state.gh];[e setBuffer:sv.buf offset:sv.offset atIndex:0];[e setBuffer:state.tmp offset:0 atIndex:1];
-            [e setBytes:ker length:(2*r+1)*4 atIndex:2];[e setBytes:&a length:sizeof(a) atIndex:3];[e setBuffer:edge offset:0 atIndex:4];
-            [e dispatchThreads:MTLSizeMake(stride,nh,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];[e endEncoding];e=[b computeCommandEncoder];
-            [e setComputePipelineState:state.gv];[e setBuffer:state.tmp offset:0 atIndex:0];[e setBuffer:dv.buf offset:dv.offset atIndex:1];
+            auto e=[b computeCommandEncoder];
+            [e setComputePipelineState:state.gh_fast];[e setBuffer:sv.buf offset:sv.offset+size_t(yin)*stride*4 atIndex:0];
+            [e setBuffer:state.tmp offset:0 atIndex:1];[e setBytes:ker length:(2*r+1)*4 atIndex:2];
+            [e setBytes:&a length:sizeof(a) atIndex:3];
+            [e dispatchThreads:MTLSizeMake(stride,nh,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];[e endEncoding];
+            e=[b computeCommandEncoder];
+            [e setComputePipelineState:state.gv];[e setBuffer:state.tmp offset:0 atIndex:0];
+            [e setBuffer:dv.buf offset:dv.offset+size_t(yo)*stride*4 atIndex:1];
             [e setBytes:ker length:(2*r+1)*4 atIndex:2];[e setBytes:&a length:sizeof(a) atIndex:3];
             [e dispatchThreads:MTLSizeMake(stride,no,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];[e endEncoding];
-            [b commit];[b waitUntilCompleted];if(b.status!=MTLCommandBufferStatusCompleted)return false;
         }
-        return true;
+        [b commit];[b waitUntilCompleted];
+        return b.status==MTLCommandBufferStatusCompleted;
     }
 }
 extern "C" bool niji_mf_q4(const float* src,int h,int w,const float* const k[3],const int rad[3],float* resp,float* mass) {
