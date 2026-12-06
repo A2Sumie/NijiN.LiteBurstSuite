@@ -6313,7 +6313,7 @@ static void print_cli_help(const char* prog) {
         "On-Demand Output Format, Field Map & Color Space Options:\n"
         "  --out-raw <file.dng>       Output RGGB/Linear RAW DNG path (2x by default or 1x/1.5x with --raw-scale)\n"
         "  --out-raw-1x <file.dng>    Output 1x RGGB/Linear RAW DNG path explicitly\n"
-        "  --raw-scale <2x|1.5x|1x|both> RAW DNG synthesis resolution: 2x (default) | 1.5x (Linear/FP16 DNG only) | 1x | both (1x + 2x)\n"
+        "  --raw-scale <2x|1.5x|1x|both> RAW DNG synthesis resolution: 2x (default) | 1.5x (3-ch Linear DNG only) | 1x | both (1x + 2x)\n"
         "  --out-rgb <file>           Output RGB path (.tif, .png, .exr, .jxs; 2x by default or 1x/1.5x with --rgb-scale)\n"
         "  --out-rgb-1x <file>        Output 1x True-Sampled 16-bit RGB path explicitly\n"
         "  --rgb-scale <2x|1.5x|1x|both> RGB synthesis resolution: 2x (default) | 1.5x (Fused 4:3 Kaiser-Sinc) | 1x | both (1x + 2x)\n"
@@ -17163,12 +17163,12 @@ static int execute_sr_group(
         }
     };
 
-    // 6a) On-demand Export: 2x, 1.5x (Linear/FP16 only) & 1x RAW DNG 1.4 (BEFORE Section 6b Post-RAW Display RGB Finishing)
+    // 6a) On-demand Export: 2x, 1.5x (3-channel Linear DNG only) & 1x RAW DNG 1.4 (BEFORE Section 6b Post-RAW Display RGB Finishing)
     cost_mark("export-preparation");
     if (!out_raw_path.empty()) {
         const bool emit_raw_15x = (cfg.raw_scale_mode == 15);
-        if (emit_raw_15x && cfg.raw_mode != heraw_io::RawDngMode::DNG_FP16 && cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR) {
-            log_err("Error: --raw-scale 1.5x requires 3-channel Linear DNG (--raw-format dng-linear or dng-fp16); 2x2 RGGB mosaic re-mosaicing on a 3x3 supercell is physically invalid.\n");
+        if (emit_raw_15x && cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR) {
+            log_err("Error: --raw-scale 1.5x requires 3-channel Linear DNG (--raw-format dng-linear); 2x2 RGGB mosaic re-mosaicing (incl. dng-fp16 CFA) on a 3x3 supercell is physically invalid.\n");
             return 2;
         }
         // E12: Only FP16 encodes signed float around 0 pedestal; DNG_HQ integer retains 2048 pedestal for negative noise floor.
@@ -18558,6 +18558,11 @@ static int execute_sr_group(
             }
         }
         if (cfg.has_crop_box && crop_req_h_1x > 0 && crop_req_w_1x > 0) {
+            const bool active_was_15x = (have_rgb_15x && active_rgb == rgb_15x.data());
+            const bool active_was_2x  = (need_2x && active_rgb == rgb_2x.data());
+            const bool active_was_1x  = (need_1x && active_rgb == rgb_1x.data());
+            const int orig_active_H = active_H;
+            const int orig_active_W = active_W;
             auto slice_rgb_canvas = [&](UninitBuf<float>& buf, int src_h, int src_w, int y0, int x0, int sub_h, int sub_w) {
                 if (!buf.data() || (src_h == sub_h && src_w == sub_w && y0 == 0 && x0 == 0)) return;
                 UninitBuf<float> sliced;
@@ -18582,34 +18587,46 @@ static int execute_sr_group(
             if (need_1x && rgb_1x.data()) {
                 slice_rgb_canvas(rgb_1x, H1, W1, crop_req_core_y0_1x, crop_req_core_x0_1x, out_cH1, out_cW1);
             }
-            const bool active_is_15x_s = (have_rgb_15x && active_rgb == rgb_15x.data());
-            const int act_sub_h = active_is_15x_s ? out_cH15 : (need_2x ? out_cH2 : out_cH1);
-            const int act_sub_w = active_is_15x_s ? out_cW15 : (need_2x ? out_cW2 : out_cW1);
-            const int act_y0 = active_is_15x_s
+            const int act_sub_h = active_was_15x ? out_cH15 : (active_was_2x ? out_cH2 : out_cH1);
+            const int act_sub_w = active_was_15x ? out_cW15 : (active_was_2x ? out_cW2 : out_cW1);
+            const int act_y0 = active_was_15x
                 ? (heraw_scale43::scale_dim_15x(crop_req_core_y0_1x) + trim_y15)
-                : (need_2x ? (crop_req_core_y0_1x * 2 + trim_y2) : crop_req_core_y0_1x);
-            const int act_x0 = active_is_15x_s
+                : (active_was_2x ? (crop_req_core_y0_1x * 2 + trim_y2) : crop_req_core_y0_1x);
+            const int act_x0 = active_was_15x
                 ? (heraw_scale43::scale_dim_15x(crop_req_core_x0_1x) + trim_x15)
-                : (need_2x ? (crop_req_core_x0_1x * 2 + trim_x2) : crop_req_core_x0_1x);
-            if (!scatter_delta.empty() && scatter_delta.size() == (size_t)active_H * (size_t)active_W * 3u) {
+                : (active_was_2x ? (crop_req_core_x0_1x * 2 + trim_x2) : crop_req_core_x0_1x);
+            if (!scatter_delta.empty() && scatter_delta.size() == (size_t)orig_active_H * (size_t)orig_active_W * 3u) {
                 std::vector<float> sd_sub((size_t)act_sub_h * (size_t)act_sub_w * 3u);
                 for (int r = 0; r < act_sub_h; ++r) {
                     std::memcpy(
                         sd_sub.data() + (size_t)r * (size_t)act_sub_w * 3u,
-                        scatter_delta.data() + ((size_t)(act_y0 + r) * (size_t)active_W + (size_t)act_x0) * 3u,
+                        scatter_delta.data() + ((size_t)(act_y0 + r) * (size_t)orig_active_W + (size_t)act_x0) * 3u,
                         (size_t)act_sub_w * 3u * sizeof(float));
                 }
                 scatter_delta.swap(sd_sub);
             }
-            if (!bound_only_rgb_mask.empty() && bound_only_rgb_mask.size() == (size_t)active_H * (size_t)active_W) {
+            if (!bound_only_rgb_mask.empty() && bound_only_rgb_mask.size() == (size_t)orig_active_H * (size_t)orig_active_W) {
                 std::vector<uint8_t> bm_sub((size_t)act_sub_h * (size_t)act_sub_w, 0u);
                 for (int r = 0; r < act_sub_h; ++r) {
                     std::memcpy(
                         bm_sub.data() + (size_t)r * (size_t)act_sub_w,
-                        bound_only_rgb_mask.data() + (size_t)(act_y0 + r) * (size_t)active_W + (size_t)act_x0,
+                        bound_only_rgb_mask.data() + (size_t)(act_y0 + r) * (size_t)orig_active_W + (size_t)act_x0,
                         (size_t)act_sub_w * sizeof(uint8_t));
                 }
                 bound_only_rgb_mask.swap(bm_sub);
+            }
+            if (active_was_15x) {
+                active_rgb = rgb_15x.data();
+                active_H = out_cH15;
+                active_W = out_cW15;
+            } else if (active_was_2x) {
+                active_rgb = rgb_2x.data();
+                active_H = out_cH2;
+                active_W = out_cW2;
+            } else if (active_was_1x) {
+                active_rgb = rgb_1x.data();
+                active_H = out_cH1;
+                active_W = out_cW1;
             }
         }
 
@@ -20384,8 +20401,8 @@ static int run_cli_impl(int argc, char** argv) {
     }
 
     if ((!out_raw_path.empty() || emit_raw_in_dir) && cfg.raw_scale_mode == 15 &&
-        cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR && cfg.raw_mode != heraw_io::RawDngMode::DNG_FP16) {
-        log_err("Error: --raw-scale 1.5x requires 3-channel Linear DNG (--raw-format dng-linear or dng-fp16); 2x2 RGGB mosaic re-mosaicing on a 3x3 supercell is physically invalid.\n");
+        cfg.raw_mode != heraw_io::RawDngMode::DNG_LINEAR) {
+        log_err("Error: --raw-scale 1.5x requires 3-channel Linear DNG (--raw-format dng-linear); 2x2 RGGB mosaic re-mosaicing (incl. dng-fp16 CFA) on a 3x3 supercell is physically invalid.\n");
         return 2;
     }
 
